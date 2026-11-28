@@ -8,6 +8,7 @@
 - Режим POST_MODE в /etc/ddbot.env: on (по умолчанию) / off.
 """
 import html
+import http.client
 import json
 import logging
 import os
@@ -685,19 +686,26 @@ def cover_kb(con, d):
 
 # ---------- своя обложка: фото заведения + наше оформление (cover_gen.py, нужен Pillow) ----------
 
-def download(file_id):
-    """Файл из Telegram → bytes."""
+def download(file_id, tries=3):
+    """Файл из Telegram → bytes. Сеть иногда подвисает — до 3 попыток, как и при загрузке."""
     path = B.tg("getFile", file_id=file_id)["file_path"]
-    c = B.FastHTTPS("api.telegram.org", timeout=60)
-    try:
-        c.request("GET", f"/file/bot{B.TOKEN}/{path}")
-        r = c.getresponse()
-        data = r.read()
-    finally:
-        c.close()
-    if r.status != 200:
-        raise B.TgError(f"getFile download: {r.status}")
-    return data
+    for i in range(tries):
+        c = B.FastHTTPS("api.telegram.org", timeout=30)
+        try:
+            c.request("GET", f"/file/bot{B.TOKEN}/{path}")
+            r = c.getresponse()
+            data = r.read()
+        except (OSError, http.client.HTTPException) as e:
+            if i == tries - 1:
+                raise B.TgError(f"скачивание фото: {e.__class__.__name__}: {e}")
+            log.warning("posting download retry %s: %s", i + 1, e)
+            time.sleep(2 * (i + 1))
+            continue
+        finally:
+            c.close()
+        if r.status != 200:
+            raise B.TgError(f"getFile download: {r.status}")
+        return data
 
 
 def make_cover(con, uid, chat, photo_fid, quiet=False):

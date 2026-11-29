@@ -227,6 +227,7 @@ GPT_SYSTEM = (
     'пометка — если в тексте это есть" или null}\n'
     "Никогда не пиши «не указано», «нет данных» и т. п. — чего нет в тексте, того просто нет. "
 
+    "Требования к полу, внешности, национальности и гражданству не пиши вообще. "
     "Пиши числа с пробелом в тысячах (2 000), «₽» вместо «рублей». Без эмодзи, без markdown, без контактов, "
     "ссылок, хэштегов и названий других каналов."
 )
@@ -290,6 +291,31 @@ def _dup(a, b):
     """Пункт почти повторяет другой (график и «График плавающий…»)."""
     wa, wb = _words(a), _words(b)
     return bool(wa and wb) and len(wa & wb) / min(len(wa), len(wb)) >= 0.6
+
+
+def _times(x):
+    return set(re.findall(r"\d{1,2}:\d{2}", x or ""))
+
+
+def _age(x):
+    m = re.search(r"(\d{2})\s*\+|от\s*(\d{2})\s*лет", x or "", re.I)
+    return (m.group(1) or m.group(2)) if m else None
+
+
+GENDER_RE = re.compile(r"девушк|\bпарн(?:я|ей|и|ем)?\b|мужчин|женщин|\bмуж(?:ск|\.)|\bжен(?:ск|\.)", re.I)
+
+
+def drop_gender(g):
+    """Требования к полу в вакансии указывать нельзя (закон о занятости) — убираем такие пункты. → убрали ли."""
+    hit = False
+    for p in [g] + [x for x in (g.get("positions") or []) if isinstance(x, dict)]:
+        for k in ("details", "requirements", "perks", "highlight"):
+            v = p.get(k)
+            if isinstance(v, list):
+                keep = [x for x in v if not (isinstance(x, str) and GENDER_RE.search(x))]
+                hit |= len(keep) != len(v)
+                p[k] = keep
+    return hit
 
 
 def _cap(x):
@@ -405,7 +431,8 @@ def render(g, tags, conts, cut=0):
         if EMPTY_RE.search(sch):
             sch = ""
         det = [x for x in _list(p.get("details"), 6 if len(pos) == 1 else 4, 90)
-               if not _dup(x, sch) and not _same(x, hl)]   # фишка уже над спойлером
+               if not _dup(x, sch) and not _same(x, hl)                     # фишка уже над спойлером
+               and not (_times(x) and _times(x) <= _times(sch))]           # «Смена с 11:30 до 23:00» = график
         req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for x in _list(p.get("requirements"), 6, 70)]
         if sch and not hl and len(pos) == 1:
             sch = ""   # график уже стоит под адресом
@@ -415,7 +442,8 @@ def render(g, tags, conts, cut=0):
         if p.get("_pay_rest"):   # не влезло в заголовок — первой строкой подробностей
             blocks[-1].append(f"💰 {e(_cap(_cut(p['_pay_rest'], 160)))}")
         blocks[-1] += [f"• {e(x)}" for x in det]
-        req = [x for x in req if not any(_dup(x, y) for y in det) and not _same(x, hl)]   # «работа с кальянами» и там и там
+        req = [x for x in req if not any(_dup(x, y) for y in det) and not _same(x, hl)   # «работа с кальянами» и там и там
+               and not (_age(x) and any(_age(x) == _age(y) for y in det))]           # «18+» и «строго от 18 лет»
         if req:   # требования одной строкой; при нехватке места срезаются пункты «•», а не эта строка
             blocks[-1].append("👤 " + e(_cap(", ".join(req))))
     perks = [x for x in _list(g.get("perks"), 4, 70) if not _same(x, hl)]
@@ -948,6 +976,8 @@ def checks(d, con=None):
              "внешность": r"славян|внешност", "национальность": r"национальн",
              "гражданство/прописка": r"гражданств|прописк|\bрегистрац"}
     bad = [k for k, rx in kinds.items() if re.search(rx, plain, re.I)]
+    if d.get("gender_cut") and d.get("by") == "gpt":
+        out.append("ℹ️ Убрал требование к полу («ищем девушку» и т. п.) — в вакансиях его указывать нельзя.")
     if bad:
         out.append("⚠️ Есть требования: " + ", ".join(bad) + " — в объявлениях о работе такое могут счесть "
                    "дискриминацией. Лучше убрать через «✏️ Исправить».")
@@ -1113,6 +1143,7 @@ def _rewrite(con, uid, d):
     g = gpt_rewrite(base)
     if g:
         g = keep_date(fix_highlight(ensure_noexp(g, base), base), base)
+        d["gender_cut"] = drop_gender(g)
         d["no_place"] = not _s(g.get("place"))
     d["by"] = "gpt" if g else "raw"
     if g:   # с запасом под обложку (1024): лишние подробности срезаются с конца

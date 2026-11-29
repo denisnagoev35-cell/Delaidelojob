@@ -440,7 +440,8 @@ def render(g, tags, conts, cut=0):
             sch = ""
         det = [x for x in _list(p.get("details"), 6 if len(pos) == 1 else 4, 90)
                if not _dup(x, sch) and not _same(x, hl)                     # фишка уже над спойлером
-               and not (_times(x) and _times(x) <= _times(sch))]           # «Смена с 11:30 до 23:00» = график
+               and not (_times(x) and _times(x) <= _times(sch))            # «Смена с 11:30 до 23:00» = график
+               and not (sch and re.match(r"график\b", x, re.I))]            # «График договорной» — уже в 🗓
         req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for x in _list(p.get("requirements"), 6, 70)]
         if sch and not hl and len(pos) == 1:
             sch = ""   # график уже стоит под адресом
@@ -454,7 +455,9 @@ def render(g, tags, conts, cut=0):
                and not (_age(x) and any(_age(x) == _age(y) for y in det))]           # «18+» и «строго от 18 лет»
         if req:   # требования одной строкой; при нехватке места срезаются пункты «•», а не эта строка
             blocks[-1].append("👤 " + e(_cap(", ".join(req))))
-    perks = [x for x in _list(g.get("perks"), 4, 70) if not _same(x, hl)]
+    shown = [b for blk in blocks for b in blk if b]
+    perks = [x for x in _list(g.get("perks"), 4, 70)
+             if not _same(x, hl) and not any(_dup(x, html.unescape(re.sub(r"<[^>]+>", "", y))) for y in shown)]
     flat = [(bi, li) for bi, b in enumerate(blocks) for li in range(len(b)) if b[li].startswith("• ")]
     for bi, li in reversed(flat[len(flat) - cut:] if cut else []):
         blocks[bi][li] = None
@@ -1126,10 +1129,25 @@ def fix_highlight(g, src):
     for x in hl:
         if isinstance(x, str) and HAS_NOEXP_RE.search(x):
             x = "научим с нуля" if TEACH_RE.search(src) else ("можно без опыта" if NOEXP_RE.search(src) else None)
+        if x and len(x.split()) == 1:   # «Питание» — непонятно; берём полную фразу из пунктов или исходника
+            x = _expand_hl(x, g, src) or x
         if x:
             out.append(mend(x, src))
     g["highlight"] = out
     return g
+
+
+def _expand_hl(word, g, src):
+    w = word.lower().strip(" .,")
+    pool = [y for p in [g] + [q for q in (g.get("positions") or []) if isinstance(q, dict)]
+            for k in ("perks", "details") for y in (p.get(k) or []) if isinstance(y, str)]
+    pool += [re.sub(r"^[\W\d_]+", "", l).strip() for l in (src or "").splitlines()]
+    for y in pool:
+        if y.lower().startswith(w) and len(y.split()) > 1:
+            y = short_hl(y)
+            if len(y.split()) > 1:
+                return y
+    return None
 
 
 MONTHS = r"(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)\w*"

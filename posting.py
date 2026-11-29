@@ -881,7 +881,9 @@ def index_to_admins(con, note):
 # ---------- превью и кнопки ----------
 
 def _kb(con, d):
-    return B.kb([[("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
+    back = [[(f"🕒 Вернуть на {time.strftime('%d.%m %H:%M', time.gmtime(d['requeue_at'] + MSK))}", "po:requeue")]] \
+        if d.get("requeue_at") and d["requeue_at"] > time.time() else []
+    return B.kb(back + [[("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
                  [("🔁 Переписать ещё", "po:redo"), ("✏️ Исправить", "po:edit")],
                  [(("🖼 Обложки" if not d.get("cover") else f"🖼 Обложка: {_cover_label(con, d)}")[:60], "po:cover")],
                  [("❌ Отмена", "po:cancel")]])
@@ -1316,8 +1318,28 @@ def callback(con, uid, chat, mid, data):
         _markup(chat, mid, None)
         queue_list(con, chat)
         return
-    if act in ("qone", "qtime", "qnow", "qdel", "qedit", "qcov", "qcset"):
+    if act in ("qone", "qtime", "qnow", "qdel", "qedit", "qcov", "qcset", "qredo"):
         qid = int(parts[2])
+        if act == "qredo":   # из очереди — обратно в черновик и переписать; время предложим вернуть кнопкой
+            _queue_cols(con)
+            r = con.execute("SELECT * FROM post_queue WHERE id=? AND status='wait'", (qid,)).fetchone()
+            _markup(chat, mid, None)
+            if not r:
+                B.send(chat, "Этот пост уже вышел или удалён.")
+            elif not r["draft"]:
+                B.send(chat, "Этот пост поставлен в очередь до обновления — исходника у бота нет. "
+                             "Перешли исходник заново, а этот убери из очереди.")
+            else:
+                d = json.loads(r["draft"])
+                d["requeue_at"] = r["at"]
+                con.execute("UPDATE post_queue SET status='deleted' WHERE id=?", (qid,))
+                _set(con, uid, d)
+                B.send(chat, f"✍️ Переписываю ещё раз… Пост был на <b>{fmt_at(r['at'])}</b> — "
+                             "после проверки вернёшь его кнопкой «🕒 Вернуть на …».")
+                _rewrite(con, uid, d)
+                refresh_cover(con, uid, chat)
+                preview(con, uid, chat)
+            return
         if act == "qone":
             queue_one(con, chat, qid)
         elif act == "qedit":
@@ -1359,6 +1381,11 @@ def callback(con, uid, chat, mid, data):
     if act == "sched":
         if _check_len(con, chat, d):
             ask_time(con, uid, chat, mid, "d")
+        return
+    if act == "requeue":   # вернуть переписанный пост на прежнее время
+        _markup(chat, mid, None)
+        if d.get("requeue_at") and _check_len(con, chat, d):
+            set_time(con, uid, chat, "d", d["requeue_at"])
         return
     if act == "cancel":
         _set(con, uid, {})
@@ -1471,6 +1498,19 @@ CREATE TABLE IF NOT EXISTS post_queue(
   status TEXT DEFAULT 'wait', message_id INTEGER, created INTEGER, err TEXT);
 """
 SCHEMA += QUEUE_SCHEMA
+
+
+_qcols = set()
+
+
+def _queue_cols(con):
+    """post_queue.draft — черновик целиком (исходник, контакты, обложка), чтобы из очереди можно было переписать."""
+    if id(con) in _qcols:
+        return
+    if "draft" not in {r[1] for r in con.execute("PRAGMA table_info(post_queue)")}:
+        con.execute("ALTER TABLE post_queue ADD COLUMN draft TEXT")
+        con.commit()
+    _qcols.add(id(con))
 
 
 def msk_ts(y, mo, d, h, mi):
@@ -1591,8 +1631,10 @@ def set_time(con, uid, chat, target, ts):
             return
         if not _check_len(con, chat, d):
             return
-        con.execute("INSERT INTO post_queue(uid, at, text, file_id, created) VALUES(?,?,?,?,?)",
-                    (uid, ts, d["text"], _cover_file(con, d), int(time.time())))
+        _queue_cols(con)
+        keep = {k: v for k, v in d.items() if k not in ("wait", "requeue_at")}
+        con.execute("INSERT INTO post_queue(uid, at, text, file_id, created, draft) VALUES(?,?,?,?,?,?)",
+                    (uid, ts, d["text"], _cover_file(con, d), int(time.time()), json.dumps(keep, ensure_ascii=False)))
         _set(con, uid, {})
         B.event(con, uid, "post_sched", str(ts))
         B.send(chat, f"🕒 Запланировано на <b>{fmt_at(ts)}</b>.{warn}\nВся очередь: /ochered")
@@ -1627,7 +1669,8 @@ def queue_one(con, chat, qid):
         return
     kbd = B.kb([[("✏️ Исправить текст", f"po:qedit:{qid}"), ("🖼 Обложка", f"po:qcov:{qid}")],
                 [("🕒 Другое время", f"po:qtime:{qid}"), ("▶️ Сейчас", f"po:qnow:{qid}")],
-                [("🗑 Убрать из очереди", f"po:qdel:{qid}")], [("↩️ К очереди", "po:qlist")]])
+                [("🔁 Переписать ещё", f"po:qredo:{qid}"), ("🗑 Убрать из очереди", f"po:qdel:{qid}")],
+                [("↩️ К очереди", "po:qlist")]])
     head = f"🕒 <b>{fmt_at(r['at'])}</b>\n\n"
     if r["file_id"] and plain_len(head) + plain_len(r["text"]) <= CAPTION_MAX:
         try:

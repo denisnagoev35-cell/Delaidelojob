@@ -88,8 +88,12 @@ def contacts(text, skip=()):
     skip = {s.lower() for s in skip if s}
     out, bots = [], []
 
+    def key(x):
+        d = re.sub(r"\D", "", x)
+        return d[-10:] if len(d) >= 10 and not x.startswith("@") else x.lower()
+
     def add(x):
-        if x and x.lower() not in {o.lower() for o in out}:
+        if x and key(x) not in {key(o) for o in out}:   # «8-977-…» и «+7 (977) …» — один номер
             out.append(x)
 
     for m in PHONE_RE.finditer(text):
@@ -308,6 +312,24 @@ def _cut(x, limit):
     return x + "…"
 
 
+PAY_HEAD = 42   # ставка в заголовке — коротко; остальное уходит в подробности
+
+
+def split_pay(pay):
+    """«от 60 000 до 200 000 ₽ в месяц, 190 ₽/час до сдачи меню, …» →
+    («60 000–200 000 ₽ в месяц», «190 ₽/час до сдачи меню, …»). Заголовок не режем на полуслове."""
+    pay = re.sub(r"\bот\s+(\d[\d\s]*?\d)\s*(?:₽|руб\.?)?\s+до\s+(\d[\d\s]*\d)", r"\1–\2", pay, flags=re.I).strip()
+    if len(pay) <= PAY_HEAD:
+        return pay, ""
+    parts = re.split(r"\s*[;,]\s*(?![^()]*\))", pay)
+    head, rest = parts[0], parts[1:]
+    while rest and len(head) + 3 + len(rest[0]) <= PAY_HEAD and not re.match(r"\d", rest[0]):
+        head += ", " + rest.pop(0)          # «+ % и чай» оставляем в заголовке, если влезает
+    if len(head) > PAY_HEAD:
+        return _cut(head, PAY_HEAD + 8), ", ".join(rest)
+    return head, ", ".join(rest)
+
+
 def _list(v, n, limit):
     """Пункты: без контактов и «не указано»; «обязанности: а, б, в» → отдельные пункты; с заглавной; по слову."""
     out = []
@@ -336,8 +358,8 @@ def render(g, tags, conts, cut=0):
         prof = PB.find_prof(title, [], B.PROF_TAGS) or \
             next((k for k, rx in TITLE_WORDS if re.search(rx, title.lower())), None)   # «БЭК» → кальянщик
         emo = PROF_EMOJI.get(prof, "💼")
-        pay = _cut(_s(p.get("pay"), 400), 90)
-        pay = "" if EMPTY_RE.search(pay) else pay
+        pay = _s(p.get("pay"), 400)
+        pay, p["_pay_rest"] = split_pay("" if EMPTY_RE.search(pay) else pay)
         lines.append(f"<b>{emo} {e(title)}{' — ' + e(pay) if pay else ''}</b>")
     where = " · ".join(x for x in (f"«{venue}»" if venue and not venue.startswith("«") else venue, place) if x)
     if where:
@@ -363,6 +385,8 @@ def render(g, tags, conts, cut=0):
         head = (f"<b>{e(_s(p.get('title'), 60))}</b>" if len(pos) > 1 else "") + \
                (f"{' · ' if len(pos) > 1 else ''}🗓 {e(sch)}" if sch else "")
         blocks.append([head] if head else [])
+        if p.get("_pay_rest"):   # не влезло в заголовок — первой строкой подробностей
+            blocks[-1].append(f"💰 {e(_cap(_cut(p['_pay_rest'], 160)))}")
         blocks[-1] += [f"• {e(x)}" for x in det]
         req = [x for x in req if not any(_dup(x, y) for y in det) and not _same(x, hl)]   # «работа с кальянами» и там и там
         if req:   # требования одной строкой; при нехватке места срезаются пункты «•», а не эта строка

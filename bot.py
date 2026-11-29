@@ -462,13 +462,21 @@ def on_stats(con, msg):
     total = q("SELECT COUNT(*) c FROM users")[0]["c"]
     subs = q("SELECT COUNT(*) c FROM users WHERE subscribed=1")[0]["c"]
     new7 = q("SELECT COUNT(*) c FROM users WHERE first_seen>=?", week)[0]["c"]
-    by_src = q("SELECT source, COUNT(*) c, SUM(subscribed) s FROM users GROUP BY source ORDER BY c DESC")
+    by_src = q("SELECT source, COUNT(*) c, SUM(subscribed) s, MAX(first_seen) last FROM users "
+               "GROUP BY source ORDER BY c DESC")
+    fresh = int(time.time()) - 14 * 86400          # метка без новых людей 14 дней — в архив одной строкой
+    full = "все" in (msg.get("text") or "")        # /stats все — показать всё списком
+    live = [r for r in by_src if full or (r["last"] or 0) >= fresh]
+    dead = [r for r in by_src if r not in live]
     by_prof = q("SELECT profession, COUNT(*) c FROM users WHERE profession IS NOT NULL "
                 "GROUP BY profession ORDER BY c DESC")
     lines = [f"📊 <b>Статистика бота</b>",
              f"Всего: {total} · за 7 дней: {new7} · подписались через бота: {subs}", "",
              "<b>Источники</b> (пришли / подписались):"]
-    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['s'] or 0}" for r in by_src] or ["—"]
+    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['s'] or 0}" for r in live] or ["—"]
+    if dead:
+        lines.append(f"• архив ({html.escape(', '.join(r['source'] or '—' for r in dead))}): "
+                     f"{sum(r['c'] for r in dead)} / {sum(r['s'] or 0 for r in dead)} · /stats все")
     lines += ["", "<b>Профессии</b>:"]
     lines += [f"• {T.PROFESSIONS.get(r['profession'], {}).get('name', r['profession'])}: {r['c']}"
               for r in by_prof] or ["—"]
@@ -663,7 +671,7 @@ ADMIN_HELP = (
     "/anketa_pin — сообщение с кнопкой для закрепа в чате\n"
     "/kandidaty — анкеты глазами работодателя\n"
     "/empsubs — подписки работодателей\n\n"
-    "📊 /stats — статистика бота\n"
+    "📊 /stats — статистика бота (старые метки — в архиве; /stats все — полный список)\n"
     "❓ /help — этот список"
 )
 

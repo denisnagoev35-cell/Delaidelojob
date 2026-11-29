@@ -1,6 +1,6 @@
 """Обложка вакансии: фото заведения на фоне + должность, ставка, место, фишка — в стиле «Делай Дело JOB».
 Данные берутся из уже собранного поста (HTML), фишка — из строки ⭐."""
-import os, re, html, io
+import os, re, html, io, unicodedata
 from PIL import Image, ImageDraw, ImageFont, ImageChops
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,8 +17,48 @@ def font(size, wght, italic=True):
 MONEY = re.compile(r"(?:от\s+|до\s+|≈\s*)?\d[\d\s]*(?:[–-]\s*\d[\d\s]*)?\s*₽")
 
 
+def _cmap():
+    """Символы, которые есть в шрифте (если fontTools нет на сервере — проверяем только эмодзи)."""
+    try:
+        from fontTools.ttLib import TTFont
+        cm = set()
+        for fn in ("Montserrat-Italic[wght].ttf", "Montserrat[wght].ttf"):
+            cm |= set(TTFont(os.path.join(HERE, "fonts", fn), lazy=True).getBestCmap())
+        return cm
+    except Exception:
+        return None
+
+
+CMAP = _cmap()
+
+
+def _clean(s):
+    """Эмодзи и значки, которых нет в Montserrat, рисуются ромбами — убираем их и лишние пробелы."""
+    out = []
+    for ch in s or "":
+        if CMAP:   # есть данные шрифта — решает он
+            bad = not ch.isspace() and ord(ch) not in CMAP
+        else:      # нет — убираем эмодзи и служебные символы
+            bad = ord(ch) > 0xFFFF or unicodedata.category(ch) in ("So", "Cs", "Co", "Cn", "Cf") \
+                or 0xFE00 <= ord(ch) <= 0xFE0F or 0x2600 <= ord(ch) <= 0x27BF
+        if bad:
+            out.append(" ")
+            continue
+        out.append(ch)
+    s = re.sub(r"\s+", " ", "".join(out))
+    s = re.sub(r"([«(])\s+", r"\1", s)
+    s = re.sub(r"\s+([»),.])", r"\1", s)
+    return s.strip(" ·,")
+
+
 def from_post(h):
     """Поля для обложки из HTML поста."""
+    f = _from_post(h)
+    f = {k: ([_clean(c) for c in v if _clean(c)] if isinstance(v, list) else _clean(v)) for k, v in f.items()}
+    return f
+
+
+def _from_post(h):
     t = html.unescape(re.sub(r"<[^>]+>", "", h.split("<blockquote")[0]))
     lines = [l.strip() for l in t.splitlines() if l.strip()]
     head = next((l for l in lines if " — " in l and not l.startswith(("📍", "⭐", "#"))), "")

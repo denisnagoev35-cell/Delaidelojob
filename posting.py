@@ -342,8 +342,10 @@ def _cut(x, limit):
     """Обрезка по целому слову с «…»."""
     if len(x) <= limit:
         return x
-    x = x[:limit].rsplit(" ", 1)[0].rstrip(" ,;—-")
-    return x + "…"
+    w = x[:limit].rsplit(" ", 1)[0].rstrip(" ,;—-").split()
+    while len(w) > 1 and (w[-1].lower().strip(",;:(") in TAIL_WORDS or w[-1].count("(") > w[-1].count(")")):
+        w.pop()              # без висячего «по…», «до…», «(обычно…»
+    return " ".join(w).rstrip(" ,;—-") + "…"
 
 
 def short_place(place, limit=70):
@@ -355,9 +357,27 @@ def short_place(place, limit=70):
     parts = [re.sub(r"^(?:район|деревня|посёлок|поселок|село|г\.|город)\s+", "", x, flags=re.I) for x in parts
              if not re.search(r"административн|\bокруг\b|поселени|\bобласть\b|\bр-н\b", x, re.I)]
     parts = [re.sub(r"\bулица\b", "ул.", x) for x in parts]
-    while len(", ".join(parts)) > limit and len(parts) > 2:
-        parts.pop(1)          # убираем середину: город и сам адрес (улица, дом) важнее
-    return ", ".join(parts)
+    parts = [re.sub(r"\s+район$", "", x) if len(x.split()) == 2 else x for x in parts]   # «Тверской район» → «Тверской»
+    # что нельзя выкидывать: город (первый), улица и номер дома после неё, метро
+    street = next((i for i, x in enumerate(parts) if i and STREET_RE.search(x)), None)
+    keep = {0} | ({street} if street is not None else set()) | {i for i, x in enumerate(parts) if x.startswith("м. ")}
+    if street is not None:
+        keep |= {i for i in range(street + 1, min(street + 3, len(parts))) if HOUSE_RE.match(parts[i])}
+    # сначала — «вход со двора», «2 этаж», «павильон 12», потом — середина (район, деревня, ТЦ)
+    order = [i for i in reversed(range(len(parts))) if i not in keep and INSIDE_RE.search(parts[i])] + \
+            [i for i in range(len(parts)) if i not in keep and not INSIDE_RE.search(parts[i])]
+    drop = set()
+    for i in order:
+        if len(", ".join(x for j, x in enumerate(parts) if j not in drop)) <= limit:
+            break
+        drop.add(i)
+    return ", ".join(x for j, x in enumerate(parts) if j not in drop)
+
+
+STREET_RE = re.compile(r"\b(?:ул\.|улиц|шоссе|ш\.|проспект|пр-т|просп|проезд|пр-д|бульвар|б-р|переул|пер\.|набережн|наб\.|"
+                       r"площад|пл\.|аллея|тупик|линия|мкад|км\b)", re.I)
+HOUSE_RE = re.compile(r"^(?:д\.\s*|дом\s+|вл\.\s*|владение\s+|стр\.\s*|строение\s+|корп\.\s*|корпус\s+|к\.\s*)?\d", re.I)
+INSIDE_RE = re.compile(r"\b(?:этаж|вход|подъезд|павильон|фуд-?корт|офис|помещение|секция|галерея|ориентир)", re.I)
 
 
 PAY_HEAD = 42   # ставка в заголовке — коротко; остальное уходит в подробности
@@ -367,6 +387,7 @@ def split_pay(pay):
     """«от 60 000 до 200 000 ₽ в месяц, 190 ₽/час до сдачи меню, …» →
     («60 000–200 000 ₽ в месяц», «190 ₽/час до сдачи меню, …»). Заголовок не режем на полуслове."""
     pay = re.sub(r"\bот\s+(\d[\d\s]*?\d)\s*(?:₽|руб\.?)?\s+до\s+(\d[\d\s]*\d)", r"\1–\2", pay, flags=re.I).strip()
+    pay = re.sub(r"\s+плюс\s+", " + ", pay, flags=re.I)
     if len(pay) <= PAY_HEAD:
         return pay, ""
     # куски: по «,» «;» вне скобок, по « + » и по скобкам «(…)»
@@ -382,8 +403,14 @@ def split_pay(pay):
         i += 1
     rest = "".join((sp if j else "") + t for j, (sp, t) in enumerate(parts[i:]))
     rest = re.sub(r"^\((.*)\)$", r"\1", rest).lstrip("+ ").strip()   # «(5 000–7 000 ₽ за смену)» → без скобок
-    if len(head) > PAY_HEAD:
-        return _cut(head, PAY_HEAD + 8), rest
+    if len(head) > PAY_HEAD + 8:
+        # без запятых: делим перед «в зависимости», «при», «если»…; не вышло — в подробности целиком, без потерь
+        m = [x for x in re.finditer(r"\s+(?=(?:в зависимости|при|если|с учётом|с учетом|включая|после|по итогам)\b)",
+                                    head, re.I) if 8 <= x.start() <= PAY_HEAD + 8]
+        if m:
+            tail = head[m[-1].end():]
+            return head[:m[-1].start()].rstrip(" ,"), tail + (", " + rest if rest else "")
+        return _cut(head, PAY_HEAD + 8), (head + (", " + rest if rest else ""))
     return head, rest
 
 
@@ -411,7 +438,7 @@ def render(g, tags, conts, cut=0):
     lines = [" ".join(tags), ""] if tags else []
     venue, place = _cut(_s(g.get("venue"), 400), 50), _s(g.get("place"), 400)
     for p in pos:
-        title = _s(p.get("title"), 60)
+        title = _cut(_s(p.get("title"), 200), 60)
         prof = PB.find_prof(title, [], B.PROF_TAGS) or \
             next((k for k, rx in TITLE_WORDS if re.search(rx, title.lower())), None)   # «БЭК» → кальянщик
         emo = PROF_EMOJI.get(prof, "💼")
@@ -435,33 +462,51 @@ def render(g, tags, conts, cut=0):
     # подробности — в свёрнутом блоке
     blocks = []
     for p in pos:
-        sch = _cap(_cut(_s(p.get("schedule"), 400), 150))
+        sch = _cap(_cut(_s(p.get("schedule"), 400), 200))
         if EMPTY_RE.search(sch):
             sch = ""
-        det = [x for x in _list(p.get("details"), 6 if len(pos) == 1 else 4, 90)
+        det = [x for x in _list(p.get("details"), 10 if len(pos) == 1 else 6, 90)
                if not _dup(x, sch) and not _same(x, hl)                     # фишка уже над спойлером
                and not (_times(x) and _times(x) <= _times(sch))            # «Смена с 11:30 до 23:00» = график
                and not (sch and re.match(r"график\b", x, re.I))]            # «График договорной» — уже в 🗓
         req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for x in _list(p.get("requirements"), 6, 70)]
         if sch and not hl and len(pos) == 1:
             sch = ""   # график уже стоит под адресом
-        head = (f"<b>{e(_s(p.get('title'), 60))}</b>" if len(pos) > 1 else "") + \
+        head = (f"<b>{e(_cut(_s(p.get('title'), 200), 60))}</b>" if len(pos) > 1 else "") + \
                (f"{' · ' if len(pos) > 1 else ''}🗓 {e(sch)}" if sch else "")
         blocks.append([head] if head else [])
         if p.get("_pay_rest"):   # не влезло в заголовок — первой строкой подробностей
-            blocks[-1].append(f"💰 {e(_cap(_cut(p['_pay_rest'], 160)))}")
+            blocks[-1].append(f"💰 {e(_cap(_cut(p['_pay_rest'], 250)))}")
         blocks[-1] += [f"• {e(x)}" for x in det]
         req = [x for x in req if not any(_dup(x, y) for y in det) and not _same(x, hl)   # «работа с кальянами» и там и там
                and not (_age(x) and any(_age(x) == _age(y) for y in det))]           # «18+» и «строго от 18 лет»
-        if req:   # требования одной строкой; при нехватке места срезаются пункты «•», а не эта строка
-            blocks[-1].append("👤 " + e(_cap(", ".join(req))))
-    shown = [b for blk in blocks for b in blk if b]
-    perks = [x for x in _list(g.get("perks"), 4, 70)
+        if req:   # требования одной строкой (при нехватке места пункты срезаются по одному с конца, 2 первых остаются)
+            blocks[-1].append(["👤"] + req)
+    shown = [b for blk in blocks for b in blk if isinstance(b, str)] + \
+            [x for blk in blocks for b in blk if isinstance(b, list) for x in b[1:]]
+    perks = [x for x in _list(g.get("perks"), 6, 70)
              if not _same(x, hl) and not any(_dup(x, html.unescape(re.sub(r"<[^>]+>", "", y))) for y in shown)]
-    flat = [(bi, li) for bi, b in enumerate(blocks) for li in range(len(b)) if b[li].startswith("• ")]
-    for bi, li in reversed(flat[len(flat) - cut:] if cut else []):
-        blocks[bi][li] = None
-    perks = perks[:max(0, len(perks) - max(0, cut - len(flat)))]
+    # что срезать, если пост не влезает: сначала пункты без цифр (с конца), потом лишние требования и плюсы,
+    # пункты с деньгами/цифрами — последними. Ставка, график, адрес, отклик не срезаются никогда.
+    num = lambda t: bool(re.search(r"\d|₽", t))
+    bul = [(bi, li) for bi, b in enumerate(blocks) for li in range(len(b)) if isinstance(b[li], str) and b[li].startswith("• ")]
+    reqs = [(bi, li, k) for bi, b in enumerate(blocks) for li in range(len(b)) if isinstance(b[li], list)
+            for k in range(len(b[li]) - 1, 2, -1)]
+    order = [("b", x) for x in reversed(bul) if not num(blocks[x[0]][x[1]])] + [("r", x) for x in reqs] + \
+            [("p", k) for k in reversed(range(len(perks)))] + [("b", x) for x in reversed(bul) if num(blocks[x[0]][x[1]])]
+    dropped_p = set()
+    for kind, x in order[:cut]:
+        if kind == "b":
+            blocks[x[0]][x[1]] = None
+        elif kind == "r":
+            blocks[x[0]][x[1]][x[2]] = None
+        else:
+            dropped_p.add(x)
+    perks = [x for k, x in enumerate(perks) if k not in dropped_p]
+    for b in blocks:
+        for li, x in enumerate(b):
+            if isinstance(x, list):
+                b[li] = "👤 " + e(_cap(", ".join(y for y in x[1:] if y)))
     body = "\n\n".join("\n".join(x for x in b if x) for b in blocks if any(b))
     if perks:
         pk = "; ".join(x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for x in perks)
@@ -532,7 +577,7 @@ def plain_len(h):
 
 
 def render_fit(g, tags, conts, limit=1000):
-    for cut in range(0, 13):
+    for cut in range(0, 30):
         h = render(g, tags, conts, cut)
         if plain_len(h) <= limit:
             return h

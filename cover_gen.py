@@ -76,7 +76,7 @@ def _from_post(h):
     rest = (pay[:m.start()] + pay[m.end():]).strip(" ,·") if m else pay
     sub = ("+ " + rest.lstrip("+ ")) if m and rest.startswith("+") else rest
     return {"title": title, "place": place, "big": big, "sub": sub,
-            "chips": [c.strip() for c in star.split("·") if c.strip()][:2]}
+            "chips": [c.strip()[:1].upper() + c.strip()[1:] for c in star.split("·") if c.strip()][:2]}
 
 
 def fit(d, text, wght, size, maxw, minsize=34):

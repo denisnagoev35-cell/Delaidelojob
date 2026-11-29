@@ -302,20 +302,28 @@ def _age(x):
     return (m.group(1) or m.group(2)) if m else None
 
 
-GENDER_RE = re.compile(r"девушк|\bпарн(?:я|ей|и|ем)?\b|мужчин|женщин|\bмуж(?:ск|\.)|\bжен(?:ск|\.)", re.I)
+GENDER_RE = re.compile(r"девуш|\bпарн(?:я|ей|и|ем)?\b|мужчин|женщин|\bмуж(?:ск|\.)|\bжен(?:ск|\.)", re.I)
+
+
+FEM_RE = re.compile(r"девуш|женщин|\bжен(?:ск|\.)", re.I)
+MAS_RE = re.compile(r"\bпарн(?:я|ей|и|ем)?\b|мужчин|\bмуж(?:ск|\.)", re.I)
+
+
+def gender_only(x):
+    """Пункт про один пол («ищем девушку», «только парни»); оба пола («коллектив девушек и парней») — не требование."""
+    return isinstance(x, str) and bool(FEM_RE.search(x)) != bool(MAS_RE.search(x))
 
 
 def drop_gender(g):
-    """Требования к полу в вакансии указывать нельзя (закон о занятости) — убираем такие пункты. → убрали ли."""
-    hit = False
+    """Требования к полу в вакансии указывать нельзя (закон о занятости) — убираем такие пункты. → что убрали."""
+    cut = []
     for p in [g] + [x for x in (g.get("positions") or []) if isinstance(x, dict)]:
         for k in ("details", "requirements", "perks", "highlight"):
             v = p.get(k)
             if isinstance(v, list):
-                keep = [x for x in v if not (isinstance(x, str) and GENDER_RE.search(x))]
-                hit |= len(keep) != len(v)
-                p[k] = keep
-    return hit
+                cut += [x for x in v if gender_only(x)]
+                p[k] = [x for x in v if not gender_only(x)]
+    return cut
 
 
 def _cap(x):
@@ -977,7 +985,9 @@ def checks(d, con=None):
              "гражданство/прописка": r"гражданств|прописк|\bрегистрац"}
     bad = [k for k, rx in kinds.items() if re.search(rx, plain, re.I)]
     if d.get("gender_cut") and d.get("by") == "gpt":
-        out.append("ℹ️ Убрал требование к полу («ищем девушку» и т. п.) — в вакансиях его указывать нельзя.")
+        out.append("ℹ️ Убрал требование к полу — в вакансиях его указывать нельзя: «"
+                   + "», «".join(html.escape(x) for x in d["gender_cut"][:3])
+                   + "». Если это не про пол — верни через «✏️ Исправить».")
     if bad:
         out.append("⚠️ Есть требования: " + ", ".join(bad) + " — в объявлениях о работе такое могут счесть "
                    "дискриминацией. Лучше убрать через «✏️ Исправить».")

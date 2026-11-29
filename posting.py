@@ -449,10 +449,21 @@ def short_hl(x, limit=34):
     x = x.rstrip("…").strip(" ,;—-")
     if len(x) <= limit:
         return x
-    w = x.split()
+    x = re.sub(r"\s*\([^)]*\)?\s*$", "", x).strip(" ,;—-") or x   # пояснение в скобках — убираем целиком
+    x = re.sub(r"\s*\([^)]*\)", "", x).strip(" ,;—-") if len(x) > limit else x
+    if len(x) <= limit:
+        return x
+    full = x.split()
+    w = full[:]
     while w and len(" ".join(w)) > limit:
         w.pop()
-    while w and (w[-1].lower().strip(",;:—-") in TAIL_WORDS or len(w[-1]) <= 1):
+    # режем по смысловой границе: перед «при», «и», «за»… или после запятой — без висячего «при вечерней»
+    cut = [k for k in range(2, len(w) + 1)
+           if full[k].lower().strip(",;:(") in TAIL_WORDS or full[k - 1].endswith((",", ";"))]
+    if cut:
+        w = full[:cut[-1]]
+    while w and (w[-1].lower().strip(",;:—-(") in TAIL_WORDS or len(w[-1]) <= 1 or w[-1].startswith("(")
+                 or w[-1].count("(") > w[-1].count(")")):
         w.pop()
     return " ".join(w).strip(" ,;—-") if len(w) >= 2 else ""
 

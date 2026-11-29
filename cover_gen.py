@@ -65,6 +65,11 @@ def _from_post(h):
     title, _, pay = head.partition(" — ")
     title = re.sub(r"^\W+", "", title).strip()
     place = next((l[2:].strip() for l in lines if l.startswith("📍")), "")
+    place = re.sub(r"\bметро\s+", "м. ", place, flags=re.I)
+    if len(place) > 60:   # «Заведение» · улица, дом, м. А, м. Б → «Заведение» · м. А
+        v, _, addr = place.partition(" · ")
+        metro = re.findall(r"м\. [^,]+", addr)
+        place = " · ".join(x for x in (v, metro[0] if metro else addr.split(",")[0]) if x)
     star = next((l[1:].strip() for l in lines if l.startswith("⭐")), "")
     m = MONEY.search(pay)
     big = m.group(0).strip() if m else ""
@@ -78,6 +83,17 @@ def fit(d, text, wght, size, maxw, minsize=34):
     while size > minsize and d.textlength(text, font=font(size, wght)) > maxw:
         size -= 2
     return font(size, wght)
+
+
+def fit_text(d, text, wght, size, maxw, minsize):
+    """Уменьшаем шрифт до minsize; не влезло — режем по словам с «…», без обрыва за край."""
+    f = fit(d, text, wght, size, maxw, minsize)
+    if d.textlength(text, font=f) <= maxw:
+        return text, f
+    words = text.split()
+    while len(words) > 1 and d.textlength(" ".join(words) + "…", font=f) > maxw:
+        words.pop()
+    return " ".join(words).rstrip(" ,·(–-+") + "…", f
 
 
 def logo(s):
@@ -157,15 +173,18 @@ def render(photo_bytes, f):
             x += w + 16
         y = cy - 70
     if f["sub"]:
-        d.text((L, y), f["sub"].upper(), font=fit(d, f["sub"].upper(), 800, 30, W - 2 * L, 22), fill=T2, anchor="ls")
+        t, ft = fit_text(d, f["sub"].upper(), 800, 30, W - 2 * L, 22)
+        d.text((L, y), t, font=ft, fill=T2, anchor="ls")
         y -= 52
     if f["big"]:
         d.text((L - 8, y), f["big"], font=fit(d, f["big"], 900, 112, W - 2 * L, 70), fill=Y, anchor="ls")
         y -= 132
     if f["place"]:
-        d.text((L, y), f["place"], font=fit(d, f["place"], 700, 30, W - 2 * L, 22), fill=T2, anchor="ls")
+        t, ft = fit_text(d, f["place"], 700, 30, W - 2 * L, 22)
+        d.text((L, y), t, font=ft, fill=T2, anchor="ls")
         y -= 50
-    d.text((L, y), f["title"].upper(), font=fit(d, f["title"].upper(), 900, 58, W - 2 * L, 36), fill=TX, anchor="ls")
+    t, ft = fit_text(d, f["title"].upper(), 900, 58, W - 2 * L, 36)
+    d.text((L, y), t, font=ft, fill=TX, anchor="ls")
     out = io.BytesIO()
     im.convert("RGB").save(out, "JPEG", quality=90)
     return out.getvalue()

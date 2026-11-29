@@ -321,13 +321,22 @@ def split_pay(pay):
     pay = re.sub(r"\bот\s+(\d[\d\s]*?\d)\s*(?:₽|руб\.?)?\s+до\s+(\d[\d\s]*\d)", r"\1–\2", pay, flags=re.I).strip()
     if len(pay) <= PAY_HEAD:
         return pay, ""
-    parts = re.split(r"\s*[;,]\s*(?![^()]*\))", pay)
-    head, rest = parts[0], parts[1:]
-    while rest and len(head) + 3 + len(rest[0]) <= PAY_HEAD and not re.match(r"\d", rest[0]):
-        head += ", " + rest.pop(0)          # «+ % и чай» оставляем в заголовке, если влезает
+    # куски: по «,» «;» вне скобок, по « + » и по скобкам «(…)»
+    parts, last, sep = [], 0, ""
+    for m in re.finditer(r"\s*[;,]\s*(?![^()]*\))|\s+(?=\+\s)|\s+(?=\()", pay):
+        parts.append((", " if sep.strip() else " ", pay[last:m.start()].strip()))
+        sep, last = m.group(0), m.end()
+    parts.append((", " if sep.strip() else " ", pay[last:].strip()))
+    parts = [x for x in parts if x[1]]
+    head, i = parts[0][1], 1
+    while i < len(parts) and len(head) + len(parts[i][0]) + len(parts[i][1]) <= PAY_HEAD:
+        head += parts[i][0] + parts[i][1]
+        i += 1
+    rest = "".join((sp if j else "") + t for j, (sp, t) in enumerate(parts[i:]))
+    rest = re.sub(r"^\((.*)\)$", r"\1", rest).lstrip("+ ").strip()   # «(5 000–7 000 ₽ за смену)» → без скобок
     if len(head) > PAY_HEAD:
-        return _cut(head, PAY_HEAD + 8), ", ".join(rest)
-    return head, ", ".join(rest)
+        return _cut(head, PAY_HEAD + 8), rest
+    return head, rest
 
 
 def _list(v, n, limit):
@@ -361,7 +370,11 @@ def render(g, tags, conts, cut=0):
         pay = _s(p.get("pay"), 400)
         pay, p["_pay_rest"] = split_pay("" if EMPTY_RE.search(pay) else pay)
         lines.append(f"<b>{emo} {e(title)}{' — ' + e(pay) if pay else ''}</b>")
-    where = " · ".join(x for x in (f"«{venue}»" if venue and not venue.startswith("«") else venue, place) if x)
+    venue = re.sub(r"[\'\"„“”]([^\'\"„“”]+)[\'\"„“”]", r"«\1»", venue)   # 'MASKOFF' → «MASKOFF»
+    if venue and "«" not in venue:
+        venue = f"«{venue}»"                                             # уже есть «…» внутри — не оборачиваем
+    place = re.sub(r"\bметро\s+", "м. ", place, flags=re.I)
+    where = " · ".join(x for x in (_cap(venue) if venue and not venue.startswith("«") else venue, place) if x)
     if where:
         lines.append(f"📍 {e(where)}")
     hl = highlights(g, pos)

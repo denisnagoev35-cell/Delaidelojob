@@ -211,7 +211,7 @@ GPT_SYSTEM = (
     ' "positions": [ — каждая должность ОТДЕЛЬНЫМ объектом, даже если их в посте несколько\n'
     '   {"title": "Кальянный мастер" — должность с большой буквы, без «требуется»,\n'
     '    "pay": "2 000 ₽ за смену + 10% + чай" — коротко, только деньги, или null,\n'
-    '    "schedule": "2/2, 3/3 · 13:00–02:00, пт–сб до 04:00" или null,\n'
+    '    "schedule": "2/2, 3/3 · 13:00–02:00, пт–сб до 04:00"; подмена / разовая смена — ДАТА первой: «1 декабря · 12:00–00:00»; или null,\n'
     '    "details": ["обязанности и условия этой должности: до 6 пунктов, каждый — одна конкретная мысль до 70 '
     'знаков; средний доход — только если в тексте есть цифра; без ярлыков и общих фраз; график НЕ повторяй"],\n'
     '    "requirements": ["ВСЕ требования к кандидату из текста, коротко: «18+», «опыт от года», '
@@ -312,6 +312,20 @@ def _cut(x, limit):
     return x + "…"
 
 
+def short_place(place, limit=70):
+    """«Москва, Новомосковский административный округ, район Коммунарка, деревня Зимёнки, КП Антоновка,
+    Садовая улица, 1, корп. 1» → «Москва, Коммунарка, КП Антоновка, Садовая ул., 1, корп. 1»."""
+    if len(place) <= limit:
+        return place
+    parts = [x.strip() for x in place.split(",") if x.strip()]
+    parts = [re.sub(r"^(?:район|деревня|посёлок|поселок|село|г\.|город)\s+", "", x, flags=re.I) for x in parts
+             if not re.search(r"административн|\bокруг\b|поселени|\bобласть\b|\bр-н\b", x, re.I)]
+    parts = [re.sub(r"\bулица\b", "ул.", x) for x in parts]
+    while len(", ".join(parts)) > limit and len(parts) > 2:
+        parts.pop(1)          # убираем середину: город и сам адрес (улица, дом) важнее
+    return ", ".join(parts)
+
+
 PAY_HEAD = 42   # ставка в заголовке — коротко; остальное уходит в подробности
 
 
@@ -361,7 +375,7 @@ def render(g, tags, conts, cut=0):
     e = html.escape
     pos = [p for p in g.get("positions", []) if isinstance(p, dict) and _s(p.get("title"))][:4]
     lines = [" ".join(tags), ""] if tags else []
-    venue, place = _cut(_s(g.get("venue"), 400), 50), _cut(_s(g.get("place"), 400), 110)
+    venue, place = _cut(_s(g.get("venue"), 400), 50), _s(g.get("place"), 400)
     for p in pos:
         title = _s(p.get("title"), 60)
         prof = PB.find_prof(title, [], B.PROF_TAGS) or \
@@ -373,7 +387,7 @@ def render(g, tags, conts, cut=0):
     venue = re.sub(r"[\'\"„“”]([^\'\"„“”]+)[\'\"„“”]", r"«\1»", venue)   # 'MASKOFF' → «MASKOFF»
     if venue and "«" not in venue:
         venue = f"«{venue}»"                                             # уже есть «…» внутри — не оборачиваем
-    place = re.sub(r"\bметро\s+", "м. ", place, flags=re.I)
+    place = _cut(short_place(re.sub(r"\bметро\s+", "м. ", place, flags=re.I)), 110)
     where = " · ".join(x for x in (_cap(venue) if venue and not venue.startswith("«") else venue, place) if x)
     if where:
         lines.append(f"📍 {e(where)}")
@@ -925,7 +939,9 @@ def checks(d, con=None):
         out.append("⚠️ Есть требования: " + ", ".join(bad) + " — в объявлениях о работе такое могут счесть "
                    "дискриминацией. Лучше убрать через «✏️ Исправить».")
     head = d.get("text", "").split("<blockquote", 1)[0]
-    src = _nums(d.get("src", "")) | {n * 1000 for n in _nums(d.get("src", "")) if n < 1000}
+    src = _nums(d.get("src", "")) | {n * 1000 for n in _nums(d.get("src", "")) if n < 1000} | \
+        {int(round(float(x.replace(",", ".")) * 1000)) for x in
+         re.findall(r"(\d+(?:[.,]\d)?)\s*(?:к|k|тыс)\b", d.get("src", ""), re.I)}   # «5 к смена» = 5 000
     bad = sorted(n for n in _nums(head) - src if not re.search(rf"#\w*{n}", head))
     if bad and d.get("by") == "gpt":
         out.append("⚠️ В заголовке есть числа, которых нет в исходнике: " + ", ".join(f"{n:,}".replace(",", " ")
@@ -1063,12 +1079,27 @@ def fix_highlight(g, src):
     return g
 
 
+MONTHS = r"(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)\w*"
+
+
+def keep_date(g, src):
+    """Подмена / разовая смена на дату («На 1 декабря») — дата идёт первой в графике, нейросеть её теряет."""
+    m = re.search(rf"\b(\d{{1,2}})\s+({MONTHS})", src, re.I) or re.search(r"\b(\d{1,2})\.(\d{2})(?!\d)(?![.:]\d)", src)
+    if not m or not re.search(r"подмен|разов|на\s+\d{1,2}[\s.]|выход\w*\s+на\s+\d", src, re.I):
+        return g
+    date = f"{m.group(1)} {m.group(2).lower()}" if not m.group(2).isdigit() else f"{m.group(1)}.{m.group(2)}"
+    label = ("Подмена · " if re.search(r"подмен", src, re.I) else "Разовая смена · ") + date
+    hl = [x for x in (g.get("highlight") or []) if isinstance(x, str) and date not in x]
+    g["highlight"] = [label] + hl[:1]          # на виду, строкой ⭐ — не в свёрнутом блоке
+    return g
+
+
 def _rewrite(con, uid, d):
     skip = [d.get("src_user"), B.channel_username() or ""]
     base = clean(d["src"], skip)
     g = gpt_rewrite(base)
     if g:
-        g = fix_highlight(ensure_noexp(g, base), base)
+        g = keep_date(fix_highlight(ensure_noexp(g, base), base), base)
         d["no_place"] = not _s(g.get("place"))
     d["by"] = "gpt" if g else "raw"
     if g:   # с запасом под обложку (1024): лишние подробности срезаются с конца

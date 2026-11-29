@@ -1484,8 +1484,20 @@ TIME_RE = re.compile(r"^\s*(?:(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?\s+)?(\d{1
 
 
 def parse_time(text):
-    """«15:30» (сегодня, если прошло — завтра), «28.11 15:30», «28.11.2026 9:05». → unix или None."""
-    m = TIME_RE.match(text or "")
+    """«15:30» (сегодня, если прошло — завтра), «28.11 15:30», «28.11.2026 9:05»; также «20:05 29.11»,
+    «29.11 в 20:05», «сегодня/завтра 20:05». → unix или None."""
+    t = re.sub(r"\s+", " ", (text or "").lower().replace(",", " ")).strip()
+    t = re.sub(r"(^|\s)(?:в|на)(?=\s)", " ", t).strip()
+    day = re.match(r"(сегодня|завтра|послезавтра)\s+(.+)$", t) or re.match(r"(.+?)\s+(сегодня|завтра|послезавтра)$", t)
+    if day:
+        w, rest = (day.group(1), day.group(2)) if day.group(1) in ("сегодня", "завтра", "послезавтра") \
+            else (day.group(2), day.group(1))
+        n = time.gmtime(time.time() + MSK + 86400 * ("сегодня", "завтра", "послезавтра").index(w))
+        t = f"{n.tm_mday}.{n.tm_mon}.{n.tm_year} {rest}"
+    sw = re.match(r"^(\d{1,2}[:.]\d{2})\s+(\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?)$", t)
+    if sw and ":" in sw.group(1):   # «20:05 29.11» → «29.11 20:05»
+        t = f"{sw.group(2)} {sw.group(1)}"
+    m = TIME_RE.match(t)
     if not m:
         return None
     dd, mm, yy, hh, mi = m.groups()
@@ -1779,6 +1791,10 @@ def on_message(con, msg):
                                                           _has_wait_q(con, uid)):
         q = _pop_wait_q(con, uid)
         set_time(con, uid, chat, f"q{q}" if q else "d", parse_time(msg["text"]))
+    elif msg.get("text") and len(msg["text"]) < 40 and re.search(r"\d{1,2}[:.]\d{2}", msg["text"]) and \
+            (_get(con, uid).get("wait") == "time" or _has_wait_q(con, uid)):
+        B.send(chat, "🕒 Не понял время. Напиши так: <code>20:05</code>, <code>29.11 20:05</code> "
+                     "или <code>завтра 20:05</code> — или выбери кнопкой.")
     else:
         return start(con, msg)
     return True

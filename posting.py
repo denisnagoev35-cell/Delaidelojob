@@ -326,6 +326,77 @@ def drop_gender(g):
     return cut
 
 
+CITIZEN_RE = re.compile(r"гражданств|\bграждан\w*|\bРФ\b|\bРБ\b|\bСНГ\b|кыргыз|киргиз|узбек|таджик|казах|"
+                        r"армени|беларус|славян|национальн", re.I)
+
+
+def drop_citizen(g):
+    """Требования к гражданству/национальности в объявлении не пишем (нейросети тоже запрещено, но она иногда
+    пропускает): из пункта убираем только эту часть — «опыт от года, СТРОГО РФ / Кыргызстан» → «опыт от года»."""
+    cut = []
+    for p in [g] + [x for x in (g.get("positions") or []) if isinstance(x, dict)]:
+        for k in ("details", "requirements", "perks", "highlight"):
+            v = p.get(k)
+            if not isinstance(v, list):
+                continue
+            out = []
+            for x in v:
+                if not isinstance(x, str) or not CITIZEN_RE.search(x):
+                    out.append(x)
+                    continue
+                keep = [y.strip() for y in re.split(r"[,;]", x) if y.strip() and not CITIZEN_RE.search(y)]
+                cut.append(x)
+                if keep:
+                    out.append(", ".join(keep))
+            p[k] = out
+    return cut
+
+
+METRO_SRC_RE = re.compile(r"(?:\bм\.|\bметро)\s*«?([А-ЯЁ][А-Яа-яЁё\-]*(?:[ \-][А-ЯЁ0-9][А-Яа-яЁё\-]*)?)")
+
+
+def add_metro(g, src):
+    """Нейросеть потеряла метро («м. ЗИЛ — 7 мин пешком») — берём станцию из исходника."""
+    place = _s(g.get("place"), 400)
+    if re.search(r"\bм\.|метро", place, re.I):
+        return g
+    m = METRO_SRC_RE.search(src or "")
+    if m:
+        st = m.group(1).strip(" -")
+        place = re.sub(r"^Москва,\s*", "", place)
+        g["place"] = f"м. {st}" + (f", {place}" if place and place.lower() != "москва" else "")
+    return g
+
+
+VENUE_TYPES = {"кафе", "бар", "бистро", "ресторан", "ресторанчик", "кофейня", "кофейню", "лаунж", "лаунж-бар",
+               "кальянная", "кальянную", "заведение", "столовая", "пекарня", "пиццерия", "паб", "гастробар", "клуб",
+               "отель", "кулинария", "фудкорт", "суши-бар", "караоке", "стейк-хаус", "чайхана", "шашлычная"}
+
+
+def generic_venue(v):
+    """«небольшое бистро», «уютный ресторан» — описание, а не название: в 📍 не ставим."""
+    w = re.sub(r"[«»\"'„“”]", "", v or "").split()
+    if not w or any(x[:1].isupper() or re.match(r"[A-Za-z0-9]", x) for x in w):
+        return False
+    return any(x.lower().strip(".,") in VENUE_TYPES for x in w)
+
+
+def clean_note(n):
+    """Хвост «как откликаться» после вырезанного номера/ника: «пиши: (Telegram). НЕ ЗВОНИТЬ!» → «пиши в Telegram,
+    не звонить»; «напиши . В сообщении укажи…» → «в сообщении укажи…»."""
+    if not n:
+        return n
+    n = re.sub(r"\(\s*\)", "", n)
+    n = re.sub(r"\(\s*(telegram|телеграм\w*|tg|тг|whatsapp|ватсап\w*|max|макс)\s*\)", r"в \1", n, flags=re.I)
+    n = re.sub(r"\b((?:на)?пиш\w*)\s*[:]\s*(?=в\s)", r"\1 ", n, flags=re.I)
+    n = re.sub(r"\s+([.,;:!?])", r"\1", n)
+    n = re.sub(r"^((?:на)?пиш\w*|звони\w*)[.:!]+\s*(?=[А-ЯЁA-Z])", "", n, flags=re.I)   # висячее «напиши.»
+    n = re.sub(r"\b(?:[А-ЯЁ]{2,}\s+)*[А-ЯЁ]{4,}(?:\s+[А-ЯЁ]{2,})*\b", lambda m: m.group().lower(), n)   # капслок
+    n = re.sub(r"([.,;:])\s*[.,;:]+", r"\1", n)
+    n = re.sub(r"\.\s+(?=[а-яё])", ", ", n)          # «… Telegram. не звонить» → «… Telegram, не звонить»
+    return n.strip(" .,;:!")
+
+
 def _cap(x):
     return x[:1].upper() + x[1:] if x else x
 
@@ -392,7 +463,9 @@ def split_pay(pay):
         return pay, ""
     # куски: по «,» «;» вне скобок, по « + » и по скобкам «(…)»
     parts, last, sep = [], 0, ""
-    for m in re.finditer(r"\s*[;,]\s*(?![^()]*\))|\s+(?=\+\s)|\s+(?=\()", pay):
+    for m in re.finditer(r"\s*[;,]\s*|\s+(?=\+\s)|\s+(?=\()", pay):
+        if pay[:m.start()].count("(") > pay[:m.start()].count(")"):
+            continue                    # внутри скобок не делим: «(фикс + % от кальянов)» — одно целое
         parts.append((", " if sep.strip() else " ", pay[last:m.start()].strip()))
         sep, last = m.group(0), m.end()
     parts.append((", " if sep.strip() else " ", pay[last:].strip()))
@@ -403,6 +476,7 @@ def split_pay(pay):
         i += 1
     rest = "".join((sp if j else "") + t for j, (sp, t) in enumerate(parts[i:]))
     rest = re.sub(r"^\((.*)\)$", r"\1", rest).lstrip("+ ").strip()   # «(5 000–7 000 ₽ за смену)» → без скобок
+    rest = re.sub(r"^\(([^()]*)\)(?=,|$)", r"\1", rest)                # «(фикс + %), чаевые» → «фикс + %, чаевые»
     if len(head) > PAY_HEAD + 8:
         # без запятых: делим перед «в зависимости», «при», «если»…; не вышло — в подробности целиком, без потерь
         m = [x for x in re.finditer(r"\s+(?=(?:в зависимости|при|если|с учётом|с учетом|включая|после|по итогам)\b)",
@@ -445,6 +519,7 @@ def render(g, tags, conts, cut=0):
         pay = _s(p.get("pay"), 400)
         pay, p["_pay_rest"] = split_pay("" if EMPTY_RE.search(pay) else pay)
         lines.append(f"<b>{emo} {e(title)}{' — ' + e(pay) if pay else ''}</b>")
+    venue = "" if generic_venue(venue) else venue
     venue = re.sub(r"[\'\"„“”]([^\'\"„“”]+)[\'\"„“”]", r"«\1»", venue)   # 'MASKOFF' → «MASKOFF»
     if venue and "«" not in venue:
         venue = f"«{venue}»"                                             # уже есть «…» внутри — не оборачиваем
@@ -513,7 +588,7 @@ def render(g, tags, conts, cut=0):
         body += ("\n\n" if body else "") + "✅ " + e(pk[:1].upper() + pk[1:])
     if body:
         lines += ["", f"<blockquote expandable>{body}</blockquote>"]
-    note = _s(g.get("contact_note"), 140)
+    note = clean_note(_s(g.get("contact_note"), 140))
     note = "" if EMPTY_RE.search(note) else note
     if conts and note and not re.match(r"[A-ZА-ЯЁ]{2}", note):   # «В телеграм» → «в телеграм», «HR» не трогаем
         note = note[:1].lower() + note[1:]
@@ -1036,6 +1111,10 @@ def checks(d, con=None):
         out.append("ℹ️ Убрал требование к полу — в вакансиях его указывать нельзя: «"
                    + "», «".join(html.escape(x) for x in d["gender_cut"][:3])
                    + "». Если это не про пол — верни через «✏️ Исправить».")
+    if d.get("citizen_cut") and d.get("by") == "gpt":
+        out.append("ℹ️ Убрал требование к гражданству — в объявлении его писать нельзя: «"
+                   + "», «".join(html.escape(x) for x in d["citizen_cut"][:2])
+                   + "». Если нужно — верни через «✏️ Исправить».")
     if bad:
         out.append("⚠️ Есть требования: " + ", ".join(bad) + " — в объявлениях о работе такое могут счесть "
                    "дискриминацией. Лучше убрать через «✏️ Исправить».")
@@ -1217,6 +1296,8 @@ def _rewrite(con, uid, d):
     if g:
         g = keep_date(fix_highlight(ensure_noexp(g, base), base), base)
         d["gender_cut"] = drop_gender(g)
+        d["citizen_cut"] = drop_citizen(g)
+        g = add_metro(g, base)
         d["no_place"] = not _s(g.get("place"))
     d["by"] = "gpt" if g else "raw"
     if g:   # с запасом под обложку (1024): лишние подробности срезаются с конца

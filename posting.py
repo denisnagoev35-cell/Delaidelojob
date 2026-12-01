@@ -1414,12 +1414,13 @@ def keep_date(g, src):
     return g
 
 
-def _rewrite(con, uid, d):
+def assemble(d, g):
+    """Сырой ответ нейросети (или None) + исходник → пост в d["text"]. Без сети и базы: так же пересобираются
+    образцы (/obrazcy) при проверке правок."""
     skip = [d.get("src_user"), B.channel_username() or ""]
     base = clean(d["src"], skip)
     full_skip = skip + [B.BOT_USERNAME, "delaijobchat"]
     d["contacts"] = contacts(clean(d["src"], full_skip), full_skip)   # «🔁 Переписать ещё» — тоже заново
-    g = gpt_rewrite(base)
     if g:
         g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), base), base)
         d["gender_cut"] = drop_gender(g)
@@ -1436,8 +1437,102 @@ def _rewrite(con, uid, d):
         d["text"] = render_fit(g, d["tags"], d["contacts"], CAPTION_MAX - 24)
     else:   # без нейросети — очищенный исходник без контактов (они уйдут строкой «Отклик»)
         d["text"] = build(tidy(PB.CONTACT_RE.sub("", base)), d["tags"], d["contacts"])
+    return d
+
+
+def _rewrite(con, uid, d):
+    skip = [d.get("src_user"), B.channel_username() or ""]
+    tags0 = list(d.get("tags0") or d.get("tags") or [])
+    d["tags0"] = tags0
+    g = gpt_rewrite(clean(d["src"], skip))
+    raw = json.loads(json.dumps(g, ensure_ascii=False)) if g else None   # копия до правок кода
+    d["tags"] = list(tags0)
+    assemble(d, g)
+    d["sample_id"] = sample_save(con, uid, d, raw)
     d.pop("wait", None)
     _set(con, uid, d)
+
+
+# ---------- образцы: исходник + ответ нейросети + что собрал бот + что вышло в канал ----------
+# Для проверки правок на реальных вакансиях. Любая ошибка здесь не мешает постам — только пишем в лог.
+SAMPLES_KEEP = 1500
+
+
+def _samples_table(con):
+    con.execute("CREATE TABLE IF NOT EXISTS post_samples(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, uid INTEGER, "
+                "src TEXT, src_user TEXT, tags0 TEXT, gpt TEXT, bot TEXT, final TEXT, status TEXT, msg_id INTEGER)")
+
+
+def sample_save(con, uid, d, raw):
+    try:
+        _samples_table(con)
+        cur = con.execute("INSERT INTO post_samples(ts, uid, src, src_user, tags0, gpt, bot, status) "
+                          "VALUES(?,?,?,?,?,?,?,'draft')",
+                          (int(time.time()), uid, d.get("src", ""), d.get("src_user") or "",
+                           json.dumps(d.get("tags0") or [], ensure_ascii=False),
+                           json.dumps(raw, ensure_ascii=False) if raw else None, d.get("text", "")))
+        con.execute("DELETE FROM post_samples WHERE id <= ?", (cur.lastrowid - SAMPLES_KEEP,))
+        con.commit()
+        return cur.lastrowid
+    except Exception:
+        log.exception("posting: sample_save")
+        return None
+
+
+def sample_final(con, sid, text, status, msg_id=None):
+    if not sid:
+        return
+    try:
+        _samples_table(con)
+        con.execute("UPDATE post_samples SET final=?, status=?, msg_id=COALESCE(?, msg_id) WHERE id=?",
+                    (text, status, msg_id, sid))
+        con.commit()
+    except Exception:
+        log.exception("posting: sample_final")
+
+
+def _send_doc(chat, name, data, caption=""):
+    import uuid
+    bd = "----ddsmp" + uuid.uuid4().hex
+    body = b"".join(f"--{bd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode()
+                    for k, v in {"chat_id": str(chat), "caption": caption}.items())
+    body += (f"--{bd}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{name}\"\r\n"
+             f"Content-Type: application/json\r\n\r\n").encode() + data + f"\r\n--{bd}--\r\n".encode()
+    c = B.FastHTTPS("api.telegram.org", timeout=120)
+    try:
+        c.request("POST", f"/bot{B.TOKEN}/sendDocument", body=body,
+                  headers={"Content-Type": f"multipart/form-data; boundary={bd}"})
+        res = json.loads(c.getresponse().read().decode())
+    finally:
+        c.close()
+    if not res.get("ok"):
+        raise B.TgError(f"sendDocument: {res.get('description')}")
+
+
+def samples_export(con, chat, arg=""):
+    """/obrazcy [дни] — файл с образцами (по умолчанию все). Только админам."""
+    _samples_table(con)
+    days = int(arg) if arg.isdigit() else 0
+    since = int(time.time()) - days * 86400 if days else 0
+    rows = con.execute("SELECT * FROM post_samples WHERE ts>=? ORDER BY id", (since,)).fetchall()
+    if not rows:
+        B.send(chat, "Образцов пока нет — они копятся с каждой пересланной вакансии.")
+        return
+    lines = []
+    for r in rows:
+        x = dict(r)
+        for k in ("gpt", "tags0"):
+            x[k] = json.loads(x[k]) if x[k] else None
+        lines.append(json.dumps(x, ensure_ascii=False))
+    pub = sum(1 for r in rows if r["status"] == "pub")
+    edited = sum(1 for r in rows if r["status"] == "pub" and r["final"] and r["final"] != r["bot"])
+    name = time.strftime("obrazcy_%Y%m%d.jsonl", B.msk_now())
+    try:
+        _send_doc(chat, name, ("\n".join(lines) + "\n").encode(),
+                  f"Образцов: {len(rows)} · вышло в канал: {pub} · из них правили руками: {edited}. "
+                  "Перешли файл Claude.")
+    except Exception as e:
+        B.send(chat, f"❌ Не отправил файл: {html.escape(str(e))}")
 
 
 PATCH_RE = re.compile(r"^\s*(?P<k>фишк\w*|⭐|адрес|место|📍|метро|м\.|ставка|оплата|зп|💰|график|🗓|⏰|отклик|контакт\w*|📩)\s*[:—-]?\s*",
@@ -1806,6 +1901,7 @@ def publish(con, uid, chat, mid, d):
     _set(con, uid, {})
     _markup(chat, mid, None)
     _after(con, uid, m, "Опубликовано")
+    sample_final(con, d.get("sample_id"), d.get("text", ""), "pub", m.get("message_id"))
 
 
 # ---------- отложенная публикация ----------
@@ -1959,6 +2055,7 @@ def set_time(con, uid, chat, target, ts):
         con.execute("INSERT INTO post_queue(uid, at, text, file_id, created, draft) VALUES(?,?,?,?,?,?)",
                     (uid, ts, d["text"], _cover_file(con, d), int(time.time()), json.dumps(keep, ensure_ascii=False)))
         _set(con, uid, {})
+        sample_final(con, d.get("sample_id"), d["text"], "sched")
         B.event(con, uid, "post_sched", str(ts))
         B.send(chat, f"🕒 Запланировано на <b>{fmt_at(ts)}</b>.{warn}\nВся очередь: /ochered")
     else:
@@ -2105,7 +2202,13 @@ def _publish_q(con, r):
         return None
     con.execute("UPDATE post_queue SET status='done', message_id=? WHERE id=?", (m["message_id"], r["id"]))
     con.commit()
-    return _after(con, r["uid"], m, "Вышел запланированный")
+    n = _after(con, r["uid"], m, "Вышел запланированный")
+    try:
+        sid = json.loads(r["draft"] or "{}").get("sample_id") if "draft" in r.keys() else None
+    except ValueError:
+        sid = None
+    sample_final(con, sid, r["text"], "pub", m["message_id"])   # текст с правками в очереди
+    return n
 
 
 def tick(con):
@@ -2174,6 +2277,8 @@ def on_message(con, msg):
         queue_list(con, chat)
     elif cmd == "/zp_post":
         zp_post(con, uid, chat)
+    elif cmd == "/obrazcy" and uid in B.ADMIN_IDS:
+        samples_export(con, chat, (text.split() + [""])[1])
     elif cmd:
         return False
     elif msg.get("text") and _qedit_get(con, uid) and not (msg.get("forward_origin") or msg.get("forward_from_chat")):

@@ -397,6 +397,40 @@ def clean_note(n):
     return n.strip(" .,;:!")
 
 
+NOTE_LABEL_RE = re.compile(r"^(?:для связи|связь|контакт\w*|(?:номер\s+)?телефон\w*|тел|телеграм\w*|telegram|tg|тг|"
+                           r"whatsapp|ватсап\w*|вотсап\w*|max|макс|почта|e-?mail)\s*[:.]?$", re.I)
+
+
+def _note_parts(n):
+    """Части «что прислать» по запятым верхнего уровня (внутри скобок не делим)."""
+    out, buf, depth = [], "", 0
+    for ch in n:
+        depth += (ch == "(") - (ch == ")")
+        if ch in ",;" and depth <= 0:
+            out.append(buf.strip()); buf = ""
+        else:
+            buf += ch
+    out.append(buf.strip())
+    return [x for x in out if x]
+
+
+def cut_note(n, limit=140):
+    """Отклик: убираем подписи без содержимого («телефон:», «телеграм:» — номер и ник уже вынуты) и режем
+    по целым пунктам, а не посреди слова («фотографии, теле)»)."""
+    if not n:
+        return n
+    parts = [x for x in _note_parts(n) if not NOTE_LABEL_RE.match(x.strip(" .:"))]
+    out = ""
+    for x in parts:
+        nxt = (out + ", " + x) if out else x
+        if len(nxt) > limit:
+            break
+        out = nxt
+    if not out and parts:
+        out = _cut(parts[0], limit)
+    return out.strip(" .,;:")
+
+
 def _cap(x):
     return x[:1].upper() + x[1:] if x else x
 
@@ -588,7 +622,7 @@ def render(g, tags, conts, cut=0):
         body += ("\n\n" if body else "") + "✅ " + e(pk[:1].upper() + pk[1:])
     if body:
         lines += ["", f"<blockquote expandable>{body}</blockquote>"]
-    note = clean_note(_s(g.get("contact_note"), 140))
+    note = cut_note(clean_note(_s(g.get("contact_note"), 400)))
     note = "" if EMPTY_RE.search(note) else note
     if conts and note and not re.match(r"[A-ZА-ЯЁ]{2}", note):   # «В телеграм» → «в телеграм», «HR» не трогаем
         note = note[:1].lower() + note[1:]
@@ -1065,7 +1099,7 @@ def _limit(con, d):
 
 def _nums(t):
     """Числа от 100: «4 500», «4.500», «4500» → 4500; «110-120 тыс» → 110, 120."""
-    t = re.sub(r"(?<=\d)[\s\u00a0.,](?=\d{3}\b)", "", html.unescape(re.sub(r"<[^>]+>", "", t or "")))
+    t = re.sub(r"(?<=\d)[\s\u00a0.,](?=\d{3}(?!\d))", "", html.unescape(re.sub(r"<[^>]+>", "", t or "")))
     return {int(x) for x in re.findall(r"\d+", t) if 100 <= int(x) < 10_000_000}
 
 

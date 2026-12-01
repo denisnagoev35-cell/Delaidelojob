@@ -485,7 +485,41 @@ HOUSE_RE = re.compile(r"^(?:д\.\s*|дом\s+|вл\.\s*|владение\s+|ст
 INSIDE_RE = re.compile(r"\b(?:этаж|вход|подъезд|павильон|фуд-?корт|офис|помещение|секция|галерея|ориентир)", re.I)
 
 
+SCH = "⏰"   # строка графика (раньше 🗓 — читался как дата); старые посты с 🗓 тоже понимаем
+
 PAY_HEAD = 42   # ставка в заголовке — коротко; остальное уходит в подробности
+
+
+TRIAL_RE = re.compile(r"стажир|стажёр|стажер|испытательн|обучени|до\s+(?:полной\s+)?сдачи|первы[ейх]\s+\d+\s+(?:смен|дн|недел)", re.I)
+AFTER_RE = re.compile(r"^(?:а\s+)?(?:после|далее|потом|затем|дальше)\b[^:—\d]{0,40}?(?:[:—-]\s*|\s+(?=\d|от\b))(?:старт\w*\s*[:—-]?\s*)?",
+                      re.I)
+
+
+def trial_last(pay):
+    """Ставка стажировки первой («2 000 ₽ смена (стажировка) до сдачи меню, после сдачи меню: 4 500 ₽ + чаевые») —
+    в заголовок основная ставка, стажировка уходит в 💰. Иначе None."""
+    parts, last = [], 0
+    for m in re.finditer(r"\s*[;,]\s*", pay):
+        if pay[:m.start()].count("(") > pay[:m.start()].count(")"):
+            continue
+        parts.append(pay[last:m.start()].strip()); last = m.end()
+    parts.append(pay[last:].strip())
+    parts = [x for x in parts if x]
+    if len(parts) < 2 or not TRIAL_RE.search(parts[0]) or TRIAL_RE.search(parts[1]) and not AFTER_RE.match(parts[1]):
+        return None
+    k = next((i for i, x in enumerate(parts[1:], 1) if re.search(r"\d", x)), None)
+    if k is None:
+        return None
+    head = AFTER_RE.sub("", parts[k]).strip()
+    head = re.sub(r"\s+(?:после|далее|потом)(?:\s+(?:сдачи\s+меню|стажировки|обучения))?$", "", head, flags=re.I)
+    head = head[:1].upper() + head[1:] if re.match(r"[а-яё]", head) and not re.match(r"от\b", head) else head
+    rest = ", ".join(parts[:k] + parts[k + 1:])
+    m = re.match(r"^(.*?)\s*\((стажировк\w*|испытательн\w*(?:\s+срок)?|обучение)\)\s*(.*)$", rest, re.I)
+    if m:   # «2 000 ₽ смена (стажировка) до сдачи меню» → «стажировка до сдачи меню: 2 000 ₽ смена»
+        rest = f"{m.group(2)}{(' ' + m.group(3)) if m.group(3) else ''}: {m.group(1)}"
+    if len(head) > PAY_HEAD + 8:
+        return None
+    return head, rest
 
 
 def split_pay(pay):
@@ -493,6 +527,9 @@ def split_pay(pay):
     («60 000–200 000 ₽ в месяц», «190 ₽/час до сдачи меню, …»). Заголовок не режем на полуслове."""
     pay = re.sub(r"\bот\s+(\d[\d\s]*?\d)\s*(?:₽|руб\.?)?\s+до\s+(\d[\d\s]*\d)", r"\1–\2", pay, flags=re.I).strip()
     pay = re.sub(r"\s+плюс\s+", " + ", pay, flags=re.I)
+    tr = trial_last(pay)
+    if tr:
+        return tr
     if len(pay) <= PAY_HEAD:
         return pay, ""
     # куски: по «,» «;» вне скобок, по « + » и по скобкам «(…)»
@@ -567,7 +604,7 @@ def render(g, tags, conts, cut=0):
     if hl:          # строка-фишка — видна в ленте, без раскрытия
         lines.append(f"⭐ {e(' · '.join(hl))}")
     elif sch1:      # фишки нет — наверх поднимаем график (одна должность)
-        lines.append(f"🗓 {e(sch1)}")
+        lines.append(f"{SCH} {e(sch1)}")
     # подробности — в свёрнутом блоке
     blocks = []
     for p in pos:
@@ -577,12 +614,12 @@ def render(g, tags, conts, cut=0):
         det = [x for x in _list(p.get("details"), 10 if len(pos) == 1 else 6, 90)
                if not _dup(x, sch) and not _same(x, hl)                     # фишка уже над спойлером
                and not (_times(x) and _times(x) <= _times(sch))            # «Смена с 11:30 до 23:00» = график
-               and not (sch and re.match(r"график\b", x, re.I))]            # «График договорной» — уже в 🗓
+               and not (sch and re.match(r"график\b", x, re.I))]            # «График договорной» — уже в строке графика
         req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for x in _list(p.get("requirements"), 6, 70)]
         if sch and not hl and len(pos) == 1:
             sch = ""   # график уже стоит под адресом
         head = (f"<b>{e(_cut(_s(p.get('title'), 200), 60))}</b>" if len(pos) > 1 else "") + \
-               (f"{' · ' if len(pos) > 1 else ''}🗓 {e(sch)}" if sch else "")
+               (f"{' · ' if len(pos) > 1 else ''}{SCH} {e(sch)}" if sch else "")
         blocks.append([head] if head else [])
         if p.get("_pay_rest"):   # не влезло в заголовок — первой строкой подробностей
             blocks[-1].append(f"💰 {e(_cap(_cut(p['_pay_rest'], 250)))}")
@@ -1347,7 +1384,7 @@ def _rewrite(con, uid, d):
     _set(con, uid, d)
 
 
-PATCH_RE = re.compile(r"^\s*(?P<k>фишк\w*|⭐|адрес|место|📍|метро|м\.|ставка|оплата|зп|💰|график|🗓|отклик|контакт\w*|📩)\s*[:—-]?\s*",
+PATCH_RE = re.compile(r"^\s*(?P<k>фишк\w*|⭐|адрес|место|📍|метро|м\.|ставка|оплата|зп|💰|график|🗓|⏰|отклик|контакт\w*|📩)\s*[:—-]?\s*",
                       re.I)
 
 
@@ -1414,21 +1451,21 @@ def apply_patch(h, msg_text):
         i = heads[0]
         lines[i] = re.sub(r" — .*</b>$", f" — {e}</b>", lines[i])
         return "\n".join(lines), "ставку"
-    if key in ("график", "🗓"):
+    if key in ("график", "🗓", "⏰"):
         for i, l in enumerate(lines):
-            j = l.find("🗓 ")
+            j = max(l.find("🗓 "), l.find(SCH + " "))
             if j >= 0:
-                lines[i] = l[:j] + f"🗓 {_cap(e)}"
+                lines[i] = l[:j] + f"{SCH} {_cap(e)}"
                 return "\n".join(lines), "график"
         i = next((i for i, l in enumerate(lines) if l.startswith("<blockquote expandable>")), None)
         if i is not None:
-            lines[i] = lines[i].replace("<blockquote expandable>", f"<blockquote expandable>🗓 {_cap(e)}\n", 1)
+            lines[i] = lines[i].replace("<blockquote expandable>", f"<blockquote expandable>{SCH} {_cap(e)}\n", 1)
             return "\n".join(lines), "график"
         # блока подробностей нет — создаём после адреса или заголовка
         j = next((i for i, l in enumerate(lines) if l.startswith("📍 ")), heads[-1] if heads else None)
         if j is None:
             return None, "не нашёл, куда вставить график — пришли пост целиком"
-        lines[j + 1:j + 1] = ["", f"<blockquote expandable>🗓 {_cap(e)}</blockquote>"]
+        lines[j + 1:j + 1] = ["", f"<blockquote expandable>{SCH} {_cap(e)}</blockquote>"]
         return "\n".join(lines), "график"
     # отклик
     i = next((i for i, l in enumerate(lines) if l.startswith("📩 ")), None)
@@ -1470,12 +1507,12 @@ def keep_details(old, new):
 
 def auto_format(plain):
     """Правка пришла без форматирования (Android копирует голый текст) — восстанавливаем наш формат:
-    жирные «эмодзи Должность — ставка», подробности (🗓 … ✅) в свёрнутом блоке, жирное «Отклик:»."""
+    жирные «эмодзи Должность — ставка», подробности (⏰ … ✅) в свёрнутом блоке, жирное «Отклик:»."""
     e = html.escape
     lines = plain.strip("\n").splitlines()
     heads = tuple(PROF_EMOJI.values()) + ("💼",)
-    q_start = next((i for i, l in enumerate(lines) if l.startswith(("🗓", "• ", "👤"))
-                    and not (l.startswith("🗓") and i and lines[i - 1].strip())), None)   # 🗓 сразу под адресом — не спойлер
+    q_start = next((i for i, l in enumerate(lines) if l.startswith(("🗓", SCH, "• ", "👤"))
+                    and not (l.startswith(("🗓", SCH)) and i and lines[i - 1].strip())), None)   # 🗓 сразу под адресом — не спойлер
     q_end = next((i for i, l in enumerate(lines) if l.startswith(("📩", "📝"))), len(lines))
     out = []
     for i, l in enumerate(lines):

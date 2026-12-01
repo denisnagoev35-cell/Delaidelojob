@@ -714,6 +714,10 @@ def short_hl(x, limit=34):
            if full[k].lower().strip(",;:(") in TAIL_WORDS or full[k - 1].endswith((",", ";"))]
     if cut:
         w = full[:cut[-1]]
+    elif len(x) <= limit + 12:
+        return x            # смысловой границы нет — фразу не рвём («…увеличить свой» без «доход»): чуть длиннее, но целиком
+    else:
+        return ""           # длинная фраза без границы — лучше без фишки, чем обрубок
     while w and (w[-1].lower().strip(",;:—-(") in TAIL_WORDS or len(w[-1]) <= 1 or w[-1].startswith("(")
                  or w[-1].count("(") > w[-1].count(")")):
         w.pop()

@@ -66,7 +66,7 @@ def waiting_edit(con, uid):
 TG_LINK_RE = re.compile(r"(?:https?://)?t\.me/(\+?[A-Za-z0-9_]+)", re.I)
 NICK_RE = re.compile(r"(?<![\w.])@([A-Za-z0-9_]{4,32})")
 # мобильные (9xx, можно без +7/8) и городские с +7/8 (495, 499, 498…)
-PHONE_RE = re.compile(r"(?<!\d)(?:(?:\+7|8)[\s\-(]*\(?\d{3}\)?|\(?9\d{2}\)?)[\s\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)")
+PHONE_RE = re.compile(r"(?<!\d)(?:(?:\+\s?7|8)[\s\-(]*\(?\d{3}\)?|\(?9\d{2}\)?)[\s\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)")
 TG_SERVICE = {"joinchat", "addlist", "addstickers", "addemoji", "share", "proxy", "socks", "iv", "boost", "c", "s"}
 MAIL_RE = re.compile(r"[\w.\-]+@[\w\-]+\.[A-Za-z.]{2,}")
 WA_RE = re.compile(r"(?:https?://)?wa\.me/\+?\d+", re.I)
@@ -97,7 +97,8 @@ def contacts(text, skip=()):
             out.append(x)
 
     for m in PHONE_RE.finditer(text):
-        add(re.sub(r"\s+", " ", m.group(0)).strip())
+        ph = re.sub(r"^\+\s+7", "+7", re.sub(r"\s+", " ", m.group(0)).strip())
+        add("+7 " + ph if re.match(r"\(?9", ph) else ph)       # «925 722 0406» без кода — кликабельно с +7
     for m in WA_RE.finditer(text):
         add(m.group(0))
     for m in MAIL_RE.finditer(text):
@@ -423,6 +424,7 @@ def cut_note(n, limit=140):
     if not n:
         return n
     parts = [x for x in _note_parts(n) if not NOTE_LABEL_RE.match(x.strip(" .:")) and not _label_only(x)]
+    parts = [x if not k or re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for k, x in enumerate(parts)]
     out = ""
     for x in parts:
         nxt = (out + ", " + x) if out else x
@@ -696,9 +698,16 @@ TAIL_WORDS = {"и", "а", "в", "во", "на", "с", "со", "к", "ко", "у"
               "как", "если", "чем", "до", "между", "около", "весь", "всю", "все", "каждую", "каждый"}
 
 
+NO_CUT_BEFORE = {"не", "же", "так", "также", "тоже", "что", "как", "чем", "если"}   # дальше идёт сказуемое/отрицание
+PREMIUM_RE = re.compile(r"^(?:премиальн\w*\s+част\w*|преми\w*|бонус\w*)\s+(?:(?:так\s*же|также|тоже)\s+)?"
+                        r"(?:присутству\w*|есть|име\w*|предусмотрен\w*|выплачива\w*)\.?$", re.I)
+
+
 def short_hl(x, limit=34):
     """Фишку короче limit — по целым словам и без висячего хвоста: «…такси при вечерней смене» → «…такси»."""
     x = x.rstrip("…").strip(" ,;—-")
+    if PREMIUM_RE.match(x) or re.match(r"^премиальн\w*\s+част\w*$", x, re.I):
+        return "Премии"                     # «Премиальная часть так же присутствует» → «Премии»
     if len(x) <= limit:
         return x
     x = re.sub(r"\s*\([^)]*\)?\s*$", "", x).strip(" ,;—-") or x   # пояснение в скобках — убираем целиком
@@ -711,7 +720,8 @@ def short_hl(x, limit=34):
         w.pop()
     # режем по смысловой границе: перед «при», «и», «за»… или после запятой — без висячего «при вечерней»
     cut = [k for k in range(2, len(w) + 1)
-           if full[k].lower().strip(",;:(") in TAIL_WORDS or full[k - 1].endswith((",", ";"))]
+           if (full[k].lower().strip(",;:(") in TAIL_WORDS and full[k].lower().strip(",;:(") not in NO_CUT_BEFORE)
+           or full[k - 1].endswith((",", ";"))]
     if cut:
         w = full[:cut[-1]]
     elif len(x) <= limit + 12:
@@ -1343,6 +1353,17 @@ def mend(x, src):
     return WORD_RE.sub(sub, x) if fix else x
 
 
+NOCALL_RE = re.compile(r"не\s+звон|без\s+звонков|звонки\s+не\s+принима|только\s+(?:сообщени|писать|пишите)", re.I)
+
+
+def keep_nocall(g, src):
+    """«НЕ ЗВОНИТЬ!» в исходнике, а нейросеть потеряла — дописываем в отклик: иначе работодателю начнут звонить."""
+    note = g.get("contact_note") if isinstance(g.get("contact_note"), str) else ""
+    if re.search(r"не\s+звон", src or "", re.I) and not NOCALL_RE.search(note):
+        g["contact_note"] = (note.rstrip(" .;,") + ", не звонить") if note.strip() else "не звонить"
+    return g
+
+
 def fix_highlight(g, src):
     """Фишка про опыт — ровной фразой и только если это есть в исходнике («опыт научим» → «научим с нуля»)."""
     hl = g.get("highlight") if isinstance(g.get("highlight"), list) else []
@@ -1391,7 +1412,7 @@ def _rewrite(con, uid, d):
     base = clean(d["src"], skip)
     g = gpt_rewrite(base)
     if g:
-        g = keep_date(fix_highlight(ensure_noexp(g, base), base), base)
+        g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), base), base)
         d["gender_cut"] = drop_gender(g)
         d["citizen_cut"] = drop_citizen(g)
         g = add_metro(g, base)

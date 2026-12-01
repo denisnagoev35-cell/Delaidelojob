@@ -402,16 +402,19 @@ NOTE_LABEL_RE = re.compile(r"^(?:для связи|связь|контакт\w*|
 
 
 def _note_parts(n):
-    """Части «что прислать» по запятым верхнего уровня (внутри скобок не делим)."""
-    out, buf, depth = [], "", 0
-    for ch in n:
-        depth += (ch == "(") - (ch == ")")
-        if ch in ",;" and depth <= 0:
-            out.append(buf.strip()); buf = ""
-        else:
-            buf += ch
-    out.append(buf.strip())
-    return [x for x in out if x]
+    """Части «что прислать»: по запятым и концам предложений вне скобок."""
+    return _top_split(n, r"\s*[;,]\s*|\.\s+(?=[А-ЯЁA-Z])")
+
+
+NOTE_WORDS = {"для", "связи", "связь", "контакт", "контакты", "контактов", "телефон", "телефону", "телефона", "тел",
+              "номер", "телеграм", "телеграмм", "телеграму", "телеграмм", "telegram", "tg", "тг", "whatsapp", "ватсап",
+              "вотсап", "max", "макс", "почта", "email", "e-mail", "и", "или", "по"}
+
+
+def _label_only(x):
+    """«Телеграм», «телефон — для связи», «Для связи: телефон, телеграм» — подписи без содержимого."""
+    w = [y for y in re.split(r"[\s:—\-–/]+", x.lower().strip(" .:")) if y]
+    return bool(w) and all(y in NOTE_WORDS for y in w)
 
 
 def cut_note(n, limit=140):
@@ -419,7 +422,7 @@ def cut_note(n, limit=140):
     по целым пунктам, а не посреди слова («фотографии, теле)»)."""
     if not n:
         return n
-    parts = [x for x in _note_parts(n) if not NOTE_LABEL_RE.match(x.strip(" .:"))]
+    parts = [x for x in _note_parts(n) if not NOTE_LABEL_RE.match(x.strip(" .:")) and not _label_only(x)]
     out = ""
     for x in parts:
         nxt = (out + ", " + x) if out else x
@@ -495,31 +498,50 @@ AFTER_RE = re.compile(r"^(?:а\s+)?(?:после|далее|потом|зате�
                       re.I)
 
 
-def trial_last(pay):
-    """Ставка стажировки первой («2 000 ₽ смена (стажировка) до сдачи меню, после сдачи меню: 4 500 ₽ + чаевые») —
-    в заголовок основная ставка, стажировка уходит в 💰. Иначе None."""
+def _top_split(x, seps=r"\s*[;,]\s*|\s+/\s+|\s*\|\s*"):
+    """Делим по разделителям вне скобок."""
     parts, last = [], 0
-    for m in re.finditer(r"\s*[;,]\s*", pay):
-        if pay[:m.start()].count("(") > pay[:m.start()].count(")"):
+    for m in re.finditer(seps, x):
+        if x[:m.start()].count("(") > x[:m.start()].count(")"):
             continue
-        parts.append(pay[last:m.start()].strip()); last = m.end()
-    parts.append(pay[last:].strip())
-    parts = [x for x in parts if x]
-    if len(parts) < 2 or not TRIAL_RE.search(parts[0]) or TRIAL_RE.search(parts[1]) and not AFTER_RE.match(parts[1]):
+        parts.append(x[last:m.start()].strip()); last = m.end()
+    parts.append(x[last:].strip())
+    return [y for y in parts if y]
+
+
+def _is_trial(x):
+    """Кусок про стажировку: «2 000 ₽ смена (стажировка) до сдачи меню», «стажировка 2 000 ₽»; но не
+    «4 500 ₽ смена (после сдачи меню)» и не «после стажировки 4 500 ₽»."""
+    y = re.sub(r"\((?:\s*(?:после|далее)[^()]*)\)", "", x, flags=re.I)
+    return bool(TRIAL_RE.search(y)) and not AFTER_RE.match(y.strip()) and \
+        not re.search(r"\bпосле\s+(?:сдачи|стажир|обучени|испытат)", y, re.I)
+
+
+def trial_last(pay):
+    """Ставка стажировки и основная ставка в одной строке, в любом порядке и через «,», «;», « / »:
+    в заголовок основная, стажировка уходит в 💰 («стажировка до сдачи меню: 2 000 ₽ смена»). Иначе None."""
+    parts = _top_split(pay)
+    if len(parts) < 2:
         return None
-    k = next((i for i, x in enumerate(parts[1:], 1) if re.search(r"\d", x)), None)
-    if k is None:
+    trial = [i for i, x in enumerate(parts) if _is_trial(x) and re.search(r"\d", x)]
+    k = next((i for i, x in enumerate(parts) if i not in trial and re.search(r"\d", x)), None)
+    if not trial or k is None:
         return None
     head = AFTER_RE.sub("", parts[k]).strip()
-    head = re.sub(r"\s+(?:после|далее|потом)(?:\s+(?:сдачи\s+меню|стажировки|обучения))?$", "", head, flags=re.I)
-    head = head[:1].upper() + head[1:] if re.match(r"[а-яё]", head) and not re.match(r"от\b", head) else head
-    rest = ", ".join(parts[:k] + parts[k + 1:])
-    m = re.match(r"^(.*?)\s*\((стажировк\w*|испытательн\w*(?:\s+срок)?|обучение)\)\s*(.*)$", rest, re.I)
-    if m:   # «2 000 ₽ смена (стажировка) до сдачи меню» → «стажировка до сдачи меню: 2 000 ₽ смена»
-        rest = f"{m.group(2)}{(' ' + m.group(3)) if m.group(3) else ''}: {m.group(1)}"
-    if len(head) > PAY_HEAD + 8:
+    head = re.sub(r"\s*\((?:после|далее)[^()]*\)", "", head, flags=re.I)          # «4 500 ₽ смена (после сдачи меню)»
+    head = re.sub(r"\s+(?:после|далее|потом)(?:\s+(?:сдачи\s+меню|стажировки|обучения))?(?=$|\s*\+)", "", head, flags=re.I)
+    head = re.sub(r"\s+", " ", head).strip(" ,")
+    if not re.search(r"\d", head) or len(head) > PAY_HEAD + 8:
         return None
-    return head, rest
+    rest = []
+    for i, x in enumerate(parts):
+        if i == k:
+            continue
+        m = re.match(r"^(.*?)\s*\((стажировк\w*|испытательн\w*(?:\s+срок\w*)?|обучение)\)\s*(.*)$", x, re.I)
+        if m and re.search(r"\d", m.group(1)):   # «2 000 ₽ смена (стажировка) до сдачи меню» → «стажировка до сдачи меню: 2 000 ₽ смена»
+            x = f"{m.group(2)}{(' ' + m.group(3)) if m.group(3) else ''}: {m.group(1)}"
+        rest.append(x)
+    return head, ", ".join(rest)
 
 
 def split_pay(pay):

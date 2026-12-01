@@ -203,7 +203,7 @@ def render_index(rows, subtitle, note):
     T((540, 205), subtitle, f(34, 700, False), BK, "mm")
     name_x, cols = L + 28, [465, 690, 905]
     shift_all = all(r["unit"] == "shift" for r in rows)
-    T((name_x, 318), "₽ за смену" if any(r["unit"] == "shift" for r in rows) else "", f(28, 600, False), G, "lm")
+    T((name_x, 318), "Опыт работы", f(28, 600, False), G, "lm")      # строка заголовков — про опыт, единицы — в подписи
     for cx, h in zip(cols, ["до года", "1–3 года", "3+ года"]):
         T((cx, 318), h, f(30, 800, False), Y, "mm")
     top, bottom, gap = 352, 1080, 12
@@ -222,7 +222,8 @@ def render_index(rows, subtitle, note):
                 fv = font(int(fv.size * 0.94), 600, False)
             T((cx, cy), v, fv, TX, "mm")
     yb = top + len(rows) * (h + gap) + 14
-    T((540, yb + 14), note, f(28, 500, False), G, "mm")
+    unit = "₽ за смену · " if any(r["unit"] == "shift" for r in rows) else ""
+    T((540, yb + 14), unit + note, f(28, 500, False), G, "mm")
     d.rounded_rectangle([L * Sx, 1150 * Sx, R * Sx, 1294 * Sx], radius=28 * Sx, fill=Y)
     T((540, 1198), "Сколько с твоим опытом? Посчитает бот", f(38, 800, True), BK, "mm")
     T((540, 1250), "@delaidelo24bot   ·   @delaidelojob", f(32, 700, False), BK, "mm")

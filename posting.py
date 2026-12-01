@@ -1003,7 +1003,7 @@ def zp_post(con, uid, chat):
                       "", "Посчитать свою вилку по опыту и району → @delaidelo24bot", "", e(FOOTER)])
     try:
         import cover_gen as CG
-        jpg = CG.render_index(rows, f"HoReCa  ·  Москва и МО  ·  {mon} {year}", f"по {n} вакансиям канала за 30 дней")
+        jpg = CG.render_index(rows, f"HoReCa  ·  Москва и МО  ·  {mon} {year}", f"по {n} {'вакансии' if n % 10 == 1 and n % 100 != 11 else 'вакансиям'} канала за 30 дней")
         m = _upload_bytes(chat, jpg, "", None)
         fid = m["photo"][-1]["file_id"]
         try:

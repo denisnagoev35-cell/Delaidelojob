@@ -623,7 +623,7 @@ def render(g, tags, conts, cut=0):
     if where:
         lines.append(f"📍 {e(where)}")
     hl = highlights(g, pos)
-    sch1 = _cap(_cut(_s(pos[0].get("schedule"), 400), 150)) if len(pos) == 1 else ""
+    sch1 = _cap(_cut(sch_tidy(_s(pos[0].get("schedule"), 400)), 150)) if len(pos) == 1 else ""
     sch1 = "" if EMPTY_RE.search(sch1) else sch1
     if hl:          # строка-фишка — видна в ленте, без раскрытия
         lines.append(f"⭐ {e(' · '.join(hl))}")
@@ -632,7 +632,7 @@ def render(g, tags, conts, cut=0):
     # подробности — в свёрнутом блоке
     blocks = []
     for p in pos:
-        sch = _cap(_cut(_s(p.get("schedule"), 400), 200))
+        sch = _cap(_cut(sch_tidy(_s(p.get("schedule"), 400)), 200))
         if EMPTY_RE.search(sch):
             sch = ""
         det = [x for x in _list(p.get("details"), 10 if len(pos) == 1 else 6, 90)
@@ -703,6 +703,12 @@ PREMIUM_RE = re.compile(r"^(?:премиальн\w*\s+част\w*|преми\w*|
                         r"(?:присутству\w*|есть|име\w*|предусмотрен\w*|выплачива\w*)\.?$", re.I)
 
 
+def sch_tidy(x):
+    """«Пн-Вс с 12:00–00:00» → «Пн–Вс 12:00–00:00» (а «с 12:00 до 00:00» не трогаем)."""
+    x = re.sub(r"\bс\s+(\d{1,2}[:.]\d{2})\s*[–—-]\s*(\d{1,2}[:.]\d{2})", r"\1–\2", x)
+    return re.sub(r"\b(Пн|Вт|Ср|Чт|Пт|Сб|Вс)\s*-\s*(Пн|Вт|Ср|Чт|Пт|Сб|Вс)\b", r"\1–\2", x, flags=re.I)
+
+
 def short_hl(x, limit=34):
     """Фишку короче limit — по целым словам и без висячего хвоста: «…такси при вечерней смене» → «…такси»."""
     x = x.rstrip("…").strip(" ,;—-")
@@ -750,7 +756,8 @@ def highlights(g, pos):
 
 def _same(x, hl):
     """Пункт повторяет фишку: по словам или оба про «без опыта / научим»."""
-    return any(_dup(x, y) or (HAS_NOEXP_RE.search(x) and HAS_NOEXP_RE.search(y)) for y in hl)
+    return any(_dup(x, y) or (HAS_NOEXP_RE.search(x) and HAS_NOEXP_RE.search(y))
+               or (re.search(r"\bпреми", x, re.I) and re.search(r"\bпреми", y, re.I)) for y in hl)
 
 
 def plain_len(h):
@@ -1410,6 +1417,8 @@ def keep_date(g, src):
 def _rewrite(con, uid, d):
     skip = [d.get("src_user"), B.channel_username() or ""]
     base = clean(d["src"], skip)
+    full_skip = skip + [B.BOT_USERNAME, "delaijobchat"]
+    d["contacts"] = contacts(clean(d["src"], full_skip), full_skip)   # «🔁 Переписать ещё» — тоже заново
     g = gpt_rewrite(base)
     if g:
         g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), base), base)

@@ -1274,12 +1274,12 @@ def _expand_hl(word, g, src):
     return None
 
 
-MONTHS = r"(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)\w*"
+MONTHS_RE = r"(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)\w*"
 
 
 def keep_date(g, src):
     """Подмена / разовая смена на дату («На 1 декабря») — дата идёт первой в графике, нейросеть её теряет."""
-    m = re.search(rf"\b(\d{{1,2}})\s+({MONTHS})", src, re.I) or re.search(r"\b(\d{1,2})\.(\d{2})(?!\d)(?![.:]\d)", src)
+    m = re.search(rf"\b(\d{{1,2}})\s+({MONTHS_RE})", src, re.I) or re.search(r"\b(\d{1,2})\.(\d{2})(?!\d)(?![.:]\d)", src)
     if not m or not re.search(r"подмен|разов|на\s+\d{1,2}[\s.]|выход\w*\s+на\s+\d", src, re.I):
         return g
     date = f"{m.group(1)} {m.group(2).lower()}" if not m.group(2).isdigit() else f"{m.group(1)}.{m.group(2)}"

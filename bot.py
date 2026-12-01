@@ -183,6 +183,11 @@ def db_connect(path=None):
     CREATE TABLE IF NOT EXISTS sub_queue(user_id INTEGER, message_id INTEGER, ts INTEGER,
       PRIMARY KEY(user_id, message_id));
     """)
+    for tbl, col in (("subs", "paused_at INTEGER"), ("users", "member INTEGER"), ("users", "member_at INTEGER")):
+        try:
+            con.execute(f"ALTER TABLE {tbl} ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass   # колонка уже есть
     con.executescript(AN.SCHEMA)
     con.executescript(YM.SCHEMA)
     con.executescript(RM.SCHEMA)
@@ -320,6 +325,18 @@ def is_subscribed(uid):
     return st in ("creator", "administrator", "member") or (st == "restricted" and m.get("is_member"))
 
 
+def member(con, uid, max_age=1800):
+    """Подписан ли на канал — с кешем в users, чтобы не дёргать Telegram на каждую вакансию."""
+    r = con.execute("SELECT member, member_at FROM users WHERE id=?", (uid,)).fetchone()
+    now = int(time.time())
+    if r and r["member_at"] and now - r["member_at"] < max_age and r["member"] is not None:
+        return bool(r["member"])
+    ok = is_subscribed(uid)
+    con.execute("UPDATE users SET member=?, member_at=? WHERE id=?", (int(ok), now, uid))
+    con.commit()
+    return ok
+
+
 # Вход в подборку для обычного пользователя — кнопкой, без команд.
 # Пока тест: кнопку видят только админы. Открыть всем — PODBOR_FOR_ALL=1 в /etc/ddbot.env.
 PODBOR_FOR_ALL = os.environ.get("PODBOR_FOR_ALL", "") == "1"
@@ -454,6 +471,19 @@ def on_start(con, msg):
     send(chat, welcome(con, uid), professions_kb(uid))
 
 
+def retention(con, days=3, limit=400):
+    """По меткам: сколько из подписавшихся через бота ≥3 дня назад сейчас в канале.
+    Статус берём из кеша (до 6 ч), проверяем не больше limit человек за раз."""
+    old = int(time.time()) - days * 86400
+    rows = con.execute("SELECT id, source FROM users WHERE subscribed=1 AND sub_at IS NOT NULL AND sub_at<=? "
+                       "ORDER BY sub_at DESC LIMIT ?", (old, limit)).fetchall()
+    out = {}
+    for r in rows:
+        k, n = out.get(r["source"], (0, 0))
+        out[r["source"]] = (k + member(con, r["id"], 6 * 3600), n + 1)
+    return out
+
+
 def on_stats(con, msg):
     if msg["from"]["id"] not in ADMIN_IDS:
         return
@@ -473,7 +503,12 @@ def on_stats(con, msg):
     lines = [f"📊 <b>Статистика бота</b>",
              f"Всего: {total} · за 7 дней: {new7} · подписались через бота: {subs}", "",
              "<b>Источники</b> (пришли / подписались):"]
-    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['s'] or 0}" for r in live] or ["—"]
+    ret = retention(con)
+    def ret_txt(src):
+        k, n = ret.get(src, (0, 0))
+        return f" · через 3 дн. в канале {k}/{n}" if n else ""
+    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['s'] or 0}{ret_txt(r['source'])}"
+              for r in live] or ["—"]
     if dead:
         lines.append(f"• архив ({html.escape(', '.join(r['source'] or '—' for r in dead))}): "
                      f"{sum(r['c'] for r in dead)} / {sum(r['s'] or 0 for r in dead)} · /stats все")
@@ -1080,7 +1115,7 @@ def sub_callback(con, uid, chat_id, mid, data):
         q = pb_query(st)
         con.execute("INSERT INTO subs(user_id, query, active, created, day, sent_today, ping_at) "
                     "VALUES(?,?,1,?,?,0,NULL) ON CONFLICT(user_id) DO UPDATE SET query=excluded.query, "
-                    "active=1, ping_at=NULL", (uid, json.dumps(q, ensure_ascii=False), int(time.time()), ""))
+                    "active=1, ping_at=NULL, paused_at=NULL", (uid, json.dumps(q, ensure_ascii=False), int(time.time()), ""))
         con.commit()
         event(con, uid, "sub_on", json.dumps(q, ensure_ascii=False))
         pb_show(con, uid, chat_id, mid, st)
@@ -1088,6 +1123,11 @@ def sub_callback(con, uid, chat_id, mid, data):
                       f"<i>{html.escape(query_title(q))}</i>\n\n"
                       "Не больше 3 сообщений в день, ночью не беспокою. "
                       "Отписаться можно в один клик под любым сообщением рассылки.")
+        if uid not in ADMIN_IDS and not member(con, uid, 0):
+            con.execute("UPDATE subs SET paused_at=? WHERE user_id=?", (int(time.time()), uid))
+            con.commit()
+            send(chat_id, "☝️ Рассылка работает для подписчиков канала — подпишись, и она включится.",
+                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("✅ Я подписался", "sb:back")]]))
     elif data == "sb:off":
         con.execute("UPDATE subs SET active=0 WHERE user_id=?", (uid,))
         con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
@@ -1106,6 +1146,15 @@ def sub_callback(con, uid, chat_id, mid, data):
             pb_show(con, uid, chat_id, m["message_id"], st)
         else:
             send(chat_id, "🔎 <b>Подборка вакансий</b>\n\nКем хочешь работать?", pb_prof_kb())
+    elif data == "sb:back":
+        if member(con, uid, 0):
+            n = resume_sub(con, uid)
+            if not n:
+                edit(chat_id, mid, "✅ Рассылка снова работает. Пришлю, как выйдут вакансии под твой запрос.",
+                     sub_kb())
+        else:
+            send(chat_id, "Пока не вижу тебя в канале. Подпишись и нажми ещё раз 👇",
+                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("✅ Я вернулся", "sb:back")]]))
     elif data == "sb:keep":
         con.execute("UPDATE subs SET ping_at=NULL WHERE user_id=?", (uid,))
         con.commit()
@@ -1127,7 +1176,19 @@ def notify_subscribers(con, message_id):
 
 
 def deliver(con, sub, r, force=False):
-    """Сразу, если день и лимит не исчерпан; иначе — в очередь до сводки."""
+    """Сразу, если день и лимит не исчерпан; иначе — в очередь до сводки.
+    Рассылка — только подписчикам канала: отписался → пауза, вакансии копятся до возвращения."""
+    uid = sub["user_id"]
+    if not force and uid not in ADMIN_IDS:
+        if not member(con, uid):
+            con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)", (uid, r["message_id"], int(time.time())))
+            con.commit()
+            pause_sub(con, sub)
+            return "paused"
+        if sub["paused_at"]:   # вернулся в канал — снимаем паузу и отдаём накопленное одной сводкой
+            con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)", (uid, r["message_id"], int(time.time())))
+            resume_sub(con, uid)
+            return "resumed"
     now = msk_now()
     today = time.strftime("%Y-%m-%d", now)
     sent = sub["sent_today"] if sub["day"] == today else 0
@@ -1153,7 +1214,42 @@ def deliver(con, sub, r, force=False):
     return "sent"
 
 
+PAUSE_TEXT = ("⏸ <b>Рассылка вакансий на паузе</b>\n\n"
+              "Она работает для подписчиков канала — а тебя там сейчас нет. "
+              "Вернись, и я пришлю всё, что вышло под твой запрос, пока тебя не было.")
+
+
+def pause_sub(con, sub):
+    if sub["paused_at"]:
+        return   # уже предупредили — второй раз не пишем
+    uid = sub["user_id"]
+    con.execute("UPDATE subs SET paused_at=? WHERE user_id=?", (int(time.time()), uid))
+    con.commit()
+    event(con, uid, "sub_pause")
+    try:
+        send(uid, PAUSE_TEXT, kb([[("📢 Вернуться в канал", CHANNEL_INVITE)],
+                                  [("✅ Я вернулся", "sb:back"), ("🔕 Выключить", "sb:off")]]))
+    except TgError as e:
+        log.warning("pause %s: %s", uid, e)
+
+
+def resume_sub(con, uid):
+    con.execute("UPDATE subs SET paused_at=NULL WHERE user_id=?", (uid,))
+    con.commit()
+    event(con, uid, "sub_resume")
+    return send_digest(con, uid, force=True)
+
+
 def send_digest(con, uid, force=False):
+    sub0 = con.execute("SELECT * FROM subs WHERE user_id=?", (uid,)).fetchone()
+    if not force and sub0 and uid not in ADMIN_IDS:
+        if not member(con, uid):   # не в канале — очередь не трогаем, ждём возвращения
+            pause_sub(con, sub0)
+            return
+        if sub0["paused_at"]:
+            con.execute("UPDATE subs SET paused_at=NULL WHERE user_id=?", (uid,))
+            con.commit()
+            event(con, uid, "sub_resume")
     rows = con.execute(
         "SELECT v.*, p.text FROM sub_queue q JOIN vac v ON v.message_id=q.message_id "
         "JOIN posts p ON p.message_id=q.message_id WHERE q.user_id=? AND p.closed=0 ORDER BY v.date DESC",
@@ -1162,7 +1258,7 @@ def send_digest(con, uid, force=False):
     con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
     con.commit()
     if not rows or not sub or not (sub["active"] or force):
-        return
+        return 0
     q = json.loads(sub["query"])
     n = len(rows)
     lines = [f"🔔 <b>{n} {plural(n, 'новая вакансия', 'новые вакансии', 'новых вакансий')} под твой запрос</b>",
@@ -1172,6 +1268,7 @@ def send_digest(con, uid, force=False):
         lines.append(f"<i>…и ещё {n - 10} — все в подборке.</i>")
     send(uid, "\n".join(lines), sub_kb())
     event(con, uid, "sub_digest", str(n))
+    return n
 
 
 def ping_inactive(con, uid):

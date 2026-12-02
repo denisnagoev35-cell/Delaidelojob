@@ -247,9 +247,10 @@ render();
 })();
 </script>
 <script>
-// Директ: люди с utm_source=yandex идут в бота с меткой ya_<ClientID Метрики> (бот шлёт конверсии в Метрику), запасной вариант — ya_direct; остальные — как раньше (vk_ads_bot).
+// Директ: люди с utm_source=yandex идут в бота с меткой yc_<yclid> (номер клика Директа из адреса — есть сразу, не ждёт счётчик),
+// без yclid — ya_<ClientID Метрики>, запасной вариант — ya_direct; бот шлёт конверсии в Метрику. Остальные — как раньше (vk_ads_bot).
 // Для Директа кнопка канала серая, главная — бот: через бота подписываются примерно вдвое чаще (17.11: 6 из 9 против 5 из 39).
-(function(){try{var s=new URLSearchParams(location.search).get('utm_source');if(s==='yandex'){BOT_BASE='https://t.me/delaidelo24bot?start=ya_direct';botHref();try{ym(113889494,'getClientID',function(id){if(/^\d{6,30}$/.test(String(id))){BOT_BASE='https://t.me/delaidelo24bot?start=ya_'+id;botHref();}});}catch(e){}var ch=document.getElementById('ch-btn');ch.href='https://t.me/+rLkyxOu5GEo4YWFi';ch.className='btn btn-sec muted';}}catch(e){}})();
+(function(){try{var s=new URLSearchParams(location.search).get('utm_source');if(s==='yandex'){var yc=new URLSearchParams(location.search).get('yclid');if(/^\d{6,30}$/.test(yc||'')){BOT_BASE='https://t.me/delaidelo24bot?start=yc_'+yc;botHref();}else{BOT_BASE='https://t.me/delaidelo24bot?start=ya_direct';botHref();try{ym(113889494,'getClientID',function(id){if(/^\d{6,30}$/.test(String(id))){BOT_BASE='https://t.me/delaidelo24bot?start=ya_'+id;botHref();}});}catch(e){}}var ch=document.getElementById('ch-btn');ch.href='https://t.me/+rLkyxOu5GEo4YWFi';ch.className='btn btn-sec muted';}}catch(e){}})();
 </script>
 </body>
 </html>

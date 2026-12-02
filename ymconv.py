@@ -1,6 +1,7 @@
 """Офлайн-конверсии в Яндекс Метрику — чтобы Директ учился на запуске бота и подписке, а не на клике.
 
-Сайт /zarplata/ (utm_source=yandex) ведёт в бота с меткой ya_<ClientID Метрики>.
+Сайт /zarplata/ (utm_source=yandex) ведёт в бота с меткой yc_<yclid> (номер клика Директа из адреса страницы —
+есть всегда, не зависит от загрузки счётчика), а без yclid — ya_<ClientID Метрики>.
 Бот отправляет в Метрику две цели (тип «JavaScript-событие»):
   tg_start     — человек запустил бота;
   tg_subscribe — человек подписался на канал (бот проверяет сам 3 дня после запуска).
@@ -19,7 +20,8 @@ log = logging.getLogger("ddbot.ym")
 
 COUNTER = os.environ.get("YM_COUNTER", "").strip()
 TOKEN = os.environ.get("YM_TOKEN", "").strip()
-SRC_RE = re.compile(r"^ya_(\d{6,30})$")
+SRC_RE = re.compile(r"^(ya|yc)_(\d{6,30})$")
+YC = "y:"               # в ym_users.cid / ym_queue.cid: «y:<yclid>», иначе — ClientID
 T_START, T_SUB = "tg_start", "tg_subscribe"
 CHECK_DAYS = 3          # сколько дней после запуска проверять подписку
 CHECK_EVERY = 3600      # раз в час
@@ -45,9 +47,11 @@ def enabled():
 
 
 def parse(payload):
-    """'ya_<ClientID>' → ('ya_direct', ClientID); остальное — (payload, None)."""
+    """'ya_<ClientID>' → ('ya_direct', ClientID); 'yc_<yclid>' → ('ya_direct', 'y:<yclid>'); остальное — (payload, None)."""
     m = SRC_RE.match(payload or "")
-    return ("ya_direct", m.group(1)) if m else (payload, None)
+    if not m:
+        return payload, None
+    return "ya_direct", (YC + m.group(2) if m.group(1) == "yc" else m.group(2))
 
 
 def _queue(con, cid, target):
@@ -88,14 +92,15 @@ def _check(con):
             on_subscribed(con, uid)
 
 
-def _upload(rows):
-    csv = "ClientId,Target,DateTime\n" + "".join(f"{r['cid']},{r['target']},{r['ts']}\n" for r in rows)
+def _upload(rows, kind="CLIENT_ID"):
+    col = "Yclid" if kind == "YCLID" else "ClientId"
+    csv = f"{col},Target,DateTime\n" + "".join(f"{r['cid'][len(YC):] if r['cid'].startswith(YC) else r['cid']},{r['target']},{r['ts']}\n" for r in rows)
     bd = uuid.uuid4().hex
     body = (f'--{bd}\r\nContent-Disposition: form-data; name="file"; filename="conv.csv"\r\n'
             f"Content-Type: text/csv\r\n\r\n{csv}\r\n--{bd}--\r\n").encode()
     c = http.client.HTTPSConnection("api-metrika.yandex.net", timeout=30)
     try:
-        c.request("POST", f"/management/v1/counter/{COUNTER}/offline_conversions/upload?client_id_type=CLIENT_ID",
+        c.request("POST", f"/management/v1/counter/{COUNTER}/offline_conversions/upload?client_id_type={kind}",
                   body=body, headers={"Authorization": f"OAuth {TOKEN}",
                                       "Content-Type": f"multipart/form-data; boundary={bd}"})
         r = c.getresponse()
@@ -114,21 +119,26 @@ def tick(con):
     if enabled() and now >= _next["upload"]:
         _next["upload"] = now + UPLOAD_EVERY
         rows = con.execute("SELECT cid, target, ts FROM ym_queue WHERE sent=0 ORDER BY ts LIMIT 500").fetchall()
-        if rows:
+        groups = {"CLIENT_ID": [r for r in rows if not r["cid"].startswith(YC)],
+                  "YCLID": [r for r in rows if r["cid"].startswith(YC)]}
+        for kind, part in groups.items():   # отдельной загрузкой на каждый тип идентификатора
+            if not part:
+                continue
             try:
-                _upload(rows)
+                _upload(part, kind)
             except Exception as e:
-                log.warning("Метрика: не отправил %s конверсий: %s", len(rows), e)
+                log.warning("Метрика: не отправил %s конверсий (%s): %s", len(part), kind, e)
                 _next["upload"] = now + 1800
-                return
+                continue
             con.executemany("UPDATE ym_queue SET sent=1 WHERE cid=? AND target=?",
-                            [(r["cid"], r["target"]) for r in rows])
+                            [(r["cid"], r["target"]) for r in part])
             con.commit()
-            log.info("Метрика: отправлено %s конверсий", len(rows))
+            log.info("Метрика: отправлено %s конверсий (%s)", len(part), kind)
 
 
 def stats_line(con):
     n = lambda where, *a: con.execute("SELECT COUNT(*) FROM ym_queue WHERE " + where, a).fetchone()[0]
     starts, subs, wait = n("target=?", T_START), n("target=?", T_SUB), n("sent=0")
-    return (f"Метрика (Директ): запуски {starts}, подписки {subs}, ждут отправки {wait}"
+    yc = n("target=? AND cid LIKE 'y:%'", T_START)
+    return (f"Метрика (Директ): запуски {starts} (по yclid {yc}), подписки {subs}, ждут отправки {wait}"
             + ("" if enabled() else " (нет YM_TOKEN)"))

@@ -435,7 +435,7 @@ def on_start(con, msg):
     m = PRESET_RE.match(payload)
     if m and m.group(2) in T.PROFESSIONS:
         payload, preset = m.group(1), (m.group(2), m.group(3))
-    src, ym_cid = YM.parse(payload)   # ya_<ClientID Метрики> → ya_direct
+    src, ym_cid = YM.parse(payload)   # ya_<ClientID> / yc_<yclid> → ya_direct
     source = src if SOURCE_RE.match(src or "") else None
     touch_user(con, uid, source)
     event(con, uid, "start", source or "")

@@ -433,10 +433,17 @@ def publish(con, uid, chat_id, d):
     except Exception:
         B.log.exception("emp_notify %s", aid)
     where = "тебе в личку (тестовый режим)" if test_mode() else "в чате @delaijobchat"
+    try:   # не в канале — зовём: человек только что сказал, что ищет работу (ссылка «Бот приманки» — подписка учтётся)
+        in_channel = B.member(con, uid, 0)
+    except Exception:
+        in_channel = True
+    ch_txt = "" if in_channel else "📢 Пока ждёшь ответа — смотри свежие вакансии в канале, новые каждый день.\n\n"
+    ch_btn = [] if in_channel else [[("📢 Вакансии в канале", B.CHANNEL_INVITE)]]
     B.send(chat_id, f"✅ <b>Анкета опубликована</b> {where}.\n\n"
                     "Когда заведение нажмёт «Связаться», я сразу сообщу, кто интересуется.\n\n"
+                    f"{ch_txt}"
                     "Изменить или удалить — кнопка «📝 Моя анкета» ниже или команда /anketa",
-           B.kb([[("📝 Моя анкета", "an:start")]] + ([[PODBOR_BTN()]] if B.podbor_allowed(uid) else [])))
+           B.kb(ch_btn + [[("📝 Моя анкета", "an:start")]] + ([[PODBOR_BTN()]] if B.podbor_allowed(uid) else [])))
     if not test_mode():
         for a in B.ADMIN_IDS:
             try:

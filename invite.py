@@ -115,6 +115,15 @@ CLOSED_TEXT = ("🤝 <b>Позови друзей</b>\n\nНабор на это�
 
 # ---------- кому видна кнопка ----------
 
+def launch_ts(con):
+    """Когда включили INVITE_MODE=on. Кнопка и анонс — только тем, кто пришёл в бота после этого."""
+    v = _st_get(con, "iv:launch")
+    if v is None:
+        v = _now()
+        _st_set(con, "iv:launch", v)
+    return int(v)
+
+
 def eligible(con, uid):
     if not con:
         return False
@@ -126,6 +135,8 @@ def eligible(con, uid):
     u = B.get_user(con, uid)
     if not u or (u["first_seen"] or _now()) > _now() - ELIGIBLE_DAYS * 86400:
         return False
+    if (u["first_seen"] or 0) < launch_ts(con):
+        return False                       # старые подписчики — не трогаем, начинаем с новых
     return B.member(con, uid)
 
 
@@ -657,7 +668,9 @@ def ann_due(con, now=None):
         "WHERE (a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND u.subscribed=1 AND u.first_seen<=? "
         "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
         "AND u.id NOT IN (SELECT user_id FROM events WHERE ts>=? AND type IN ('remind','invite_ann')) "
-        "ORDER BY u.first_seen LIMIT ?", (now - 7 * 86400, now - ELIGIBLE_DAYS * 86400, day0, ANN_PER_TICK * 3)).fetchall()
+        "AND u.first_seen>=? "
+        "ORDER BY u.first_seen LIMIT ?", (now - 7 * 86400, now - ELIGIBLE_DAYS * 86400, day0, launch_ts(con),
+                                           ANN_PER_TICK * 3)).fetchall()
 
 
 def ann_tick(con):
@@ -690,6 +703,8 @@ def ann_tick(con):
 def tick(con):
     global _next, _con
     _con = con
+    if MODE == "on":
+        launch_ts(con)                     # запоминаем момент включения при первом заходе
     if not enabled() or time.time() < _next:
         return
     _next = time.time() + EVERY_SEC

@@ -18,6 +18,7 @@ import urllib.parse
 
 import anketa as AN
 import digest as DG
+import invite as IV
 import podbor as PB
 import posting as PO
 import remind as RM
@@ -192,6 +193,7 @@ def db_connect(path=None):
     con.executescript(YM.SCHEMA)
     con.executescript(RM.SCHEMA)
     con.executescript(PO.SCHEMA)
+    con.executescript(IV.SCHEMA)
     con.commit()
     return con
 
@@ -362,6 +364,8 @@ def professions_kb(uid=None):
         rows.append([PODBOR_BTN])
     if uid is not None and AN.allowed(uid):
         rows.append([("📝 Моя анкета", "an:start")])
+    if uid is not None and IV.enabled() and IV.allowed(uid):
+        rows.append([IV.menu_btn()])
     rows.append([("🏪 Я работодатель", "emp")])
     return kb(rows)
 
@@ -516,7 +520,7 @@ def on_stats(con, msg):
     lines += [f"• {T.PROFESSIONS.get(r['profession'], {}).get('name', r['profession'])}: {r['c']}"
               for r in by_prof] or ["—"]
     posts = q("SELECT COUNT(*) c FROM posts WHERE closed=0")[0]["c"]
-    lines += ["", f"Вакансий в базе бота: {posts}", YM.stats_line(con), RM.stats_line(con)]
+    lines += ["", f"Вакансий в базе бота: {posts}", YM.stats_line(con), RM.stats_line(con), IV.stats_line(con)]
     send(msg["chat"]["id"], "\n".join(lines))
 
 
@@ -536,6 +540,9 @@ def on_callback(con, cq):
 
     if data.startswith("po:"):
         PO.callback(con, uid, chat_id, mid, data)
+        return
+    if data.startswith("iv:"):
+        IV.callback(con, uid, chat_id, mid, data)
         return
     if data == "an:start":
         AN.start(con, uid, chat_id)
@@ -707,6 +714,8 @@ ADMIN_HELP = (
     "/anketa_pin — сообщение с кнопкой для закрепа в чате\n"
     "/kandidaty — анкеты глазами работодателя\n"
     "/empsubs — подписки работодателей\n\n"
+    "🤝 <b>Позови своих</b> (тест)\n"
+    "/priglas_help — команды приглашений: экран, анонс, демо, выплата, /ref\n\n"
     "📊 /stats — статистика бота (старые метки — в архиве; /stats все — полный список)\n"
     "❓ /help — этот список"
 )
@@ -718,6 +727,9 @@ def on_admin(con, msg, text):
     cmd = cmd.split("@")[0].lower()
     if cmd == "/help":
         send(chat, ADMIN_HELP)
+        return
+    if cmd in IV.CMDS:
+        IV.on_admin(con, chat, msg["from"]["id"], cmd, args)
         return
     if cmd == "/delpost":   # пост удалили из канала — убираем из базы (подборка, дайджест, /zp, рассылка)
         n = int(args[0]) if args and args[0].isdigit() else 0
@@ -1367,6 +1379,9 @@ def handle(con, upd):
             except Exception:
                 log.exception("analyze_post %s failed", post.get("message_id"))
         return
+    if "chat_member" in upd:
+        IV.on_chat_member(con, upd["chat_member"])
+        return
     if "callback_query" in upd:
         on_callback(con, upd["callback_query"])
         return
@@ -1380,6 +1395,8 @@ def handle(con, upd):
     elif text.split()[:1] == ["/anketa"] and AN.enabled():
         AN.start(con, uid, msg["chat"]["id"])
     elif AN.enabled() and AN.waiting(con, uid) and not text.startswith("/") and AN.on_message(con, msg):
+        pass
+    elif IV.waiting(con, uid) and not text.startswith("/") and IV.on_message(con, msg):
         pass
     elif PO.allowed(uid) and PO.on_message(con, msg):
         pass
@@ -1408,6 +1425,7 @@ def main():
     RM.init(sys.modules[__name__])
     ZP.init(sys.modules[__name__])
     PO.init(sys.modules[__name__])
+    IV.init(sys.modules[__name__])
     try:   # меню команд у кнопки «/» в Telegram
         cmds = [{"command": "start", "description": "Главное меню"}]
         if AN.enabled():
@@ -1419,7 +1437,7 @@ def main():
              AN.EMP_MODE or "выкл", DG.MODE)
     row = con.execute("SELECT value FROM state WHERE key='offset'").fetchone()
     offset = int(row["value"]) if row else None
-    allowed = ["message", "callback_query", "channel_post", "edited_channel_post"]
+    allowed = ["message", "callback_query", "channel_post", "edited_channel_post", "chat_member"]
     while True:
         try:
             # 25 с: запланированные посты выходят не позже чем через ~25 с после своей минуты
@@ -1452,6 +1470,10 @@ def main():
             PO.tick(con)
         except Exception:
             log.exception("posting tick failed")
+        try:
+            IV.tick(con)
+        except Exception:
+            log.exception("invite tick failed")
         try:
             ZP.export_tick(con)
         except Exception:

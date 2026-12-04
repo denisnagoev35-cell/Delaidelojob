@@ -1,0 +1,658 @@
+"""«🤝 Позови своих» — личные ссылки-приглашения в канал, 50 ₽ за живого вступившего.
+
+Как работает:
+- человек получает личную ссылку на канал (createChatInviteLink, имя inv<id>);
+- Telegram присылает боту chat_member: кто вступил и по какой ссылке — засчитываем хозяину ссылки;
+- через 7 дней проверяем, остался ли вступивший в канале; остался — +50 ₽ к выплате;
+- по понедельникам (от 150 ₽) бот спрашивает у человека телефон и банк для СБП и шлёт админу карточку
+  с «✅ Выплачено» / «❌ Отклонить»; переводит админ сам, телефон после выплаты стирается;
+- анонс кнопки — один раз, днём, тем, кто в канале 3+ дня; «Не интересно» убирает кнопку.
+
+Режим в /etc/ddbot.env: INVITE_MODE=test (по умолчанию) — всё видят только ADMIN_IDS, анонсов нет;
+on — для всех; off — выключено. Боту в канале нужно право «Приглашение пользователей».
+Команды админа: /priglas, /priglas_anons, /priglas_demo, /priglas_vyplata, /priglas_sbros,
+/ref Имя [цена] [потолок], /ref_limit ID N, /ref_list.
+"""
+import html
+import logging
+import os
+import re
+import time
+import urllib.parse
+
+log = logging.getLogger("invite")
+MODE = os.environ.get("INVITE_MODE", "test").strip().lower()
+
+PRICE = 50              # ₽ за живого вступившего
+CAP = 20                # человек на одну ссылку по умолчанию
+HOLD_DAYS = 7           # через сколько дней проверяем, остался ли
+MIN_PAY = 150           # выплата от
+PAY_WEEKDAY = 0         # понедельник
+ELIGIBLE_DAYS = 3       # кнопка — тем, кто знаком с ботом 3+ дня и сейчас в канале
+WINDOW_MSK = (12, 20)   # анонсы и запросы реквизитов — только днём
+ANN_PER_TICK = 5        # анонсов за заход (раз в 10 минут → ~30 в час)
+EVERY_SEC = 600
+DEMO_BASE = -900000     # id «демо-вступивших» для /priglas_demo
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS inv_links(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, label TEXT,
+  link TEXT UNIQUE, name TEXT, price INTEGER, cap INTEGER, created INTEGER, active INTEGER DEFAULT 1);
+CREATE TABLE IF NOT EXISTS inv_joins(user_id INTEGER PRIMARY KEY, link_id INTEGER, joined_at INTEGER,
+  status TEXT, checked_at INTEGER, pay_id INTEGER, has_un INTEGER, demo INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS inv_pay(id INTEGER PRIMARY KEY AUTOINCREMENT, link_id INTEGER, owner INTEGER,
+  amount INTEGER, n INTEGER, phone TEXT, bank TEXT, status TEXT, created INTEGER, done_at INTEGER);
+CREATE TABLE IF NOT EXISTS inv_ann(user_id INTEGER PRIMARY KEY, status TEXT, ts INTEGER);
+"""
+# inv_joins.status: wait — ждёт 7 дней; ok — остался, к выплате; left — вышел; over — сверх потолка;
+#   repeat — уже был в канале раньше; self — своя ссылка; rejected — отклонён при выплате
+# inv_pay.status: ask — ждём реквизиты; wait — у админа; paid; rejected
+# inv_ann.status: sent; more — нажал «Подробнее»; no — «Не интересно»
+
+B = None
+_con = None
+_next = 0
+IN_CHANNEL = ("creator", "administrator", "member")
+
+
+def init(bot_module):
+    global B
+    B = bot_module
+
+
+def enabled():
+    return MODE in ("on", "test")
+
+
+def _now():
+    return int(time.time())
+
+
+def _st_get(con, key):
+    r = con.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+    return r["value"] if r else None
+
+
+def _st_set(con, key, value):
+    if value is None:
+        con.execute("DELETE FROM state WHERE key=?", (key,))
+    else:
+        con.execute("INSERT INTO state(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+    con.commit()
+
+
+def _rub(n):
+    return f"{n:,}".replace(",", " ") + " ₽"
+
+
+# ---------- кому видна кнопка ----------
+
+def eligible(con, uid):
+    if not con:
+        return False
+    a = con.execute("SELECT status FROM inv_ann WHERE user_id=?", (uid,)).fetchone()
+    if a and a["status"] == "no":
+        return False
+    if con.execute("SELECT 1 FROM inv_links WHERE owner=? AND active=1", (uid,)).fetchone():
+        return True     # ссылка уже есть — кнопку не прячем, даже если вышел (увидит свои цифры)
+    u = B.get_user(con, uid)
+    if not u or (u["first_seen"] or _now()) > _now() - ELIGIBLE_DAYS * 86400:
+        return False
+    return B.member(con, uid)
+
+
+def allowed(uid, con=None):
+    if B is None:          # модуль не подключён (тесты отдельных частей бота)
+        return False
+    if MODE == "test":
+        return uid in B.ADMIN_IDS
+    if MODE != "on":
+        return False
+    return eligible(con or _con, uid)
+
+
+def menu_btn():
+    return (f"🤝 Позови своих · {PRICE} ₽", "iv:open")
+
+
+# ---------- тексты ----------
+
+def terms_text(price=PRICE, cap=CAP):
+    return ("🤝 <b>Позови своих</b>\n\n"
+            "Знаешь, кто ищет работу в ресторане, баре или кофейне? Отправь им свою ссылку на канал.\n\n"
+            f"• {price} ₽ за каждого, кто вступит по твоей ссылке и останется в канале через {HOLD_DAYS} дней\n"
+            f"• до {cap} человек ({_rub(price * cap)}); если приведёшь больше — напиши нам\n"
+            "• не засчитываются пустые аккаунты, боты, вышедшие и те, кто уже был в канале\n"
+            f"• выплата по понедельникам на СБП, от {_rub(MIN_PAY)}\n"
+            "• твою ссылку можно пересылать дальше — все, кто вступит по ней, засчитываются тебе")
+
+
+ANN_TEXT = ("👋 Привет! В боте появилось новое: если знаешь, кто ищет работу в ресторане, баре или кофейне, "
+            f"можешь позвать их в канал и получить {PRICE} ₽ за каждого.")
+
+SHARE_TEXT = ("Канал с вакансиями в ресторанах, барах и кофейнях Москвы и МО — ставка сразу в посте, "
+              "есть без опыта и подработки 👇")
+
+
+def share_url(link, text=SHARE_TEXT):
+    return "https://t.me/share/url?" + urllib.parse.urlencode({"url": link, "text": text})
+
+
+# ---------- ссылки ----------
+
+def get_link(con, owner):
+    return con.execute("SELECT * FROM inv_links WHERE owner=? AND active=1 ORDER BY id LIMIT 1",
+                       (owner,)).fetchone()
+
+
+def create_link(con, owner, label, price=PRICE, cap=CAP):
+    """Новая ссылка-приглашение. owner=None — ручная ссылка админа (мастера «Кости»)."""
+    name = (f"inv{owner}" if owner else f"ref {label}")[:32]
+    res = B.tg("createChatInviteLink", chat_id=B.CHANNEL, name=name)
+    link = res["invite_link"]
+    con.execute("INSERT INTO inv_links(owner, label, link, name, price, cap, created) VALUES(?,?,?,?,?,?,?)",
+                (owner, label, link, name, price, cap, _now()))
+    con.commit()
+    return con.execute("SELECT * FROM inv_links WHERE link=?", (link,)).fetchone()
+
+
+def counts(con, link_id):
+    r = {row["status"]: row["c"] for row in con.execute(
+        "SELECT status, COUNT(*) c FROM inv_joins WHERE link_id=? GROUP BY status", (link_id,))}
+    paid = con.execute("SELECT COALESCE(SUM(amount),0) s FROM inv_pay WHERE link_id=? AND status='paid'",
+                       (link_id,)).fetchone()["s"]
+    to_pay = con.execute("SELECT COUNT(*) c FROM inv_joins j WHERE link_id=? AND status='ok' AND "
+                         "(pay_id IS NULL OR pay_id IN (SELECT id FROM inv_pay WHERE status IN ('ask','wait')))",
+                         (link_id,)).fetchone()["c"]
+    return {"joined": sum(r.values()) - r.get("self", 0) - r.get("repeat", 0), "repeat": r.get("repeat", 0), "wait": r.get("wait", 0), "ok": r.get("ok", 0),
+            "left": r.get("left", 0), "over": r.get("over", 0), "to_pay": to_pay, "paid": paid,
+            "counted": r.get("wait", 0) + r.get("ok", 0)}
+
+
+def screen(con, ln):
+    c = counts(con, ln["id"])
+    lines = ["🤝 <b>Позови своих</b>", "", f"Твоя ссылка: {html.escape(ln['link'])}", "",
+             f"👥 Вступили: {c['joined']}",
+             f"⏳ На проверке: {c['wait']}",
+             f"✅ К выплате: {_rub(c['to_pay'] * ln['price'])} · выплачено: {_rub(c['paid'])}"]
+    if c["left"]:
+        lines.append(f"🚪 Вышли до проверки: {c['left']}")
+    if c["repeat"]:
+        lines.append(f"↩️ Уже были в канале (не засчитаны): {c['repeat']}")
+    if c["counted"] >= ln["cap"]:
+        lines += ["", f"🔥 Ты дошёл до потолка {ln['cap']} человек — напиши нам, если можешь привести ещё."]
+    else:
+        lines += ["", f"Засчитано {c['counted']} из {ln['cap']}. Деньги — через {HOLD_DAYS} дней после вступления, "
+                      "если человек остался в канале."]
+    return "\n".join(lines)
+
+
+def screen_kb(ln):
+    return B.kb([[("📤 Переслать друзьям", share_url(ln["link"]))],
+                 [("💼 Переслать вакансию", "iv:vac")],
+                 [("ℹ️ Условия", "iv:terms")]])
+
+
+def fresh_posts(con, limit=5, days=7):
+    rows = con.execute("SELECT message_id, text FROM posts WHERE closed=0 AND date>=? ORDER BY date DESC LIMIT 40",
+                       (_now() - days * 86400,)).fetchall()
+    out, seen = [], set()
+    for r in rows:
+        t = B.vac_title(r["text"], limit=40)
+        if t == "Вакансия" or t in seen:
+            continue
+        seen.add(t)
+        out.append((r["message_id"], t))
+        if len(out) >= limit:
+            break
+    return out
+
+
+# ---------- экраны для человека ----------
+
+def open_screen(con, uid, chat_id, mid=None):
+    ln = get_link(con, uid)
+    if ln:
+        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln)) if mid else B.send(chat_id, screen(con, ln), screen_kb(ln))
+        return
+    t, m = terms_text(), B.kb([[("Получить ссылку", "iv:get")]])
+    B.edit(chat_id, mid, t, m) if mid else B.send(chat_id, t, m)
+
+
+def callback(con, uid, chat_id, mid, data):
+    if data == "iv:paid" or data.startswith("iv:paid:") or data.startswith("iv:rej:"):
+        if uid in B.ADMIN_IDS:
+            admin_pay_cb(con, chat_id, mid, data)
+        return
+    if data == "iv:no":
+        _ann_mark(con, uid, "no")
+        B.event(con, uid, "invite_ann_no")
+        B.edit(chat_id, mid, "Понял, больше не напомню 👍")
+        return
+    if not allowed(uid, con):
+        return
+    if data == "iv:more":
+        _ann_mark(con, uid, "more")
+        B.event(con, uid, "invite_ann_more")
+        open_screen(con, uid, chat_id)
+    elif data == "iv:open":
+        B.event(con, uid, "invite_open")
+        open_screen(con, uid, chat_id)
+    elif data == "iv:get":
+        ln = get_link(con, uid)
+        if not ln:
+            try:
+                ln = create_link(con, uid, str(uid))
+            except B.TgError as e:
+                log.warning("createChatInviteLink %s: %s", uid, e)
+                msg = "Не получилось создать ссылку, попробуй чуть позже."
+                if uid in B.ADMIN_IDS:
+                    msg += (f"\n\n<i>Для админа: {html.escape(str(e))}\nПроверь, что у бота в канале есть право "
+                            "«Приглашение пользователей».</i>")
+                B.send(chat_id, msg)
+                return
+            B.event(con, uid, "invite_link")
+        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln))
+    elif data == "iv:terms":
+        ln = get_link(con, uid)
+        back = [[("← Назад", "iv:back")]] if ln else [[("Получить ссылку", "iv:get")]]
+        B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(), B.kb(back))
+    elif data == "iv:back":
+        open_screen(con, uid, chat_id, mid)
+    elif data == "iv:vac":
+        ln = get_link(con, uid)
+        if not ln:
+            return
+        posts = fresh_posts(con)
+        if not posts:
+            B.send(chat_id, "Свежих вакансий за неделю пока нет — перешли друзьям ссылку на канал.")
+            return
+        rows = [[(f"📤 {t}", share_url(ln["link"], f"{t} — и другие вакансии со ставками в канале 👇"))]
+                for _, t in posts]
+        B.send(chat_id, "💼 Выбери вакансию — Telegram предложит, кому её отправить. "
+                        "В сообщении будет твоя ссылка на канал.", B.kb(rows + [[("← Назад", "iv:back")]]))
+
+
+# ---------- вступления (chat_member) ----------
+
+def _notify(uid, text):
+    if not uid or uid < 0:
+        return
+    try:
+        B.send(uid, text)
+    except B.TgError as e:
+        log.warning("invite notify %s: %s", uid, e)
+
+
+def on_chat_member(con, cm):
+    uname = (cm.get("chat", {}).get("username") or "").lower()
+    if not B.channel_username() or uname != B.channel_username().lower():
+        return
+    old, new = cm.get("old_chat_member", {}), cm.get("new_chat_member", {})
+    user = new.get("user") or {}
+    uid = user.get("id")
+    if not uid or user.get("is_bot"):
+        return
+    was_in = old.get("status") in IN_CHANNEL or (old.get("status") == "restricted" and old.get("is_member"))
+    is_in = new.get("status") in IN_CHANNEL or (new.get("status") == "restricted" and new.get("is_member"))
+    if was_in and not is_in:
+        if con.execute("UPDATE inv_joins SET status='left', checked_at=? WHERE user_id=? AND status='wait'",
+                       (_now(), uid)).rowcount:
+            con.commit()
+        return
+    if was_in or not is_in:
+        return
+    il = cm.get("invite_link") or {}
+    ln = None
+    if il.get("invite_link"):
+        ln = con.execute("SELECT * FROM inv_links WHERE link=?", (il["invite_link"],)).fetchone()
+    if not ln and il.get("name"):
+        ln = con.execute("SELECT * FROM inv_links WHERE name=? ORDER BY id DESC LIMIT 1", (il["name"],)).fetchone()
+    if not ln:
+        return
+    register_join(con, ln, uid, bool(user.get("username")))
+
+
+def register_join(con, ln, uid, has_un, demo=0, ts=None):
+    if con.execute("SELECT 1 FROM inv_joins WHERE user_id=?", (uid,)).fetchone():
+        return "dup"                      # засчитываем только первое вступление по любой ссылке
+    u = B.get_user(con, uid) if uid > 0 else None
+    if ln["owner"] == uid:
+        status = "self"
+    elif u and u["sub_at"]:
+        status = "repeat"                 # уже подписывался раньше через бота
+    elif counts(con, ln["id"])["counted"] >= ln["cap"]:
+        status = "over"
+    else:
+        status = "wait"
+    con.execute("INSERT INTO inv_joins(user_id, link_id, joined_at, status, has_un, demo) VALUES(?,?,?,?,?,?)",
+                (uid, ln["id"], ts or _now(), status, int(has_un), demo))
+    con.commit()
+    if status == "wait":
+        c = counts(con, ln["id"])
+        _notify(ln["owner"], f"🎉 По твоей ссылке вступил новый человек. +{ln['price']} ₽ через {HOLD_DAYS} дней, "
+                             f"если он останется в канале.\nЗасчитано {c['counted']} из {ln['cap']}.")
+        if c["counted"] == ln["cap"]:
+            _notify(ln["owner"], f"🔥 Ты дошёл до потолка {ln['cap']} человек! Напиши нам, если можешь привести ещё.")
+    return status
+
+
+def _in_channel(uid):
+    try:
+        m = B.tg("getChatMember", chat_id=B.CHANNEL, user_id=uid)
+    except B.TgError as e:
+        log.warning("invite getChatMember %s: %s", uid, e)
+        return None
+    st = m.get("status")
+    return st in IN_CHANNEL or (st == "restricted" and bool(m.get("is_member")))
+
+
+def check_due(con, now=None, limit=50):
+    """Прошло 7 дней — остался ли в канале. Демо-вступившие считаются оставшимися."""
+    now = now or _now()
+    rows = con.execute("SELECT j.*, l.owner, l.price FROM inv_joins j JOIN inv_links l ON l.id=j.link_id "
+                       "WHERE j.status='wait' AND j.joined_at<=? LIMIT ?", (now - HOLD_DAYS * 86400, limit)).fetchall()
+    for r in rows:
+        stay = True if r["demo"] else _in_channel(r["user_id"])
+        if stay is None:
+            continue
+        con.execute("UPDATE inv_joins SET status=?, checked_at=? WHERE user_id=?",
+                    ("ok" if stay else "left", now, r["user_id"]))
+        con.commit()
+        if stay and not r["demo"]:
+            _notify(r["owner"], f"✅ Проверка прошла: +{r['price']} ₽ к выплате.")
+
+
+# ---------- выплаты ----------
+
+def flags(con, pay_id):
+    js = con.execute("SELECT joined_at, has_un FROM inv_joins WHERE pay_id=? ORDER BY joined_at", (pay_id,)).fetchall()
+    out = []
+    ts = [j["joined_at"] for j in js]
+    burst = max((sum(1 for t in ts if s <= t < s + 3600) for s in ts), default=0)
+    if burst > 10:
+        out.append(f"{burst} вступлений за час")
+    no_un = sum(1 for j in js if not j["has_un"])
+    if len(js) >= 4 and no_un * 2 > len(js):
+        out.append(f"без юзернейма {no_un} из {len(js)}")
+    return out
+
+
+def start_payouts(con, force_owner=None):
+    """Собрать выплаты: ок-вступившие без выплаты. force_owner — тест: только ему и без минимума."""
+    q = ("SELECT l.id, l.owner, l.label, l.price, COUNT(*) n FROM inv_joins j JOIN inv_links l ON l.id=j.link_id "
+         "WHERE j.status='ok' AND j.pay_id IS NULL GROUP BY l.id")
+    made = 0
+    for r in con.execute(q).fetchall():
+        if force_owner is not None and r["owner"] != force_owner:
+            continue
+        amount = r["n"] * r["price"]
+        if force_owner is None and amount < MIN_PAY:
+            continue
+        if con.execute("SELECT 1 FROM inv_pay WHERE link_id=? AND status IN ('ask','wait')", (r["id"],)).fetchone():
+            continue
+        status = "ask" if r["owner"] else "wait"     # у ручных ссылок («Кость») реквизиты у админа
+        cur = con.execute("INSERT INTO inv_pay(link_id, owner, amount, n, status, created) VALUES(?,?,?,?,?,?)",
+                          (r["id"], r["owner"], amount, r["n"], status, _now()))
+        pid = cur.lastrowid
+        con.execute("UPDATE inv_joins SET pay_id=? WHERE link_id=? AND status='ok' AND pay_id IS NULL", (pid, r["id"]))
+        con.commit()
+        made += 1
+        if status == "ask":
+            _st_set(con, f"iv:wait:{r['owner']}", pid)
+            _notify(r["owner"], f"💸 <b>К выплате {_rub(amount)}</b> ({r['n']} чел.)\n\n"
+                                "Напиши одним сообщением номер телефона и банк для перевода по СБП, например:\n"
+                                "<code>+7 900 123-45-67 Т-Банк</code>\n\n"
+                                "Номер нужен только для перевода и удаляется сразу после выплаты.")
+        else:
+            admin_card(con, pid)
+    return made
+
+
+def waiting(con, uid):
+    return _st_get(con, f"iv:wait:{uid}") is not None
+
+
+PHONE_RE = re.compile(r"(\+?[78][\s\-()]*\d(?:[\s\-()]*\d){9})")
+
+
+def on_message(con, msg):
+    uid = msg["from"]["id"]
+    pid = _st_get(con, f"iv:wait:{uid}")
+    if pid is None:
+        return False
+    text = (msg.get("text") or "").strip()
+    m = PHONE_RE.search(text)
+    bank = (text[:m.start()] + " " + text[m.end():]).strip(" ,.;—-") if m else ""
+    if not m or len(bank) < 2:
+        B.send(msg["chat"]["id"], "Не разобрал. Напиши номер и банк одним сообщением, например:\n"
+                                  "<code>+7 900 123-45-67 Т-Банк</code>")
+        return True
+    digits = re.sub(r"\D", "", m.group(1))
+    phone = "+7" + digits[1:] if len(digits) == 11 else digits
+    con.execute("UPDATE inv_pay SET phone=?, bank=?, status='wait' WHERE id=? AND status='ask'", (phone, bank[:40], int(pid)))
+    con.commit()
+    _st_set(con, f"iv:wait:{uid}", None)
+    B.send(msg["chat"]["id"], "Спасибо! Переведём в ближайшее время — пришлю сообщение, когда деньги уйдут.")
+    admin_card(con, int(pid))
+    return True
+
+
+def admin_card(con, pid):
+    p = con.execute("SELECT p.*, l.label FROM inv_pay p JOIN inv_links l ON l.id=p.link_id WHERE p.id=?", (pid,)).fetchone()
+    if not p:
+        return
+    who = f"ID {p['owner']}" if p["owner"] else f"ручная ссылка «{html.escape(p['label'] or '')}»"
+    if p["owner"]:
+        u = None
+        try:
+            u = B.tg("getChat", chat_id=p["owner"])
+        except B.TgError:
+            pass
+        if u:
+            nm = html.escape(" ".join(x for x in (u.get("first_name"), u.get("last_name")) if x) or "—")
+            who = f"{nm} (@{html.escape(u['username'])})" if u.get("username") else f"{nm} · ID {p['owner']}"
+    fl = flags(con, pid)
+    req = f"СБП: {html.escape(p['phone'])} · {html.escape(p['bank'] or '')}" if p["phone"] else "реквизиты — у тебя"
+    t = (f"💸 <b>Выплата №{pid}</b>: {who}\n{p['n']} чел. · <b>{_rub(p['amount'])}</b>\n{req}\n"
+         f"⚠️ флажки: {', '.join(fl) if fl else 'нет'}")
+    for a in B.ADMIN_IDS:
+        try:
+            B.send(a, t, B.kb([[("✅ Выплачено", f"iv:paid:{pid}"), ("❌ Отклонить", f"iv:rej:{pid}")]]))
+        except B.TgError as e:
+            log.warning("invite admin card %s: %s", a, e)
+
+
+def admin_pay_cb(con, chat_id, mid, data):
+    _, act, pid = data.split(":")
+    pid = int(pid)
+    p = con.execute("SELECT * FROM inv_pay WHERE id=?", (pid,)).fetchone()
+    if not p or p["status"] in ("paid", "rejected"):
+        B.edit(chat_id, mid, f"Выплата №{pid} уже закрыта.")
+        return
+    if act == "paid":
+        con.execute("UPDATE inv_pay SET status='paid', done_at=?, phone=NULL, bank=NULL WHERE id=?", (_now(), pid))
+        con.commit()
+        _notify(p["owner"], f"💸 Выплата {_rub(p['amount'])} отправлена. Спасибо, что зовёшь своих!")
+        B.edit(chat_id, mid, f"✅ Выплата №{pid} · {_rub(p['amount'])} — отмечена, номер удалён.")
+    else:
+        con.execute("UPDATE inv_pay SET status='rejected', done_at=?, phone=NULL, bank=NULL WHERE id=?", (_now(), pid))
+        con.execute("UPDATE inv_joins SET status='rejected' WHERE pay_id=?", (pid,))
+        con.commit()
+        if p["owner"]:
+            _st_set(con, f"iv:wait:{p['owner']}", None)
+        _notify(p["owner"], "Выплату не подтвердили: вступившие по ссылке не прошли проверку. "
+                            "Если это ошибка — напиши нам.")
+        B.edit(chat_id, mid, f"❌ Выплата №{pid} отклонена, человеку сообщили.")
+
+
+# ---------- анонс ----------
+
+def _ann_mark(con, uid, status):
+    con.execute("INSERT INTO inv_ann(user_id, status, ts) VALUES(?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET status=excluded.status, ts=excluded.ts", (uid, status, _now()))
+    con.commit()
+
+
+def ann_kb():
+    return B.kb([[("🤝 Подробнее", "iv:more"), ("Не интересно", "iv:no")]])
+
+
+def send_ann(con, uid):
+    B.send(uid, ANN_TEXT, ann_kb())
+    _ann_mark(con, uid, "sent")
+    B.event(con, uid, "invite_ann")
+
+
+def ann_due(con, now=None):
+    """Кому пора анонс: знает бота 3+ дня, подписан, не отказывался от напоминаний, сегодня ему не писали."""
+    now = now or _now()
+    day0 = now - (now + 3 * 3600) % 86400            # полночь МСК
+    return con.execute(
+        "SELECT u.id FROM users u LEFT JOIN inv_ann a ON a.user_id=u.id LEFT JOIN remind r ON r.user_id=u.id "
+        "WHERE a.user_id IS NULL AND u.subscribed=1 AND u.first_seen<=? "
+        "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
+        "AND u.id NOT IN (SELECT user_id FROM events WHERE ts>=? AND type IN ('remind','invite_ann')) "
+        "ORDER BY u.first_seen LIMIT ?", (now - ELIGIBLE_DAYS * 86400, day0, ANN_PER_TICK * 3)).fetchall()
+
+
+def ann_tick(con):
+    if MODE != "on":
+        return
+    h = B.msk_now().tm_hour
+    if not (WINDOW_MSK[0] <= h < WINDOW_MSK[1]):
+        return
+    sent = 0
+    for r in ann_due(con):
+        if sent >= ANN_PER_TICK:
+            break
+        uid = r["id"]
+        if not B.member(con, uid):
+            continue
+        if con.execute("SELECT 1 FROM sub_queue WHERE user_id=?", (uid,)).fetchone():
+            continue                              # ждёт сводку вакансий — не перебиваем
+        try:
+            send_ann(con, uid)
+            sent += 1
+        except B.TgError as e:
+            _ann_mark(con, uid, "blocked" if "blocked" in str(e) or "deactivated" in str(e) else "error")
+
+
+def tick(con):
+    global _next, _con
+    _con = con
+    if not enabled() or time.time() < _next:
+        return
+    _next = time.time() + EVERY_SEC
+    check_due(con)
+    now = B.msk_now()
+    if MODE == "on" and now.tm_wday == PAY_WEEKDAY and now.tm_hour >= WINDOW_MSK[0]:
+        week = time.strftime("%Y-%W", now)
+        if _st_get(con, "iv:paid_week") != week:
+            start_payouts(con)
+            _st_set(con, "iv:paid_week", week)
+    ann_tick(con)
+
+
+# ---------- админ ----------
+
+ADMIN_HELP = ("🤝 <b>Позови своих</b> (режим: {mode})\n"
+              "/priglas — экран человека: условия, ссылка, счётчики\n"
+              "/priglas_anons — прислать себе анонс кнопки\n"
+              "/priglas_demo — добавить себе 4 проверенных и 1 свежего «демо-вступившего»\n"
+              "/priglas_vyplata — запустить выплату сейчас (себе, без понедельника и минимума)\n"
+              "/priglas_sbros — убрать демо-данные\n"
+              "/ref Имя [цена] [потолок] — ручная ссылка, напр. мастеру «Кости»: <code>/ref Сергей 50 60</code>\n"
+              "/ref_limit ID N — поднять потолок человеку\n"
+              "/ref_list — все ссылки с цифрами")
+
+CMDS = ("/priglas", "/priglas_anons", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
+        "/ref", "/ref_limit", "/ref_list", "/priglas_help")
+
+
+def on_admin(con, chat, uid, cmd, args):
+    if cmd == "/priglas_help":
+        B.send(chat, ADMIN_HELP.format(mode=MODE))
+    elif cmd == "/priglas":
+        open_screen(con, uid, chat)
+    elif cmd == "/priglas_anons":
+        B.send(chat, ANN_TEXT, ann_kb())
+    elif cmd == "/priglas_demo":
+        ln = get_link(con, uid)
+        if not ln:
+            B.send(chat, "Сначала получи ссылку: /priglas → «Получить ссылку».")
+            return
+        base = DEMO_BASE - con.execute("SELECT COUNT(*) c FROM inv_joins WHERE demo=1").fetchone()["c"]
+        old = _now() - (HOLD_DAYS + 1) * 86400
+        for i in range(4):
+            register_join(con, ln, base - i, has_un=(i % 2 == 0), demo=1, ts=old + i * 600)
+        register_join(con, ln, base - 4, has_un=True, demo=1)
+        check_due(con)
+        B.send(chat, "🧪 Добавил 5 демо-вступивших: 4 прошли проверку 7 дней, 1 на проверке.")
+        open_screen(con, uid, chat)
+    elif cmd == "/priglas_vyplata":
+        check_due(con)
+        if not start_payouts(con, force_owner=uid):
+            B.send(chat, "Нечего выплачивать: нет проверенных вступивших без выплаты (или выплата уже ждёт). "
+                         "Для демо — /priglas_demo.")
+    elif cmd == "/priglas_sbros":
+        pids = [r["pay_id"] for r in con.execute("SELECT DISTINCT pay_id FROM inv_joins WHERE demo=1 AND pay_id IS NOT NULL")]
+        n = con.execute("DELETE FROM inv_joins WHERE demo=1").rowcount
+        for p in pids:
+            con.execute("DELETE FROM inv_pay WHERE id=?", (p,))
+        con.commit()
+        _st_set(con, f"iv:wait:{uid}", None)
+        B.send(chat, f"🧹 Убрал демо-вступивших: {n}, выплат: {len(pids)}.")
+    elif cmd == "/ref":
+        if not args:
+            B.send(chat, "Формат: <code>/ref Сергей 50 60</code> — имя, цена (по умолчанию 50), потолок (20).")
+            return
+        nums = [a for a in args if a.isdigit()]
+        label = " ".join(a for a in args if not a.isdigit())[:24] or "без имени"
+        price = int(nums[0]) if nums else PRICE
+        cap = int(nums[1]) if len(nums) > 1 else CAP
+        try:
+            ln = create_link(con, None, label, price, cap)
+        except B.TgError as e:
+            B.send(chat, f"❌ {html.escape(str(e))}\nНужно право бота «Приглашение пользователей» в канале.")
+            return
+        B.send(chat, f"🔗 Ссылка для «{html.escape(label)}»: {ln['link']}\n{price} ₽ за живого, потолок {cap}. "
+                     f"Считается так же — через {HOLD_DAYS} дней, карточка выплаты придёт тебе.")
+    elif cmd == "/ref_limit":
+        if len(args) < 2 or not args[1].isdigit():
+            B.send(chat, "Формат: <code>/ref_limit 123456789 40</code>")
+            return
+        n = con.execute("UPDATE inv_links SET cap=? WHERE owner=? AND active=1", (int(args[1]), int(args[0]))).rowcount
+        con.commit()
+        B.send(chat, f"Потолок {args[1]} для ID {args[0]}." if n else "Ссылки у этого ID нет.")
+        if n:
+            _notify(int(args[0]), f"🔥 Потолок поднят до {args[1]} человек — зови дальше!")
+    elif cmd == "/ref_list":
+        rows = con.execute("SELECT * FROM inv_links WHERE active=1 ORDER BY id DESC LIMIT 30").fetchall()
+        if not rows:
+            B.send(chat, "Ссылок пока нет.")
+            return
+        out = ["🔗 <b>Ссылки-приглашения</b>"]
+        for ln in rows:
+            c = counts(con, ln["id"])
+            who = f"ID {ln['owner']}" if ln["owner"] else html.escape(ln["label"] or "")
+            out.append(f"• {who}: вступили {c['joined']} · проверка {c['wait']} · ок {c['ok']} · вышли {c['left']} · "
+                       f"выплачено {_rub(c['paid'])}")
+        B.send(chat, "\n".join(out))
+
+
+def stats_line(con):
+    r = con.execute("SELECT COUNT(*) n, SUM(status IN ('wait','ok')) c, SUM(status='ok') ok FROM inv_joins "
+                    "WHERE demo=0").fetchone()
+    links = con.execute("SELECT COUNT(*) c FROM inv_links").fetchone()["c"]
+    paid = con.execute("SELECT COALESCE(SUM(amount),0) s FROM inv_pay WHERE status='paid' AND id NOT IN "
+                       "(SELECT pay_id FROM inv_joins WHERE demo=1 AND pay_id IS NOT NULL)").fetchone()["s"]
+    a = {row["status"]: row["c"] for row in con.execute("SELECT status, COUNT(*) c FROM inv_ann GROUP BY status")}
+    line = (f"Приглашения ({MODE}): ссылок {links} · вступили {r['n'] or 0} · засчитано {r['c'] or 0} · "
+            f"через {HOLD_DAYS} дн. в канале {r['ok'] or 0} · выплачено {_rub(paid)}")
+    if r["ok"] and paid:
+        line += f" · ≈{_rub(round(paid / r['ok']))} за живого"
+    if a:
+        line += (f"\nАнонс: отправлено {sum(a.values())} · подробнее {a.get('more', 0)} · "
+                 f"не интересно {a.get('no', 0)}")
+    return line

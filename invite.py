@@ -146,7 +146,10 @@ SHARE_TEXT = ("Канал с вакансиями в ресторанах, ба�
 
 
 def share_url(link, text=SHARE_TEXT):
-    return "https://t.me/share/url?" + urllib.parse.urlencode({"url": link, "text": text}, quote_via=urllib.parse.quote)
+    q = {"url": link}
+    if text:
+        q["text"] = text
+    return "https://t.me/share/url?" + urllib.parse.urlencode(q, quote_via=urllib.parse.quote)
 
 
 # ---------- ссылки ----------
@@ -182,7 +185,7 @@ def counts(con, link_id):
 
 def screen(con, ln):
     c = counts(con, ln["id"])
-    lines = ["🤝 <b>Позови друзей</b>", "", f"Твоя ссылка: {html.escape(ln['link'])}", "",
+    lines = ["🤝 <b>Позови друзей</b>", "", f"Твоя ссылка (нажми, чтобы скопировать):\n<code>{html.escape(ln['link'])}</code>", "",
              f"👥 Вступили: {c['joined']}",
              f"⏳ На проверке: {c['wait']}",
              f"✅ К выплате: {_rub(c['to_pay'] * ln['price'])} · выплачено: {_rub(c['paid'])}"]
@@ -195,11 +198,16 @@ def screen(con, ln):
     else:
         lines += ["", f"Засчитано {c['counted']} из {ln['cap']}. Деньги — через {HOLD_DAYS} дней после вступления, "
                       "если человек остался в канале."]
+    lines += ["", "📤 <b>С готовым текстом</b> — Telegram предложит выбрать чат, текст про канал уже будет вставлен, "
+                  "его можно поправить перед отправкой.",
+              "✍️ <b>Только ссылка</b> — отправишь ссылку и напишешь своими словами. "
+              "Или просто скопируй ссылку выше и вставь куда угодно."]
     return "\n".join(lines)
 
 
 def screen_kb(ln):
-    return B.kb([[("📤 Переслать друзьям", share_url(ln["link"]))],
+    return B.kb([[("📤 С готовым текстом", share_url(ln["link"]))],
+                 [("✍️ Только ссылка", share_url(ln["link"], None))],
                  [("💼 Переслать вакансию", "iv:vac")],
                  [("ℹ️ Условия", "iv:terms")]])
 
@@ -282,7 +290,7 @@ def callback(con, uid, chat_id, mid, data):
         rows = [[(f"📤 {t}", share_url(ln["link"], f"{t} — и другие вакансии со ставками в канале 👇"))]
                 for _, t in posts]
         B.send(chat_id, "💼 Выбери вакансию — Telegram предложит, кому её отправить. "
-                        "В сообщении будет твоя ссылка на канал.", B.kb(rows + [[("← Назад", "iv:back")]]))
+                        "Текст с вакансией и твоей ссылкой уже будет вставлен, его можно поправить перед отправкой.", B.kb(rows + [[("← Назад", "iv:back")]]))
 
 
 # ---------- вступления (chat_member) ----------

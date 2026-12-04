@@ -132,7 +132,7 @@ def terms_text(price=PRICE, cap=CAP):
     return ("🤝 <b>Позови друзей</b>\n\n"
             "Знаешь, кто ищет работу в ресторане, баре или кофейне? Отправь им свою ссылку на канал.\n\n"
             f"• {price} ₽ за каждого, кто вступит по твоей ссылке и останется в канале через {HOLD_DAYS} дней\n"
-            f"• до {cap} человек ({_rub(price * cap)}); если приведёшь больше — напиши {CONTACT}\n"
+            f"• до {cap} человек ({_rub(price * cap)}); если приведёшь больше — напиши {CONTACT}, поднимем лимит\n"
             "• не засчитываются пустые аккаунты, боты, вышедшие и те, кто уже был в канале\n"
             f"• выплата по понедельникам на СБП, от {_rub(MIN_PAY)}\n"
             "• твою ссылку можно пересылать дальше — все, кто вступит по ней, засчитываются тебе")
@@ -191,7 +191,7 @@ def screen(con, ln):
     if c["repeat"]:
         lines.append(f"↩️ Уже были в канале (не засчитаны): {c['repeat']}")
     if c["counted"] >= ln["cap"]:
-        lines += ["", f"🔥 Ты дошёл до потолка {ln['cap']} человек — напиши {CONTACT}, если можешь привести ещё."]
+        lines += ["", f"🔥 Ты дошёл до лимита {ln['cap']} человек! Напиши {CONTACT} — поднимем, если можешь привести ещё."]
     else:
         lines += ["", f"Засчитано {c['counted']} из {ln['cap']}. Деньги — через {HOLD_DAYS} дней после вступления, "
                       "если человек остался в канале."]
@@ -348,7 +348,7 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
         _notify(ln["owner"], f"🎉 По твоей ссылке вступил новый человек. +{ln['price']} ₽ через {HOLD_DAYS} дней, "
                              f"если он останется в канале.\nЗасчитано {c['counted']} из {ln['cap']}.")
         if c["counted"] == ln["cap"]:
-            _notify(ln["owner"], f"🔥 Ты дошёл до потолка {ln['cap']} человек! Напиши {CONTACT}, если можешь привести ещё.")
+            _notify(ln["owner"], f"🔥 Ты дошёл до лимита {ln['cap']} человек! Напиши {CONTACT} — поднимем, если можешь привести ещё.")
     return status
 
 
@@ -726,7 +726,7 @@ def on_admin(con, chat, uid, cmd, args):
         con.commit()
         B.send(chat, f"Потолок {args[1]} для ID {args[0]}." if n else "Ссылки у этого ID нет.")
         if n:
-            _notify(int(args[0]), f"🔥 Потолок поднят до {args[1]} человек — зови дальше!")
+            _notify(int(args[0]), f"🔥 Лимит поднят до {args[1]} человек — зови дальше!")
     elif cmd == "/ref_list":
         rows = con.execute("SELECT * FROM inv_links WHERE active=1 ORDER BY id DESC LIMIT 30").fetchall()
         if not rows:

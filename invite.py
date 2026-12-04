@@ -246,21 +246,6 @@ def screen_kb(ln):
                  [("ℹ️ Условия", "iv:terms")]])
 
 
-def fresh_posts(con, limit=5, days=7):
-    rows = con.execute("SELECT message_id, text FROM posts WHERE closed=0 AND date>=? ORDER BY date DESC LIMIT 40",
-                       (_now() - days * 86400,)).fetchall()
-    out, seen = [], set()
-    for r in rows:
-        t = B.vac_title(r["text"], limit=40)
-        if t == "Вакансия" or t in seen:
-            continue
-        seen.add(t)
-        out.append((r["message_id"], t))
-        if len(out) >= limit:
-            break
-    return out
-
-
 # ---------- экраны для человека ----------
 
 def open_screen(con, uid, chat_id, mid=None):
@@ -321,19 +306,6 @@ def callback(con, uid, chat_id, mid, data):
         B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(), B.kb(back))
     elif data == "iv:back":
         open_screen(con, uid, chat_id, mid)
-    elif data == "iv:vac":
-        ln = get_link(con, uid)
-        if not ln:
-            return
-        B.event(con, uid, "invite_vac")
-        posts = fresh_posts(con)
-        if not posts:
-            B.send(chat_id, "Свежих вакансий за неделю пока нет — перешли друзьям ссылку на канал.")
-            return
-        rows = [[(f"📤 {t}", share_url(ln["link"], f"{t} — и другие вакансии со ставками в канале 👇"))]
-                for _, t in posts]
-        B.send(chat_id, "💼 Выбери вакансию — Telegram предложит, кому её отправить. "
-                        "Текст с вакансией и твоей ссылкой уже будет вставлен, его можно поправить перед отправкой.", B.kb(rows + [[("← Назад", "iv:back")]]))
 
 
 # ---------- вступления (chat_member) ----------
@@ -825,7 +797,7 @@ def stats_line(con):
     if a or ev:
         line += (f"\nВоронка (людей): анонс {ev.get('invite_ann', 0)} → подробнее {ev.get('invite_ann_more', 0)} · "
                  f"не интересно {ev.get('invite_ann_no', 0)} · нажали кнопку {ev.get('invite_open', 0)} → "
-                 f"взяли ссылку {ev.get('invite_link', 0)} · открыли «вакансию» {ev.get('invite_vac', 0)}")
+                 f"взяли ссылку {ev.get('invite_link', 0)}")
     if bans["c"]:
         line += f"\nЗабанено: {bans['c']} · удалено из канала {bans['r']}"
     return line

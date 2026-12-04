@@ -316,9 +316,10 @@ def on_chat_member(con, cm):
     il = cm.get("invite_link") or {}
     ln = None
     if il.get("invite_link"):
-        ln = con.execute("SELECT * FROM inv_links WHERE link=?", (il["invite_link"],)).fetchone()
+        ln = con.execute("SELECT * FROM inv_links WHERE link=? AND active=1", (il["invite_link"],)).fetchone()
     if not ln and il.get("name"):
-        ln = con.execute("SELECT * FROM inv_links WHERE name=? ORDER BY id DESC LIMIT 1", (il["name"],)).fetchone()
+        ln = con.execute("SELECT * FROM inv_links WHERE name=? AND active=1 ORDER BY id DESC LIMIT 1",
+                         (il["name"],)).fetchone()
     if not ln:
         return
     register_join(con, ln, uid, bool(user.get("username")))
@@ -352,6 +353,8 @@ def _in_channel(uid):
     try:
         m = B.tg("getChatMember", chat_id=B.CHANNEL, user_id=uid)
     except B.TgError as e:
+        if any(w in str(e).lower() for w in ("not found", "participant_id_invalid", "user_id_invalid")):
+            return False                   # аккаунт удалён — считаем вышедшим, иначе застрянет в очереди
         log.warning("invite getChatMember %s: %s", uid, e)
         return None
     st = m.get("status")
@@ -693,6 +696,7 @@ def on_admin(con, chat, uid, cmd, args):
         n = con.execute("DELETE FROM inv_joins WHERE demo=1").rowcount
         for p in pids:
             con.execute("DELETE FROM inv_pay WHERE id=?", (p,))
+            con.execute("UPDATE inv_joins SET pay_id=NULL WHERE pay_id=?", (p,))   # настоящие вернутся к выплате
         con.commit()
         _st_set(con, f"iv:wait:{uid}", None)
         B.send(chat, f"🧹 Убрал демо-вступивших: {n}, выплат: {len(pids)}.")
@@ -712,7 +716,7 @@ def on_admin(con, chat, uid, cmd, args):
         B.send(chat, f"🔗 Ссылка для «{html.escape(label)}»: {ln['link']}\n{price} ₽ за живого, потолок {cap}. "
                      f"Считается так же — через {HOLD_DAYS} дней, карточка выплаты придёт тебе.")
     elif cmd == "/ref_limit":
-        if len(args) < 2 or not args[1].isdigit():
+        if len(args) < 2 or not args[0].isdigit() or not args[1].isdigit():
             B.send(chat, "Формат: <code>/ref_limit 123456789 40</code>")
             return
         n = con.execute("UPDATE inv_links SET cap=? WHERE owner=? AND active=1", (int(args[1]), int(args[0]))).rowcount

@@ -146,7 +146,7 @@ SHARE_TEXT = ("Канал с вакансиями в ресторанах, ба�
 
 
 def share_url(link, text=SHARE_TEXT):
-    return "https://t.me/share/url?" + urllib.parse.urlencode({"url": link, "text": text})
+    return "https://t.me/share/url?" + urllib.parse.urlencode({"url": link, "text": text}, quote_via=urllib.parse.quote)
 
 
 # ---------- ссылки ----------

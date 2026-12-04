@@ -13,6 +13,7 @@ on — для всех; off — выключено. Боту в канале н�
 Команды админа: /priglas, /priglas_anons, /priglas_demo, /priglas_vyplata, /priglas_sbros,
 /ref Имя [цена] [потолок], /ref_limit ID N, /ref_list.
 """
+import calendar
 import html
 import logging
 import os
@@ -25,6 +26,7 @@ MODE = os.environ.get("INVITE_MODE", "test").strip().lower()
 
 PRICE = 50              # ₽ за живого вступившего
 CAP = 30                # человек на одну ссылку по умолчанию (30 × 50 = 1 500 ₽)
+MONTH_CAP = 200         # засчитанных вступлений на всех за календарный месяц (200 × 50 = 10 000 ₽)
 HOLD_DAYS = 7           # через сколько дней проверяем, остался ли
 MIN_PAY = 150           # выплата от
 PAY_WEEKDAY = 0         # понедельник
@@ -44,7 +46,7 @@ CREATE TABLE IF NOT EXISTS inv_pay(id INTEGER PRIMARY KEY AUTOINCREMENT, link_id
 CREATE TABLE IF NOT EXISTS inv_ann(user_id INTEGER PRIMARY KEY, status TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS inv_ban(user_id INTEGER PRIMARY KEY, ts INTEGER, pay_id INTEGER, removed INTEGER);
 """
-# inv_joins.status: wait — ждёт 7 дней; ok — остался, к выплате; left — вышел; over — сверх потолка;
+# inv_joins.status: month — набор месяца закрыт (сверх MONTH_CAP); wait — ждёт 7 дней; ok — остался, к выплате; left — вышел; over — сверх потолка;
 #   repeat — уже был в канале раньше; self — своя ссылка; rejected — отклонён при выплате
 # inv_pay.status: ask — ждём реквизиты; wait — у админа; paid; rejected
 # inv_ann.status: sent; more — нажал «Подробнее»; no — «Не интересно»; nm — не был в канале (повтор через 7 дн.)
@@ -88,6 +90,27 @@ CONTACT = "@de1aide1o"     # куда писать по выплатам и по
 
 def _rub(n):
     return f"{n:,}".replace(",", " ") + " ₽"
+
+
+# ---------- лимит на месяц ----------
+
+def month_start(now=None):
+    t = time.gmtime((now or _now()) + 3 * 3600)          # МСК
+    return calendar.timegm((t.tm_year, t.tm_mon, 1, 0, 0, 0)) - 3 * 3600
+
+
+def month_used(con, now=None):
+    return con.execute("SELECT COUNT(*) c FROM inv_joins WHERE demo=0 AND status IN ('wait','ok') AND joined_at>=?",
+                       (month_start(now),)).fetchone()["c"]
+
+
+def month_closed(con, now=None):
+    return month_used(con, now) >= MONTH_CAP
+
+
+CLOSED_TEXT = ("🤝 <b>Позови друзей</b>\n\nНабор на этот месяц закрыт — все места разобрали. "
+               "Загляни в начале следующего месяца: ссылка и счётчики сохранятся, а новые вступления снова "
+               "начнут засчитываться.")
 
 
 # ---------- кому видна кнопка ----------
@@ -135,6 +158,7 @@ def terms_text(price=PRICE, cap=CAP):
             f"• до {cap} человек ({_rub(price * cap)}); если приведёшь больше — напиши {CONTACT}, поднимем лимит\n"
             "• не засчитываются пустые аккаунты, боты, вышедшие и те, кто уже был в канале\n"
             f"• выплата по понедельникам на СБП, от {_rub(MIN_PAY)}\n"
+            "• число мест в месяц ограничено — когда наберётся, засчитывать начнём снова с 1-го числа\n"
             "• твою ссылку можно пересылать дальше — все, кто вступит по ней, засчитываются тебе")
 
 
@@ -230,6 +254,12 @@ def fresh_posts(con, limit=5, days=7):
 
 def open_screen(con, uid, chat_id, mid=None):
     ln = get_link(con, uid)
+    if month_closed(con):
+        t = CLOSED_TEXT
+        if ln:
+            t = screen(con, ln) + "\n\n⏸ " + CLOSED_TEXT.split("\n\n", 1)[1]
+        B.edit(chat_id, mid, t) if mid else B.send(chat_id, t)
+        return
     if ln:
         B.edit(chat_id, mid, screen(con, ln), screen_kb(ln)) if mid else B.send(chat_id, screen(con, ln), screen_kb(ln))
         return
@@ -258,6 +288,9 @@ def callback(con, uid, chat_id, mid, data):
         open_screen(con, uid, chat_id)
     elif data == "iv:get":
         ln = get_link(con, uid)
+        if not ln and month_closed(con):
+            B.edit(chat_id, mid, CLOSED_TEXT)
+            return
         if not ln:
             try:
                 ln = create_link(con, uid, str(uid))
@@ -345,11 +378,23 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
         status = "repeat"                 # уже подписывался раньше через бота
     elif counts(con, ln["id"])["counted"] >= ln["cap"]:
         status = "over"
+    elif not demo and month_used(con, ts) >= MONTH_CAP:
+        status = "month"
     else:
         status = "wait"
     con.execute("INSERT INTO inv_joins(user_id, link_id, joined_at, status, has_un, demo) VALUES(?,?,?,?,?,?)",
                 (uid, ln["id"], ts or _now(), status, int(has_un), demo))
     con.commit()
+    if status == "wait" and not demo and month_used(con) == MONTH_CAP:
+        for a in B.ADMIN_IDS:
+            _notify(a, f"🤝 Набран лимит месяца: {MONTH_CAP} засчитанных вступлений ({_rub(MONTH_CAP * PRICE)}). "
+                       "Кнопка пишет «набор закрыт» до 1-го числа, новые вступления не засчитываются.")
+    if status == "month":
+        key = f"iv:month_note:{ln['owner']}:{time.strftime('%Y-%m', time.gmtime(_now() + 3 * 3600))}"
+        if ln["owner"] and not _st_get(con, key):
+            _st_set(con, key, 1)
+            _notify(ln["owner"], "По твоей ссылке вступил человек, но набор на этот месяц уже закрыт — "
+                                 "его не засчитали. С 1-го числа новые вступления снова считаются.")
     if status == "wait":
         c = counts(con, ln["id"])
         _notify(ln["owner"], f"🎉 По твоей ссылке вступил новый человек. +{ln['price']} ₽ через {HOLD_DAYS} дней, "
@@ -616,7 +661,7 @@ def ann_due(con, now=None):
 
 
 def ann_tick(con):
-    if MODE != "on":
+    if MODE != "on" or month_closed(con):
         return
     h = B.msk_now().tm_hour
     if not (WINDOW_MSK[0] <= h < WINDOW_MSK[1]):
@@ -758,7 +803,7 @@ def stats_line(con):
     ev = {row["type"]: row["c"] for row in con.execute(
         "SELECT type, COUNT(DISTINCT user_id) c FROM events WHERE type LIKE 'invite_%' GROUP BY type")}
     bans = con.execute("SELECT COUNT(*) c, COALESCE(SUM(removed),0) r FROM inv_ban").fetchone()
-    line = (f"Приглашения ({MODE}): ссылок {links} · вступили {r['n'] or 0} · засчитано {r['c'] or 0} · "
+    line = (f"Приглашения ({MODE}): месяц {month_used(con)}/{MONTH_CAP} · ссылок {links} · вступили {r['n'] or 0} · засчитано {r['c'] or 0} · "
             f"через {HOLD_DAYS} дн. в канале {r['ok'] or 0} · выплачено {_rub(paid)}")
     if r["ok"] and paid:
         line += f" · ≈{_rub(round(paid / r['ok']))} за живого"

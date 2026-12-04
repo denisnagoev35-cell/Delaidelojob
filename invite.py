@@ -698,13 +698,14 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "/priglas_demo — добавить себе 4 проверенных и 1 свежего «демо-вступившего»\n"
               "/priglas_vyplata — запустить выплату сейчас (себе, без понедельника и минимума)\n"
               "/priglas_sbros — убрать демо-данные\n"
+              "/priglas_zanovo — удалить свою ссылку и начать как новый человек (анонс → условия → ссылка)\n"
               "/ref Имя [цена] [потолок] — ручная ссылка, напр. мастеру «Кости»: <code>/ref Сергей 50 60</code>\n"
               "/ref_limit ID N — поднять потолок человеку\n"
               "/ref_list — все ссылки с цифрами\n\n"
               "В карточке выплаты: ✅ выплачено · ❌ отклонить · 🚫 спамер — отозвать ссылку, удалить из канала "
               "приведённых и самого человека, закрыть ему кнопку. Воронка — в /stats.")
 
-CMDS = ("/priglas", "/priglas_anons", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
+CMDS = ("/priglas_zanovo", "/priglas", "/priglas_anons", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
         "/ref", "/ref_limit", "/ref_list", "/priglas_help")
 
 
@@ -713,6 +714,20 @@ def on_admin(con, chat, uid, cmd, args):
         B.send(chat, ADMIN_HELP.format(mode=MODE))
     elif cmd == "/priglas":
         open_screen(con, uid, chat)
+    elif cmd == "/priglas_zanovo":
+        n = 0
+        for ln in con.execute("SELECT * FROM inv_links WHERE owner=? AND active=1", (uid,)).fetchall():
+            try:
+                B.tg("revokeChatInviteLink", chat_id=B.CHANNEL, invite_link=ln["link"])
+            except B.TgError as e:
+                log.warning("revoke %s: %s", ln["link"], e)
+            con.execute("UPDATE inv_links SET active=0 WHERE id=?", (ln["id"],))
+            n += 1
+        con.execute("DELETE FROM inv_ann WHERE user_id=?", (uid,))
+        con.commit()
+        _st_set(con, f"iv:wait:{uid}", None)
+        B.send(chat, f"🔄 Ссылок удалено: {n}. Теперь ты как новый человек — вот анонс:")
+        send_ann(con, uid)
     elif cmd == "/priglas_anons":
         B.send(chat, ANN_TEXT, ann_kb())
     elif cmd == "/priglas_demo":

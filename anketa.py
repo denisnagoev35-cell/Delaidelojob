@@ -254,6 +254,9 @@ def callback(con, cq, uid, chat_id, mid, data):
     if step == "fs":
         followup_subscribe(con, uid, chat_id, mid)
         return
+    if step == "pb":
+        podbor_from_anketa(con, uid, chat_id)
+        return
     if step == "del":
         delete_all(con, uid)
         B.edit(chat_id, mid, "🗑 Анкета удалена из чата, данные стёрты. Заполнить снова — /anketa")
@@ -446,7 +449,7 @@ def publish(con, uid, chat_id, d):
                     "Когда заведение нажмёт «Связаться», я сразу сообщу, кто интересуется.\n\n"
                     f"{ch_txt}"
                     "Изменить или удалить — кнопка «📝 Моя анкета» ниже или команда /anketa",
-           B.kb(ch_btn + [[("📝 Моя анкета", "an:start")]] + ([[PODBOR_BTN()]] if B.podbor_allowed(uid) else [])))
+           B.kb(ch_btn + [[("📝 Моя анкета", "an:start")]] + ([[ANKETA_PODBOR_BTN()]] if B.podbor_allowed(uid) else [])))
     try:
         fresh_after_publish(con, uid, chat_id, d, aid)
     except Exception:
@@ -501,7 +504,7 @@ def fresh_after_publish(con, uid, chat_id, d, aid):
     lines += [B.vac_line(r) + "\n" for r in rows[:FRESH_SHOW]]
     if len(rows) > FRESH_SHOW:
         lines.append(f"<i>…и ещё {len(rows) - FRESH_SHOW} — в подборке.</i>")
-    kb = [[PODBOR_BTN()]] if B.podbor_allowed(uid) else []
+    kb = [[ANKETA_PODBOR_BTN()]] if B.podbor_allowed(uid) else []
     B.send(chat_id, "\n".join(lines), B.kb(kb) if kb else None)
     B.event(con, uid, "anketa_fresh", str(len(rows)))
 
@@ -552,10 +555,30 @@ def followup_tick(con, force_uid=None):
     return sent
 
 
+def ANKETA_PODBOR_BTN():
+    return ("🔎 Подобрать вакансии под меня", "an:pb")
+
+
+def anketa_query(con, uid):
+    a = con.execute("SELECT data FROM anketa WHERE user_id=? AND active=1 ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+    return seeker_query(json.loads(a["data"])) if a else None
+
+
+def podbor_from_anketa(con, uid, chat_id):
+    """Подборка по профессии, месту и опыту из анкеты — а не по прошлому запросу в подборке."""
+    q = anketa_query(con, uid)
+    if not q or not B.podbor_allowed(uid):
+        B.send(chat_id, "🔎 Открой подборку 👇", B.kb([[PODBOR_BTN()]]))
+        return
+    st = dict(q, done=True)
+    B.pb_set(con, uid, st)
+    m = B.send(chat_id, "…")
+    B.pb_show(con, uid, chat_id, m["message_id"], st)
+
+
 def followup_subscribe(con, uid, chat_id, mid):
     """«🔔 Присылать такие сразу» — включаем обычную рассылку по запросу из анкеты."""
-    a = con.execute("SELECT data FROM anketa WHERE user_id=? AND active=1 ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
-    q = seeker_query(json.loads(a["data"])) if a else None
+    q = anketa_query(con, uid)
     if not q:
         B.send(chat_id, "Открой подборку и включи рассылку там 👇", B.kb([[PODBOR_BTN()]]))
         return

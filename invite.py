@@ -264,6 +264,13 @@ def open_screen(con, uid, chat_id, mid=None):
 
 
 def callback(con, uid, chat_id, mid, data):
+    if data in ("iv:reset", "iv:reset_no"):
+        if uid in B.ADMIN_IDS:
+            if data == "iv:reset_no":
+                B.edit(chat_id, mid, "Отменено, ничего не трогал.")
+            else:
+                B.edit(chat_id, mid, reset_all(con))
+        return
     if data.split(":")[1] in ("paid", "rej", "ban", "banok", "cback"):
         if uid in B.ADMIN_IDS:
             admin_pay_cb(con, chat_id, mid, data)
@@ -615,6 +622,23 @@ def admin_pay_cb(con, chat_id, mid, data):
         B.edit(chat_id, mid, f"❌ Выплата №{pid} отклонена, человеку сообщили.")
 
 
+def reset_all(con):
+    """Обнуление статистики приглашений (кроме момента запуска iv:launch)."""
+    n = 0
+    for ln in con.execute("SELECT link FROM inv_links WHERE active=1").fetchall():
+        try:
+            B.tg("revokeChatInviteLink", chat_id=B.CHANNEL, invite_link=ln["link"])
+            n += 1
+        except B.TgError as e:
+            log.warning("revoke %s: %s", ln["link"], e)
+    for t in ("inv_links", "inv_joins", "inv_pay", "inv_ann", "inv_ban"):
+        con.execute(f"DELETE FROM {t}")
+    con.execute("DELETE FROM events WHERE type LIKE 'invite_%'")
+    con.execute("DELETE FROM state WHERE key LIKE 'iv:%' AND key!='iv:launch'")
+    con.commit()
+    return f"🧹 Статистика приглашений обнулена, отозвано ссылок: {n}. Момент запуска сохранён."
+
+
 # ---------- анонс ----------
 
 def _ann_mark(con, uid, status):
@@ -700,6 +724,7 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "/priglas_demo — добавить себе 4 проверенных и 1 свежего «демо-вступившего»\n"
               "/priglas_vyplata — запустить выплату сейчас (себе, без понедельника и минимума)\n"
               "/priglas_sbros — убрать демо-данные\n"
+              "/priglas_obnulit — обнулить всю статистику приглашений (ссылки, вступления, выплаты, анонсы)\n"
               "/priglas_zanovo — удалить свою ссылку и начать как новый человек (анонс → условия → ссылка)\n"
               "/ref Имя [цена] [потолок] — ручная ссылка, напр. мастеру «Кости»: <code>/ref Сергей 50 60</code>\n"
               "/ref_limit ID N — поднять потолок человеку\n"
@@ -707,7 +732,7 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "В карточке выплаты: ✅ выплачено · ❌ отклонить · 🚫 спамер — отозвать ссылку, удалить из канала "
               "приведённых и самого человека, закрыть ему кнопку. Воронка — в /stats.")
 
-CMDS = ("/priglas_zanovo", "/priglas", "/priglas_anons", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
+CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_anons", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
         "/ref", "/ref_limit", "/ref_list", "/priglas_help")
 
 
@@ -716,6 +741,14 @@ def on_admin(con, chat, uid, cmd, args):
         B.send(chat, ADMIN_HELP.format(mode=MODE))
     elif cmd == "/priglas":
         open_screen(con, uid, chat)
+    elif cmd == "/priglas_obnulit":
+        c = {t: con.execute(f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
+             for t in ("inv_links", "inv_joins", "inv_pay", "inv_ann", "inv_ban")}
+        B.send(chat, f"🧹 <b>Обнулить статистику приглашений?</b>\n\nСсылок {c['inv_links']} (все будут отозваны), "
+                     f"вступлений {c['inv_joins']}, выплат {c['inv_pay']}, анонсов {c['inv_ann']}, банов {c['inv_ban']}, "
+                     "плюс воронка в /stats. Лимит месяца начнётся с нуля. Момент запуска сохранится — "
+                     "кнопку по-прежнему увидят только новые. Вернуть нельзя.",
+               B.kb([[("🧹 Да, обнулить", "iv:reset"), ("Отмена", "iv:reset_no")]]))
     elif cmd == "/priglas_zanovo":
         n = 0
         for ln in con.execute("SELECT * FROM inv_links WHERE owner=? AND active=1", (uid,)).fetchall():

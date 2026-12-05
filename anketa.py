@@ -462,6 +462,7 @@ def publish(con, uid, chat_id, d):
 
 # ---------- удержание: вакансии сразу после анкеты и письмо на следующий день ----------
 
+RETAIN_MODE = os.environ.get("ANKETA_RETAIN", "test").strip().lower()   # test — только админам, on — всем, off
 FRESH_SHOW = 3              # сколько вакансий показать
 FOLLOWUP_AFTER = 20 * 3600  # письмо «за сутки вышло N новых» — не раньше чем через 20 ч
 FOLLOWUP_DROP = 3 * 86400   # бот лежал дольше — не пишем
@@ -480,7 +481,13 @@ def fresh_vacs(con, q, since=None):
     return [r for r, _ in exact if since is None or r["date"] > since]
 
 
+def retain_allowed(uid):
+    return RETAIN_MODE == "on" or (RETAIN_MODE == "test" and uid in B.ADMIN_IDS)
+
+
 def fresh_after_publish(con, uid, chat_id, d, aid):
+    if not retain_allowed(uid):
+        return
     q = seeker_query(d)
     if not q:
         return

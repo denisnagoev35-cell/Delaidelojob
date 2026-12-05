@@ -712,6 +712,7 @@ ADMIN_HELP = (
     "/anketa — пройти анкету соискателя\n"
     "/anketas — последние анкеты\n"
     "/anketa_pin — сообщение с кнопкой для закрепа в чате\n"
+    "/anketa_zavtra — прислать себе сейчас письмо «за сутки вышли новые вакансии» (тест)\n"
     "/kandidaty — анкеты глазами работодателя\n"
     "/empsubs — подписки работодателей\n\n"
     "🤝 <b>Позови друзей</b> (тест)\n"
@@ -781,6 +782,10 @@ def on_admin(con, msg, text):
         AN.admin_pin(con, chat)
     elif cmd == "/anketas":
         AN.admin_list(con, chat)
+    elif cmd == "/anketa_zavtra":
+        if not AN.followup_tick(con, force_uid=msg["from"]["id"]):
+            send(chat, "Письма «на завтра» нет: опубликуй свою анкету (/anketa) — или под неё нет вакансий за 7 дней. "
+                       "Письмо можно получить один раз на одну публикацию.")
     elif cmd == "/empsubs":
         AN.admin_empsubs(con, chat)
     elif cmd == "/kandidaty":

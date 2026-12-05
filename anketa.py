@@ -251,6 +251,9 @@ def callback(con, cq, uid, chat_id, mid, data):
         st_set(con, f"an:{uid}", d)
         B.send(chat_id, ASK_NAME)
         return
+    if step == "fs":
+        followup_subscribe(con, uid, chat_id, mid)
+        return
     if step == "del":
         delete_all(con, uid)
         B.edit(chat_id, mid, "🗑 Анкета удалена из чата, данные стёрты. Заполнить снова — /anketa")
@@ -444,6 +447,10 @@ def publish(con, uid, chat_id, d):
                     f"{ch_txt}"
                     "Изменить или удалить — кнопка «📝 Моя анкета» ниже или команда /anketa",
            B.kb(ch_btn + [[("📝 Моя анкета", "an:start")]] + ([[PODBOR_BTN()]] if B.podbor_allowed(uid) else [])))
+    try:
+        fresh_after_publish(con, uid, chat_id, d, aid)
+    except Exception:
+        B.log.exception("fresh_after_publish %s", aid)
     if not test_mode():
         for a in B.ADMIN_IDS:
             try:
@@ -451,6 +458,103 @@ def publish(con, uid, chat_id, d):
                           f"{html.escape(place_name(d))} · {html.escape(d.get('name', ''))} {contact_str(d)}")
             except B.TgError:
                 pass
+
+
+# ---------- удержание: вакансии сразу после анкеты и письмо на следующий день ----------
+
+FRESH_SHOW = 3              # сколько вакансий показать
+FOLLOWUP_AFTER = 20 * 3600  # письмо «за сутки вышло N новых» — не раньше чем через 20 ч
+FOLLOWUP_DROP = 3 * 86400   # бот лежал дольше — не пишем
+FOLLOWUP_HOURS = (12, 20)   # только днём по Москве
+
+
+def seeker_query(d):
+    """Запрос подборки из анкеты (без ставки — показываем шире). None — для «Другое»."""
+    if d.get("prof") not in B.T.PROFESSIONS:
+        return None
+    return {"prof": d["prof"], "place": d.get("place") or "any", "exp": d.get("exp"), "salary": 0, "schedule": "any"}
+
+
+def fresh_vacs(con, q, since=None):
+    exact, _ = B.PB.match(con, q)
+    return [r for r, _ in exact if since is None or r["date"] > since]
+
+
+def fresh_after_publish(con, uid, chat_id, d, aid):
+    q = seeker_query(d)
+    if not q:
+        return
+    st_set(con, f"anf:{uid}", {"aid": aid, "ts": int(time.time()), "q": q})
+    rows = fresh_vacs(con, q)
+    if not rows:
+        return
+    lines = ["👀 <b>Пока ждёшь ответа — свежие вакансии под тебя</b>",
+             "Заведения отвечают на анкеты не сразу — обычно в течение пары дней. "
+             "А откликнуться самому можно уже сейчас: открой вакансию и напиши по контактам из поста.", ""]
+    lines += [B.vac_line(r) + "\n" for r in rows[:FRESH_SHOW]]
+    if len(rows) > FRESH_SHOW:
+        lines.append(f"<i>…и ещё {len(rows) - FRESH_SHOW} — в подборке.</i>")
+    kb = [[PODBOR_BTN()]] if B.podbor_allowed(uid) else []
+    B.send(chat_id, "\n".join(lines), B.kb(kb) if kb else None)
+    B.event(con, uid, "anketa_fresh", str(len(rows)))
+
+
+def followup_tick(con, force_uid=None):
+    """force_uid — тест админа: сразу, без 20 часов и окна; «новые» = за 7 дней, а не с момента анкеты."""
+    now = int(time.time())
+    if force_uid is None and not (FOLLOWUP_HOURS[0] <= B.msk_now().tm_hour < FOLLOWUP_HOURS[1]):
+        return 0
+    sent = 0
+    keys = [f"anf:{force_uid}"] if force_uid is not None else None
+    rows_st = con.execute("SELECT key, value FROM state WHERE key=?", (keys[0],)).fetchall() if keys else \
+        con.execute("SELECT key, value FROM state WHERE key LIKE 'anf:%'").fetchall()
+    for r in rows_st:
+        try:
+            f = json.loads(r["value"])
+            uid = int(r["key"].split(":")[1])
+        except (ValueError, IndexError):
+            st_set(con, r["key"], None)
+            continue
+        if force_uid is None and now - f["ts"] < FOLLOWUP_AFTER:
+            continue
+        st_set(con, r["key"], None)                     # пишем один раз, что бы ни случилось дальше
+        if force_uid is None and now - f["ts"] > FOLLOWUP_DROP:
+            continue
+        if not con.execute("SELECT 1 FROM anketa WHERE id=? AND active=1", (f["aid"],)).fetchone():
+            continue                                    # анкету удалили — не пишем
+        rows = fresh_vacs(con, f["q"], since=None if force_uid is not None else f["ts"])
+        if not rows:
+            continue                                    # нечего показать — молчим
+        p = B.T.PROFESSIONS[f["q"]["prof"]]
+        n = len(rows)
+        lines = [f"🆕 <b>За сутки {B.plural(n, 'вышла', 'вышли', 'вышло')} {n} "
+                 f"{B.plural(n, 'новая вакансия', 'новые вакансии', 'новых вакансий')} — {p['emoji']} {p['name']}</b>",
+                 "Анкета продолжает работать, а эти можно не ждать — откликайся сам:", ""]
+        lines += [B.vac_line(x) + "\n" for x in rows[:FRESH_SHOW]]
+        kb = []
+        has_sub = con.execute("SELECT 1 FROM subs WHERE user_id=? AND active=1", (uid,)).fetchone()
+        if B.podbor_allowed(uid) and not has_sub:
+            kb.append([("🔔 Присылать такие сразу", "an:fs")])
+        kb.append([("📢 Все вакансии", B.CHANNEL_INVITE)])
+        try:
+            B.send(uid, "\n".join(lines), B.kb(kb))
+            B.event(con, uid, "anketa_followup", str(n))
+            sent += 1
+        except B.TgError as e:
+            B.log.warning("anketa followup %s: %s", uid, e)
+    return sent
+
+
+def followup_subscribe(con, uid, chat_id, mid):
+    """«🔔 Присылать такие сразу» — включаем обычную рассылку по запросу из анкеты."""
+    a = con.execute("SELECT data FROM anketa WHERE user_id=? AND active=1 ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+    q = seeker_query(json.loads(a["data"])) if a else None
+    if not q:
+        B.send(chat_id, "Открой подборку и включи рассылку там 👇", B.kb([[PODBOR_BTN()]]))
+        return
+    st = dict(q, done=True)
+    B.pb_set(con, uid, st)
+    B.sub_callback(con, uid, chat_id, mid, "sb:on")
 
 
 def PODBOR_BTN():
@@ -463,6 +567,7 @@ def delete_all(con, uid):
     con.execute("DELETE FROM anketa WHERE user_id=?", (uid,))
     con.commit()
     st_set(con, f"an:{uid}", None)
+    st_set(con, f"anf:{uid}", None)     # и письмо «на завтра» не шлём
     B.event(con, uid, "anketa_deleted")
 
 
@@ -825,6 +930,10 @@ def emp_digest(con, uid, force=False):
 
 
 def emp_tick(con):
+    try:
+        followup_tick(con)
+    except Exception:
+        B.log.exception("anketa followup_tick")
     if EMP_MODE not in ("test", "on"):
         return
     now = B.msk_now()

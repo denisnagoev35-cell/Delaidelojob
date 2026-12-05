@@ -495,6 +495,7 @@ def fresh_after_publish(con, uid, chat_id, d, aid):
     if not q:
         return
     st_set(con, f"anf:{uid}", {"aid": aid, "ts": int(time.time()), "q": q})
+    B.pb_set(con, uid, dict(q, done=True))   # и подборка в меню теперь по анкете, а не по старому запросу
     rows = fresh_vacs(con, q)
     if not rows:
         return

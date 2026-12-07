@@ -402,9 +402,7 @@ def clean_note(n):
     n = re.sub(r"\(\s*(telegram|телеграм\w*|tg|тг|whatsapp|ватсап\w*|max|макс)\s*\)", r"в \1", n, flags=re.I)
     n = re.sub(r"\b((?:на)?пиш\w*)\s*[:]\s*(?=в\s)", r"\1 ", n, flags=re.I)
     n = re.sub(r"\b((?:на)?пи[шс]\w*)\s*:?\s+(?=(?:telegram|телеграм\w*|tg|тг|whatsapp|ватсап\w*)\b)", r"\1 в ", n, flags=re.I)
-    for _ in range(2):   # скобки внутри отклика — запятыми: он и так весь в скобках «(…)»
-        n = re.sub(r"\s*\(([^()]*)\)", r", \1", n)
-    n = re.sub(r",\s*\+\s*", ", ", n)
+    n = re.sub(r"\(\s*\+\s*", "(", n)          # «(+ опыт…)» → «(опыт…)»
     n = re.sub(r"^\s*(?:telegram|телеграм\w*|tg|тг)\s*:\s*(?=\S)", "", n, flags=re.I)   # «Telegram: пишите…» — ник уже есть
     n = re.sub(r"\s+([.,;:!?])", r"\1", n)
     n = re.sub(r"^((?:на)?пиш\w*|звони\w*)[.:!]+\s*(?=[А-ЯЁA-Z])", "", n, flags=re.I)   # висячее «напиши.»
@@ -627,15 +625,15 @@ def pay_unit(pay, src):
         return pay
     pay = re.sub(r"(?<![\d.,:/])(\d{1,3})(\d{3})(?!\d)", r"\1 \2", pay)   # 4500 → 4 500
     m = MONEY_HEAD_RE.match(pay)
-    if not m or UNIT_RE.search(pay):
-        return pay
+    if not m or UNIT_RE.search(pay) or re.match(r"\s*(?:ставк|оклад|фикс|гарант|мин)", pay[m.end():], re.I):
+        return pay      # «5 000 ₽ ставка + чай» — «за смену» посреди фразы не вставляем
     n = int(re.sub(r"\D", "", re.split(r"[–-]", m.group(1))[0]) or 0)
     low = (src or "").lower()
     if n >= 20000:
         unit = "в месяц"
     elif n < 1500 and re.search(r"/\s*ч\b|в\s+час|за\s+час|/\s*час|₽\s*час|р\.?\s*/\s*ч", low):
         unit = "за час"
-    elif 1500 <= n < 20000 and re.search(r"смен|выход", low):
+    elif 1500 <= n < 15000 and re.search(r"смен|выход", low):
         unit = "за смену"
     else:
         return pay
@@ -748,7 +746,9 @@ def render(g, tags, conts, cut=0):
     if conts and note and not re.match(r"[A-ZА-ЯЁ]{2}", note):   # «В телеграм» → «в телеграм», «HR» не трогаем
         note = note[:1].lower() + note[1:]
     if conts or note:
-        lines += ["", "📩 <b>Отклик:</b> " + e(", ".join(conts)) + (f" ({e(note)})" if conts and note else e(note))]
+        # свои скобки в отклике («фото (обязательно)») — через тире, без скобок в скобках
+        tail = (f" — {e(note)}" if "(" in note else f" ({e(note)})") if conts and note else e(note)
+        lines += ["", "📩 <b>Отклик:</b> " + e(", ".join(conts)) + tail]
     lines += ["", e(FOOTER)]
     return "\n".join(lines)
 

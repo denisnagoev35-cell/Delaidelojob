@@ -780,8 +780,6 @@ def short_hl(x, limit=34):
     x = re.sub(r"\s*\([^)]*\)", "", x).strip(" ,;—-") if len(x) > limit else x
     if len(x) <= limit:
         return x
-    if len(x) <= limit + 12:
-        return x            # чуть длиннее — целиком: «Возможность расти вместе с проектом», а не «…расти вместе»
     full = x.split()
     w = full[:]
     while w and len(" ".join(w)) > limit:
@@ -790,6 +788,8 @@ def short_hl(x, limit=34):
     cut = [k for k in range(2, len(w) + 1)
            if (full[k].lower().strip(",;:(") in TAIL_WORDS and full[k].lower().strip(",;:(") not in NO_CUT_BEFORE)
            or full[k - 1].endswith((",", ";"))]
+    if cut and len(full) - cut[-1] <= 2 and len(x) <= limit + 12:
+        return x            # срезали бы 1–2 слова («…расти вместе | с проектом») — смысл рвётся, берём целиком
     if cut:
         w = full[:cut[-1]]
     elif len(x) <= limit + 12:

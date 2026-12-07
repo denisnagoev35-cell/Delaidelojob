@@ -61,8 +61,13 @@ def from_post(h):
 def _from_post(h):
     t = html.unescape(re.sub(r"<[^>]+>", "", h.split("<blockquote")[0]))
     lines = [l.strip() for l in t.splitlines() if l.strip()]
-    head = next((l for l in lines if " — " in l and not l.startswith(("📍", "⭐", "#"))), "")
+    head = next((l for l in lines if " — " in l and not l.startswith(("📍", "⭐", "#"))), "") or \
+        next((l for l in lines if not l.startswith(("📍", "⭐", "#", "⏰", "•"))), "")   # шапка без «— оплата»
     title, _, pay = head.partition(" — ")
+    if not pay:                          # старая шапка «Бариста - зп …»
+        m = re.search(r"\s+[-–]\s+(?=(?:зп|з/п|зарплат|оплат|доход|ставк))", title, re.I)
+        if m:
+            title, pay = title[:m.start()], title[m.end():]
     title = re.sub(r"^\W+", "", title).strip()
     place = next((l[2:].strip() for l in lines if l.startswith("📍")), "")
     place = re.sub(r"\bметро\s+", "м. ", place, flags=re.I)

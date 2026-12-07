@@ -281,6 +281,7 @@ def _s(v, limit=120):
     return v[:limit].rstrip() if v.lower() not in ("null", "none", "нет") else ""
 
 
+TITLE_PAY_RE = re.compile(r"\s+[-–—]\s+(?=(?:зп|з/п|зарплат|оплат|доход|ставк)\w*)", re.I)
 EMPTY_RE = re.compile(r"не\s+(?:указан|уточн|сказан|оговор)|нет\s+данных|неизвестн", re.I)
 
 
@@ -612,6 +613,9 @@ def render(g, tags, conts, cut=0):
             next((k for k, rx in TITLE_WORDS if re.search(rx, title.lower())), None)   # «БЭК» → кальянщик
         emo = PROF_EMOJI.get(prof, "💼")
         pay = _s(p.get("pay"), 400)
+        m = TITLE_PAY_RE.search(title)
+        if m:                           # «Бариста - зп обсуждается индивидуально» → должность + оплата отдельно
+            title, pay = title[:m.start()].strip(), pay or title[m.end():].strip()
         pay, p["_pay_rest"] = split_pay("" if EMPTY_RE.search(pay) else pay)
         lines.append(f"<b>{emo} {e(title)}{' — ' + e(pay) if pay else ''}</b>")
     venue = "" if generic_venue(venue) else venue

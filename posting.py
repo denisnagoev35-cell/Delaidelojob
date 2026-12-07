@@ -336,6 +336,10 @@ CITIZEN_RE = re.compile(r"гражданств|\bграждан\w*|\bРФ\b|\bР
                         r"армени|беларус|славян|национальн", re.I)
 
 
+def _citizen(y):
+    return CITIZEN_RE.search(re.sub(r"(?:\bпо\s+)?\bТК\s+РФ\b|трудов\w*\s+кодекс\w*(?:\s+РФ)?", "", y, flags=re.I))
+
+
 def drop_citizen(g):
     """Требования к гражданству/национальности в объявлении не пишем (нейросети тоже запрещено, но она иногда
     пропускает): из пункта убираем только эту часть — «опыт от года, СТРОГО РФ / Кыргызстан» → «опыт от года»."""
@@ -347,10 +351,10 @@ def drop_citizen(g):
                 continue
             out = []
             for x in v:
-                if not isinstance(x, str) or not CITIZEN_RE.search(x):
+                if not isinstance(x, str) or not _citizen(x):
                     out.append(x)
                     continue
-                keep = [y.strip() for y in re.split(r"[,;]", x) if y.strip() and not CITIZEN_RE.search(y)]
+                keep = [y.strip() for y in re.split(r"[,;]", x) if y.strip() and not _citizen(y)]
                 cut.append(x)
                 if keep:
                     out.append(", ".join(keep))
@@ -638,6 +642,16 @@ def pay_unit(pay, src):
     return m.group(1) + " " + unit + pay[m.end():]
 
 
+KEY_REQ_RE = re.compile(r"мед\w*\.?\s*книж|медкниж|опыт|\d+\s*\+|возраст|от\s+\d+\s*лет|документ|патент|самозанят", re.I)
+KEY_PERK_RE = re.compile(r"\bТК\b|официальн|оформлен|трудоустр|питани|такси|выплат|форм[ауы]\b|обучени", re.I)
+
+
+def _key_first(v, rx):
+    """Важные пункты — вперёд (порядок внутри групп сохраняем), чтобы при обрезке списка они остались."""
+    v = v if isinstance(v, list) else []
+    return [x for x in v if isinstance(x, str) and rx.search(x)] + [x for x in v if not (isinstance(x, str) and rx.search(x))]
+
+
 def render(g, tags, conts, cut=0):
     """Поля → пост в HTML. cut — сколько пунктов подробностей срезать с конца (чтобы влезть под обложку)."""
     e = html.escape
@@ -683,7 +697,8 @@ def render(g, tags, conts, cut=0):
                if not _dup(x, sch) and not _same(x, hl)                     # фишка уже над спойлером
                and not (_times(x) and _times(x) <= _times(sch))            # «Смена с 11:30 до 23:00» = график
                and not (sch and re.match(r"график\b", x, re.I))]            # «График договорной» — уже в строке графика
-        req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for x in _list(p.get("requirements"), 6, 70)]
+        req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:]
+               for x in _list(_key_first(p.get("requirements"), KEY_REQ_RE), 6, 70)]
         if sch and not hl and len(pos) == 1:
             sch = ""   # график уже стоит под адресом
         head = (f"<b>{e(_cut(_s(p.get('title'), 200), 60))}</b>" if len(pos) > 1 else "") + \
@@ -707,7 +722,8 @@ def render(g, tags, conts, cut=0):
     reqs = [(bi, li, k) for bi, b in enumerate(blocks) for li in range(len(b)) if isinstance(b[li], list)
             for k in range(len(b[li]) - 1, 2, -1)]
     order = [("b", x) for x in reversed(bul) if not num(blocks[x[0]][x[1]])] + [("r", x) for x in reqs] + \
-            [("p", k) for k in reversed(range(len(perks)))] + [("b", x) for x in reversed(bul) if num(blocks[x[0]][x[1]])]
+            [("p", k) for k in sorted(reversed(range(len(perks))), key=lambda k: bool(KEY_PERK_RE.search(perks[k])))] + \
+            [("b", x) for x in reversed(bul) if num(blocks[x[0]][x[1]])]
     dropped_p = set()
     for kind, x in order[:cut]:
         if kind == "b":
@@ -764,6 +780,8 @@ def short_hl(x, limit=34):
     x = re.sub(r"\s*\([^)]*\)", "", x).strip(" ,;—-") if len(x) > limit else x
     if len(x) <= limit:
         return x
+    if len(x) <= limit + 12:
+        return x            # чуть длиннее — целиком: «Возможность расти вместе с проектом», а не «…расти вместе»
     full = x.split()
     w = full[:]
     while w and len(" ".join(w)) > limit:

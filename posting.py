@@ -193,6 +193,9 @@ def hashtags(text, tags=(), words=True):
     if "#хостес" in out and re.search(r"администратор|\bадмин\b", text or "", re.I) \
             and not re.search(r"хост[еэ]с", text or "", re.I):
         out[out.index("#хостес")] = "#администратор"
+    # раннер — #раннер вместо #официант, если официант отдельно не упомянут
+    if "#официант" in out and re.search(r"раннер", text or "", re.I) and not re.search(r"официант", text or "", re.I):
+        out[out.index("#официант")] = "#раннер"
     # #кальянщик в канале не ставим: кальянные вакансии — #км / #пкм (подборка понимает их как кальянщика)
     if "#кальянщик" in out:
         out.remove("#кальянщик")
@@ -389,9 +392,16 @@ def clean_note(n):
     не звонить»; «напиши . В сообщении укажи…» → «в сообщении укажи…»."""
     if not n:
         return n
+    n = re.sub(r"\[\s*(?:контакт|ник|телефон|номер)\w*\s*\]", "", n, flags=re.I)     # «Telegram [контакт]/[контакт]»
+    n = re.sub(r"\s*/\s*(?=[(),.;:]|$)|(?<=[(:,])\s*/\s*", " ", n)                    # висячие «/» после вырезанных ников
     n = re.sub(r"\(\s*\)", "", n)
     n = re.sub(r"\(\s*(telegram|телеграм\w*|tg|тг|whatsapp|ватсап\w*|max|макс)\s*\)", r"в \1", n, flags=re.I)
     n = re.sub(r"\b((?:на)?пиш\w*)\s*[:]\s*(?=в\s)", r"\1 ", n, flags=re.I)
+    n = re.sub(r"\b((?:на)?пи[шс]\w*)\s*:?\s+(?=(?:telegram|телеграм\w*|tg|тг|whatsapp|ватсап\w*)\b)", r"\1 в ", n, flags=re.I)
+    for _ in range(2):   # скобки внутри отклика — запятыми: он и так весь в скобках «(…)»
+        n = re.sub(r"\s*\(([^()]*)\)", r", \1", n)
+    n = re.sub(r",\s*\+\s*", ", ", n)
+    n = re.sub(r"^\s*(?:telegram|телеграм\w*|tg|тг)\s*:\s*(?=\S)", "", n, flags=re.I)   # «Telegram: пишите…» — ник уже есть
     n = re.sub(r"\s+([.,;:!?])", r"\1", n)
     n = re.sub(r"^((?:на)?пиш\w*|звони\w*)[.:!]+\s*(?=[А-ЯЁA-Z])", "", n, flags=re.I)   # висячее «напиши.»
     n = re.sub(r"\b(?:[А-ЯЁ]{2,}\s+)*[А-ЯЁ]{4,}(?:\s+[А-ЯЁ]{2,})*\b", lambda m: m.group().lower(), n)   # капслок
@@ -426,7 +436,8 @@ def cut_note(n, limit=140):
     if not n:
         return n
     parts = [x for x in _note_parts(n) if not NOTE_LABEL_RE.match(x.strip(" .:")) and not _label_only(x)]
-    parts = [x if not k or re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for k, x in enumerate(parts)]
+    parts = [x if not k or re.match(r"[A-ZА-ЯЁ]{2}", x) or re.fullmatch(r"[А-ЯЁ][а-яё]+", x.strip()) else x[:1].lower() + x[1:]
+             for k, x in enumerate(parts)]   # одно слово с заглавной — имя («Виолетта»), не трогаем
     out = ""
     for x in parts:
         nxt = (out + ", " + x) if out else x
@@ -548,7 +559,7 @@ def trial_last(pay):
     return head, ", ".join(rest)
 
 
-def split_pay(pay):
+def split_pay(pay, extra=0):
     """«от 60 000 до 200 000 ₽ в месяц, 190 ₽/час до сдачи меню, …» →
     («60 000–200 000 ₽ в месяц», «190 ₽/час до сдачи меню, …»). Заголовок не режем на полуслове."""
     pay = re.sub(r"\bот\s+(\d[\d\s]*?\d)\s*(?:₽|руб\.?)?\s+до\s+(\d[\d\s]*\d)", r"\1–\2", pay, flags=re.I).strip()
@@ -556,7 +567,7 @@ def split_pay(pay):
     tr = trial_last(pay)
     if tr:
         return tr
-    if len(pay) <= PAY_HEAD:
+    if len(pay) <= (PAY_HEAD + extra):
         return pay, ""
     # куски: по «,» «;» вне скобок, по « + » и по скобкам «(…)»
     parts, last, sep = [], 0, ""
@@ -568,20 +579,20 @@ def split_pay(pay):
     parts.append((", " if sep.strip() else " ", pay[last:].strip()))
     parts = [x for x in parts if x[1]]
     head, i = parts[0][1], 1
-    while i < len(parts) and len(head) + len(parts[i][0]) + len(parts[i][1]) <= PAY_HEAD:
+    while i < len(parts) and len(head) + len(parts[i][0]) + len(parts[i][1]) <= (PAY_HEAD + extra):
         head += parts[i][0] + parts[i][1]
         i += 1
     rest = "".join((sp if j else "") + t for j, (sp, t) in enumerate(parts[i:]))
     rest = re.sub(r"^\((.*)\)$", r"\1", rest).lstrip("+ ").strip()   # «(5 000–7 000 ₽ за смену)» → без скобок
     rest = re.sub(r"^\(([^()]*)\)(?=,|$)", r"\1", rest)                # «(фикс + %), чаевые» → «фикс + %, чаевые»
-    if len(head) > PAY_HEAD + 8:
+    if len(head) > (PAY_HEAD + extra) + 8:
         # без запятых: делим перед «в зависимости», «при», «если»…; не вышло — в подробности целиком, без потерь
         m = [x for x in re.finditer(r"\s+(?=(?:в зависимости|при|если|с учётом|с учетом|включая|после|по итогам)\b)",
-                                    head, re.I) if 8 <= x.start() <= PAY_HEAD + 8]
+                                    head, re.I) if 8 <= x.start() <= (PAY_HEAD + extra) + 8]
         if m:
             tail = head[m[-1].end():]
             return head[:m[-1].start()].rstrip(" ,"), tail + (", " + rest if rest else "")
-        return _cut(head, PAY_HEAD + 8), (head + (", " + rest if rest else ""))
+        return _cut(head, (PAY_HEAD + extra) + 8), (head + (", " + rest if rest else ""))
     return head, rest
 
 
@@ -602,6 +613,31 @@ def _list(v, n, limit):
     return out[:n]
 
 
+UNIT_RE = re.compile(r"смен|выход|час|/\s*ч\b|мес|в\s+день|за\s+день|/\s*день|недел|сутк|итого|в\s+среднем", re.I)
+MONEY_HEAD_RE = re.compile(r"^((?:от\s+|до\s+)?\d[\d\s]*(?:\s*[–-]\s*\d[\d\s]*)?\s*₽)")
+
+
+def pay_unit(pay, src):
+    """«4500 ₽» → «4 500 ₽ за смену»: без единицы ставку читают по-разному. Единицу берём из исходника."""
+    if not pay:
+        return pay
+    pay = re.sub(r"(?<![\d.,:/])(\d{1,3})(\d{3})(?!\d)", r"\1 \2", pay)   # 4500 → 4 500
+    m = MONEY_HEAD_RE.match(pay)
+    if not m or UNIT_RE.search(pay):
+        return pay
+    n = int(re.sub(r"\D", "", re.split(r"[–-]", m.group(1))[0]) or 0)
+    low = (src or "").lower()
+    if n >= 20000:
+        unit = "в месяц"
+    elif n < 1500 and re.search(r"/\s*ч\b|в\s+час|за\s+час|/\s*час|₽\s*час|р\.?\s*/\s*ч", low):
+        unit = "за час"
+    elif 1500 <= n < 20000 and re.search(r"смен|выход", low):
+        unit = "за смену"
+    else:
+        return pay
+    return m.group(1) + " " + unit + pay[m.end():]
+
+
 def render(g, tags, conts, cut=0):
     """Поля → пост в HTML. cut — сколько пунктов подробностей срезать с конца (чтобы влезть под обложку)."""
     e = html.escape
@@ -617,7 +653,10 @@ def render(g, tags, conts, cut=0):
         m = TITLE_PAY_RE.search(title)
         if m:                           # «Бариста - зп обсуждается индивидуально» → должность + оплата отдельно
             title, pay = title[:m.start()].strip(), pay or title[m.end():].strip()
-        pay, p["_pay_rest"] = split_pay("" if EMPTY_RE.search(pay) else pay)
+        p0 = pay
+        pay = pay_unit(pay, g.get("_src", ""))
+        extra = len(pay) - len(p0)   # «за смену» не должна выталкивать «+ чаевые» из заголовка
+        pay, p["_pay_rest"] = split_pay("" if EMPTY_RE.search(pay) else pay, extra)
         lines.append(f"<b>{emo} {e(title)}{' — ' + e(pay) if pay else ''}</b>")
     venue = "" if generic_venue(venue) else venue
     venue = re.sub(r"[\'\"„“”]([^\'\"„“”]+)[\'\"„“”]", r"«\1»", venue)   # 'MASKOFF' → «MASKOFF»
@@ -1465,15 +1504,52 @@ def _one_day(src):
     return False
 
 
+def shift_dates(src):
+    """Даты подмены: «8,9,10 декабря» → «8–10 декабря», «2.12, 3.12» → «2–3.12», «31 декабря … 1 января» →
+    «31 декабря – 1 января». Одна дата — как есть."""
+    ms = list(re.finditer(rf"(?<![:\d])\b(\d{{1,2}})((?:\s*(?:,|и|-|–|—|по)\s*\d{{1,2}}\b)*)\s+({MONTHS_RE})", src, re.I))
+    if ms:
+        a = ms[0]
+        days = [a.group(1)] + re.findall(r"\d{1,2}", a.group(2))
+        mon = a.group(3).lower()
+        first = f"{days[0]}–{days[-1]} {mon}" if days[-1] != days[0] else f"{days[0]} {mon}"
+        b = next((x for x in ms[1:] if x.group(3).lower()[:4] != mon[:4]), None)
+        if b and len(days) == 1:
+            last = ([b.group(1)] + re.findall(r"\d{1,2}", b.group(2)))[-1]
+            return f"{days[0]} {mon} – {last} {b.group(3).lower()}"
+        return first
+    ds = [(x.group(1), x.group(2)) for x in re.finditer(r"\b(\d{1,2})\.(\d{2})(?!\d)(?![.:]\d)", src)]
+    ds = [x for k, x in enumerate(ds) if x not in ds[:k] and 1 <= int(x[0]) <= 31 and 1 <= int(x[1]) <= 12]
+    if not ds:
+        return ""
+    (d1, m1), (d2, m2) = ds[0], ds[-1]
+    if (d1, m1) == (d2, m2):
+        return f"{d1}.{m1}"
+    return f"{d1}–{d2}.{m1}" if m1 == m2 else f"{d1}.{m1}–{d2}.{m2}"
+
+
 def keep_date(g, src):
     """Подмена / разовая смена на дату («На 1 декабря») — дата идёт первой в графике, нейросеть её теряет."""
-    m = re.search(rf"\b(\d{{1,2}})\s+({MONTHS_RE})", src, re.I) or re.search(r"\b(\d{1,2})\.(\d{2})(?!\d)(?![.:]\d)", src)
-    if not m or not _one_day(src):
+    date = shift_dates(src)
+    if not date or not _one_day(src):
         return g
-    date = f"{m.group(1)} {m.group(2).lower()}" if not m.group(2).isdigit() else f"{m.group(1)}.{m.group(2)}"
     label = ("Подмена · " if re.search(r"подмен", re.sub(r"#\w+", "", src), re.I) else "Разовая смена · ") + date
     hl = [x for x in (g.get("highlight") or []) if isinstance(x, str) and date not in x]
     g["highlight"] = [label] + hl[:1]          # на виду, строкой ⭐ — не в свёрнутом блоке
+    return g
+
+
+def lift_fields(g):
+    """Нейросеть иногда кладёт плюсы, фишку и отклик внутрь должности — поднимаем наверх, иначе они теряются."""
+    for k in ("perks", "highlight", "contact_note"):
+        top = g.get(k)
+        empty = not top or (isinstance(top, list) and not any(isinstance(x, str) and x.strip() and x != "null" for x in top))
+        if not empty:
+            continue
+        for p in g.get("positions") or []:
+            if isinstance(p, dict) and p.get(k):
+                g[k] = p[k]
+                break
     return g
 
 
@@ -1485,6 +1561,8 @@ def assemble(d, g):
     full_skip = skip + [B.BOT_USERNAME, "delaijobchat"]
     d["contacts"] = contacts(clean(d["src"], full_skip), full_skip)   # «🔁 Переписать ещё» — тоже заново
     if g:
+        g = lift_fields(g)
+        g["_src"] = base
         g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), d["src"]), base)   # дата — по исходнику с хэштегами (#подработка)
         d["gender_cut"] = drop_gender(g)
         d["citizen_cut"] = drop_citizen(g)

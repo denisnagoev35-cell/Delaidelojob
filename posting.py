@@ -12,6 +12,7 @@ import http.client
 import json
 import logging
 import os
+import hashlib
 import re
 import time
 
@@ -1209,6 +1210,43 @@ def dup_post(con, d, days=21):
     return None
 
 
+def bad_numbers(d):
+    """Числа из заголовка (ставка), которых нет в исходнике: «5 000» при «500 р/ч, 2 500 смена»."""
+    head = d.get("text", "").split("<blockquote", 1)[0]
+    src = _nums(d.get("src", "")) | {n * 1000 for n in _nums(d.get("src", "")) if n < 1000} | \
+        {int(round(float(x.replace(",", ".")) * 1000)) for x in
+         re.findall(r"(\d+(?:[.,]\d)?)\s*(?:к|k|тыс)\b", d.get("src", ""), re.I)}   # «5 к смена» = 5 000
+    return sorted(n for n in _nums(head) - src if not re.search(rf"#\w*{n}", head))
+
+
+def critical(d, con=None):
+    """То, что нельзя публиковать одним нажатием: выдуманная ставка и повтор. Перед публикацией — подтверждение."""
+    out = []
+    bad = bad_numbers(d) if d.get("by") == "gpt" else []
+    if bad:
+        out.append("ставка в заголовке: " + ", ".join(f"{n:,}".replace(",", " ") for n in bad)
+                   + " — такого числа нет в исходнике")
+    n = dup_post(con, d)
+    if n:
+        out.append(f"повтор: <a href=\"{B.post_link(n)}\">пост №{n}</a> с тем же контактом за 3 недели")
+    return out
+
+
+def _crit_key(d):
+    return hashlib.md5((d.get("text", "") + "|" + str(d.get("cover"))).encode()).hexdigest()[:12]
+
+
+def guard(con, uid, chat, d, act):
+    """True — можно публиковать/планировать. Иначе спрашиваем подтверждение (кнопки po:pubok / po:schedok)."""
+    crit = critical(d, con)
+    if not crit or d.get("crit_ok") == _crit_key(d):
+        return True
+    B.send(chat, "⚠️ <b>Перед публикацией проверь:</b>\n• " + "\n• ".join(crit)
+           + "\n\nЕсли всё верно — подтверди. Если нет — «✏️ Исправить».",
+           B.kb([[("✅ Проверил, всё верно", f"po:{act}ok")], [("✏️ Исправить", "po:edit")]]))
+    return False
+
+
 def checks(d, con=None):
     """Предупреждения к превью: выдуманные цифры, нет контакта, адреса, ставки, хэштега; закрыта; дубль; дискриминация."""
     out = []
@@ -1237,10 +1275,7 @@ def checks(d, con=None):
         out.append("⚠️ Есть требования: " + ", ".join(bad) + " — в объявлениях о работе такое могут счесть "
                    "дискриминацией. Лучше убрать через «✏️ Исправить».")
     head = d.get("text", "").split("<blockquote", 1)[0]
-    src = _nums(d.get("src", "")) | {n * 1000 for n in _nums(d.get("src", "")) if n < 1000} | \
-        {int(round(float(x.replace(",", ".")) * 1000)) for x in
-         re.findall(r"(\d+(?:[.,]\d)?)\s*(?:к|k|тыс)\b", d.get("src", ""), re.I)}   # «5 к смена» = 5 000
-    bad = sorted(n for n in _nums(head) - src if not re.search(rf"#\w*{n}", head))
+    bad = bad_numbers(d)
     if bad and d.get("by") == "gpt":
         out.append("⚠️ В заголовке есть числа, которых нет в исходнике: " + ", ".join(f"{n:,}".replace(",", " ")
                                                                                  for n in bad) + " — проверь ставку.")
@@ -1332,6 +1367,7 @@ def ensure_noexp(g, src):
 
 
 WORD_RE = re.compile(r"[А-Яа-яЁё]{4,}")
+OWN_WORDS = {"отклик", "анкету", "вакансию", "разместить", "ищешь", "оставь"}   # наши подписи, не из исходника
 
 
 def cut_words(text, src):
@@ -1342,7 +1378,7 @@ def cut_words(text, src):
     toks = re.findall(r"[а-яё]+", (text or "").lower())
     out = {}
     for i, w in enumerate(toks):
-        if len(w) < 4 or w in have:
+        if len(w) < 4 or w in have or w in OWN_WORDS:
             continue
         # обрезка — одна потерянная гласная/й/ь в конце («красива(я)»); «работа/работать» — это пересказ, не трогаем
         for h in (h for h in have if h.startswith(w) and len(h) == len(w) + 1 and h[-1] in "аяеёиийоуюыьэ"):
@@ -1375,11 +1411,24 @@ def keep_nocall(g, src):
     return g
 
 
+EVAL_RE = re.compile(r"\b(?:высок|хорош|отличн|лучш|топов|достойн|щедр|огромн|крут|выгодн|приятн)\w*", re.I)
+STAJ_RE = re.compile(r"стажир|стажёр|стажер|испытательн|до\s+(?:полной\s+)?сдачи", re.I)
+
+
 def fix_highlight(g, src):
     """Фишка про опыт — ровной фразой и только если это есть в исходнике («опыт научим» → «научим с нуля»)."""
     hl = g.get("highlight") if isinstance(g.get("highlight"), list) else []
     out = []
+    low = (src or "").lower()
     for x in hl:
+        if isinstance(x, str):
+            m = EVAL_RE.search(x)
+            rich = re.search(r"доход|оплат|заработ|зарплат|ставк", x, re.I) and \
+                any(n >= 6000 and (n < 20000 or n >= 120000) for n in _nums(src))   # «высокий доход» при 7 500 за смену — ок
+            if m and m.group(0).lower()[:5] not in low and not rich:   # «высокие чаевые» — оценка нейросети
+                continue
+            if STAJ_RE.search(x):                          # стажировка — условие, а не плюс
+                continue
         if isinstance(x, str) and HAS_NOEXP_RE.search(x):
             x = "научим с нуля" if TEACH_RE.search(src) else ("можно без опыта" if NOEXP_RE.search(src) else None)
         if x and len(x.split()) == 1:   # «Питание» — непонятно; берём полную фразу из пунктов или исходника
@@ -1406,13 +1455,23 @@ def _expand_hl(word, g, src):
 MONTHS_RE = r"(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)\w*"
 
 
+def _one_day(src):
+    """Подмена / разовая смена: «подмена», «подработка», «на 05.12», «на 31 декабря» — но не «открытие на 20 декабря»."""
+    if re.search(r"подмен|разов\w*\s+(?:смен|выход|работ)|подработ|выход\w*\s+на\s+\d", src, re.I):
+        return True
+    for x in re.finditer(rf"\bна\s+\d{{1,2}}(?:\.\d{{2}}|\s+{MONTHS_RE})", src, re.I):
+        if not re.search(r"запланирован|открыти|открыва|старт|запуск", src[max(0, x.start() - 40):x.start()], re.I):
+            return True
+    return False
+
+
 def keep_date(g, src):
     """Подмена / разовая смена на дату («На 1 декабря») — дата идёт первой в графике, нейросеть её теряет."""
     m = re.search(rf"\b(\d{{1,2}})\s+({MONTHS_RE})", src, re.I) or re.search(r"\b(\d{1,2})\.(\d{2})(?!\d)(?![.:]\d)", src)
-    if not m or not re.search(r"подмен|разов|на\s+\d{1,2}[\s.]|выход\w*\s+на\s+\d", src, re.I):
+    if not m or not _one_day(src):
         return g
     date = f"{m.group(1)} {m.group(2).lower()}" if not m.group(2).isdigit() else f"{m.group(1)}.{m.group(2)}"
-    label = ("Подмена · " if re.search(r"подмен", src, re.I) else "Разовая смена · ") + date
+    label = ("Подмена · " if re.search(r"подмен", re.sub(r"#\w+", "", src), re.I) else "Разовая смена · ") + date
     hl = [x for x in (g.get("highlight") or []) if isinstance(x, str) and date not in x]
     g["highlight"] = [label] + hl[:1]          # на виду, строкой ⭐ — не в свёрнутом блоке
     return g
@@ -1426,7 +1485,7 @@ def assemble(d, g):
     full_skip = skip + [B.BOT_USERNAME, "delaijobchat"]
     d["contacts"] = contacts(clean(d["src"], full_skip), full_skip)   # «🔁 Переписать ещё» — тоже заново
     if g:
-        g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), base), base)
+        g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), d["src"]), base)   # дата — по исходнику с хэштегами (#подработка)
         d["gender_cut"] = drop_gender(g)
         d["citizen_cut"] = drop_citizen(g)
         g = add_metro(g, base)
@@ -1800,8 +1859,23 @@ def callback(con, uid, chat, mid, data):
     if not d:
         B.send(chat, "Черновик не найден — перешли пост ещё раз.")
         return
+    if act in ("pubok", "schedok"):   # подтвердили предупреждение — помним для этого текста
+        crit = critical(d, con)
+        d["crit_ok"] = _crit_key(d)
+        _set(con, uid, d)
+        _markup(chat, mid, None)
+        if crit and uid not in B.ADMIN_IDS:
+            for aid in B.ADMIN_IDS:
+                try:
+                    B.send(aid, "ℹ️ Помощник подтвердил пост с предупреждением:\n• " + "\n• ".join(crit))
+                except B.TgError:
+                    pass
+        act = act[:-2]
+        if act == "pub":
+            publish(con, uid, chat, mid, d)
+            return
     if act == "sched":
-        if _check_len(con, chat, d):
+        if _check_len(con, chat, d) and guard(con, uid, chat, d, "sched"):
             ask_time(con, uid, chat, mid, "d")
         return
     if act == "requeue":   # вернуть переписанный пост на прежнее время
@@ -1895,7 +1969,7 @@ def _check_len(con, chat, d):
 
 
 def publish(con, uid, chat, mid, d):
-    if not _check_len(con, chat, d):
+    if not _check_len(con, chat, d) or not guard(con, uid, chat, d, "pub"):
         return
     try:
         m = _to_channel(con, d.get("text", ""), _cover_file(con, d))

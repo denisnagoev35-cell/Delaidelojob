@@ -615,7 +615,7 @@ def _list(v, n, limit):
     return out[:n]
 
 
-UNIT_RE = re.compile(r"смен|выход|час|/\s*ч\b|мес|в\s+день|за\s+день|/\s*день|недел|сутк|итого|в\s+среднем", re.I)
+UNIT_RE = re.compile(r"смен|выход|\bчас(?:а|ов|ы)?\b|/\s*ч\b|\bмес(?:яц\w*|\.|\b)|в\s+день|за\s+день|/\s*день|недел|сутк|итого|в\s+среднем", re.I)
 MONEY_HEAD_RE = re.compile(r"^((?:от\s+|до\s+)?\d[\d\s]*(?:\s*[–-]\s*\d[\d\s]*)?\s*₽)")
 
 
@@ -1285,7 +1285,7 @@ def critical(d, con=None):
                    + " — такого числа нет в исходнике")
     n = dup_post(con, d)
     if n:
-        out.append(f"повтор: <a href=\"{B.post_link(n)}\">пост №{n}</a> с тем же контактом за 3 недели")
+        out.append(f"этот контакт уже был в <a href=\"{B.post_link(n)}\">посте №{n}</a> за 3 недели — не повтор ли?")
     return out
 
 

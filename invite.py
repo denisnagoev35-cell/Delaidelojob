@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS inv_ban(user_id INTEGER PRIMARY KEY, ts INTEGER, pay_
 # inv_joins.status: month — набор месяца закрыт (сверх MONTH_CAP); wait — ждёт 7 дней; ok — остался, к выплате; left — вышел; over — сверх потолка;
 #   repeat — уже был в канале раньше; self — своя ссылка; rejected — отклонён при выплате
 # inv_pay.status: ask — ждём реквизиты; wait — у админа; paid; rejected
-# inv_ann.status: sent; more — нажал «Подробнее»; no — «Не интересно»; nm — не был в канале (повтор через 7 дн.)
+# inv_ann.status: old — старый, ждёт анонса (/priglas_starye); sent; more — нажал «Подробнее»; no — «Не интересно»; nm — не был в канале (повтор через 7 дн.)
 # inv_ban: забанен админом из карточки выплаты — ссылка отозвана, кнопки нет, из канала удалён
 
 B = None
@@ -135,9 +135,22 @@ def eligible(con, uid):
     u = B.get_user(con, uid)
     if not u or (u["first_seen"] or _now()) > _now() - ELIGIBLE_DAYS * 86400:
         return False
-    if (u["first_seen"] or 0) < launch_ts(con):
-        return False                       # старые подписчики — не трогаем, начинаем с новых
+    if (u["first_seen"] or 0) < launch_ts(con) and not old_picked(con, uid):
+        return False                       # старые — только выбранные командой /priglas_starye
     return B.member(con, uid)
+
+
+def old_picked(con, uid):
+    return bool(con.execute("SELECT 1 FROM events WHERE user_id=? AND type='invite_old' LIMIT 1", (uid,)).fetchone())
+
+
+def old_candidates(con):
+    """Старые (пришли до запуска), в канале, не отказывались от напоминаний, анонса ещё не было."""
+    return con.execute(
+        "SELECT u.id FROM users u LEFT JOIN inv_ann a ON a.user_id=u.id LEFT JOIN remind r ON r.user_id=u.id "
+        "WHERE u.first_seen<? AND (u.subscribed=1 OR u.member=1) AND a.user_id IS NULL "
+        "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
+        "AND u.id NOT IN (SELECT user_id FROM inv_ban)", (launch_ts(con),)).fetchall()
 
 
 def banned(con, uid):
@@ -663,11 +676,11 @@ def ann_due(con, now=None):
     day0 = now - (now + 3 * 3600) % 86400            # полночь МСК
     return con.execute(
         "SELECT u.id FROM users u LEFT JOIN inv_ann a ON a.user_id=u.id LEFT JOIN remind r ON r.user_id=u.id "
-        "WHERE (a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND u.subscribed=1 AND u.first_seen<=? "
+        "WHERE (a.status='old' OR ((a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND u.subscribed=1 "
+        "AND u.first_seen<=? AND u.first_seen>=?)) "
         "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
         "AND u.id NOT IN (SELECT user_id FROM events WHERE ts>=? AND type IN ('remind','invite_ann')) "
-        "AND u.first_seen>=? "
-        "ORDER BY u.first_seen LIMIT ?", (now - 7 * 86400, now - ELIGIBLE_DAYS * 86400, day0, launch_ts(con),
+        "ORDER BY u.first_seen LIMIT ?", (now - 7 * 86400, now - ELIGIBLE_DAYS * 86400, launch_ts(con), day0,
                                            ANN_PER_TICK * 3)).fetchall()
 
 
@@ -721,6 +734,7 @@ def tick(con):
 ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "/priglas — экран человека: условия, ссылка, счётчики\n"
               "/priglas_anons — прислать себе анонс кнопки\n"
+              "/priglas_starye [N] — анонс N случайным старым подписчикам (без числа — сколько их)\n"
               "/priglas_demo — добавить себе 4 проверенных и 1 свежего «демо-вступившего»\n"
               "/priglas_vyplata — запустить выплату сейчас (себе, без понедельника и минимума)\n"
               "/priglas_sbros — убрать демо-данные\n"
@@ -732,7 +746,7 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "В карточке выплаты: ✅ выплачено · ❌ отклонить · 🚫 спамер — отозвать ссылку, удалить из канала "
               "приведённых и самого человека, закрыть ему кнопку. Воронка — в /stats.")
 
-CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_anons", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
+CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
         "/ref", "/ref_limit", "/ref_list", "/priglas_help")
 
 
@@ -765,6 +779,22 @@ def on_admin(con, chat, uid, cmd, args):
         send_ann(con, uid)
     elif cmd == "/priglas_anons":
         B.send(chat, ANN_TEXT, ann_kb())
+    elif cmd == "/priglas_starye":
+        cand = old_candidates(con)
+        queued = con.execute("SELECT COUNT(*) c FROM inv_ann WHERE status='old'").fetchone()["c"]
+        n = int(args[0]) if args and args[0].isdigit() else 0
+        if n <= 0:
+            B.send(chat, f"👴 Старые (пришли до запуска, в канале, анонса не было): {len(cand)}. В очереди: {queued}.\n"
+                         "Отправить части: <code>/priglas_starye 30</code> — выберу случайных, анонс уйдёт днём 12–20, "
+                         "~30 в час. Кнопка в меню появится только у них.")
+            return
+        import random
+        pick = random.sample([r["id"] for r in cand], min(n, len(cand)))
+        for u in pick:
+            _ann_mark(con, u, "old")
+            B.event(con, u, "invite_old")
+        B.send(chat, f"✅ В очереди на анонс: {len(pick)} (осталось старых {len(cand) - len(pick)}). "
+                     "Уйдут днём 12–20, ~30 в час. Итог — строка «Воронка» в /stats.")
     elif cmd == "/priglas_demo":
         ln = get_link(con, uid)
         if not ln:

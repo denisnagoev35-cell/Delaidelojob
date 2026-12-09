@@ -384,8 +384,9 @@ def final_kb(uid=None):
     top = [[PODBOR_BTN]] if uid is not None and podbor_allowed(uid) else []
     anketa_btn = ("📝 Оставить анкету", "an:start") if uid is not None and AN.allowed(uid) \
         else ("📝 Оставить анкету", T.ANKETA_URL)
+    invite = [[IV.menu_btn()]] if uid is not None and IV.enabled() and IV.allowed(uid) else []
     return kb(top + [
-        [("📢 Все вакансии в канале", CHANNEL_INVITE)],
+        [("📢 Все вакансии в канале", CHANNEL_INVITE)]] + invite + [
         [("📤 Отправить другу", share_url())],
         [anketa_btn],
         [("🛵 Подработка курьером", T.COURIER_URL)],
@@ -918,7 +919,7 @@ def pb_q_sched(chat_id, mid):
          kb([[(n, f"pb:g:{k}")] for n, k in PB_SCHED]))
 
 
-def pb_result_kb(sub_state="none"):
+def pb_result_kb(sub_state="none", uid=None):
     """sub_state: none — не подписан; same — подписан на этот запрос; other — подписан на другой."""
     bell = {"none": ("🔔 Сообщать о новых под запрос", "sb:on"),
             "same": ("🔕 Отписаться", "sb:off"),
@@ -929,7 +930,7 @@ def pb_result_kb(sub_state="none"):
         [("🕒 График", "pb:c:g"), ("🧑‍🍳 Опыт", "pb:c:e")],
         [("🆕 Новый поиск", "pb:new")],
         [("📢 Все вакансии", CHANNEL_INVITE)],
-    ])
+    ] + ([[IV.menu_btn()]] if uid is not None and IV.enabled() and IV.allowed(uid) else []))
 
 
 def sub_state(con, uid, st):
@@ -962,7 +963,7 @@ def pb_show(con, uid, chat_id, mid, st):
     state = sub_state(con, uid, st)
     if state == "same":
         text += "\n\n🔔 <i>Ты подписан: новые вакансии под этот запрос бот пришлёт сам.</i>"
-    edit(chat_id, mid, text, pb_result_kb(state))
+    edit(chat_id, mid, text, pb_result_kb(state, uid))
     event(con, uid, "podbor", json.dumps(st, ensure_ascii=False))
 
 

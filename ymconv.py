@@ -26,6 +26,7 @@ T_START, T_SUB = "tg_start", "tg_subscribe"
 CHECK_DAYS = 3          # сколько дней после запуска проверять подписку
 CHECK_EVERY = 3600      # раз в час
 UPLOAD_EVERY = 600      # раз в 10 минут
+ALERT_EVERY = 86400     # предупреждать админа об ошибке Метрики не чаще раза в сутки
 _next = {"check": 0, "upload": 0}
 B = None
 
@@ -111,6 +112,49 @@ def _upload(rows, kind="CLIENT_ID"):
         raise RuntimeError(f"HTTP {r.status}: {raw[:300].decode(errors='replace')}")
 
 
+def _st(con, key, value=None):
+    if value is None:
+        r = con.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+        return r[0] if r else None
+    con.execute("INSERT INTO state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)))
+    con.commit()
+
+
+def _why(err):
+    e = str(err)
+    if "invalid_token" in e or "HTTP 401" in e or "HTTP 403" in e:
+        return "токен недействителен — нужно перевыпустить YM_TOKEN"
+    return e[:200]
+
+
+def _alert(con, err):
+    """Ошибка отправки — сообщить админам, не чаще раза в сутки."""
+    last = float(_st(con, "ym_alert") or 0)
+    if time.time() - last < ALERT_EVERY:
+        return
+    wait = con.execute("SELECT COUNT(*) FROM ym_queue WHERE sent=0").fetchone()[0]
+    txt = (f"⚠️ Метрика не принимает конверсии: {_why(err)}.\n"
+           f"В очереди {wait}. Уйдут, когда отправка заработает (по yclid Метрика берёт ~3 недели после клика).")
+    for a in B.ADMIN_IDS:
+        try:
+            B.send(a, txt.replace("<", "&lt;"))
+        except Exception as e:
+            log.warning("Метрика: не смог предупредить %s: %s", a, e)
+    _st(con, "ym_alert", time.time())
+
+
+def _recovered(con):
+    if float(_st(con, "ym_alert") or 0) <= 0:
+        return
+    _st(con, "ym_alert", 0)
+    for a in B.ADMIN_IDS:
+        try:
+            B.send(a, "✅ Метрика: конверсии снова уходят.")
+        except Exception as e:
+            log.warning("Метрика: не смог сообщить %s: %s", a, e)
+
+
 def tick(con):
     now = time.time()
     if now >= _next["check"]:
@@ -129,11 +173,13 @@ def tick(con):
             except Exception as e:
                 log.warning("Метрика: не отправил %s конверсий (%s): %s", len(part), kind, e)
                 _next["upload"] = now + 1800
+                _alert(con, e)
                 continue
             con.executemany("UPDATE ym_queue SET sent=1 WHERE cid=? AND target=?",
                             [(r["cid"], r["target"]) for r in part])
             con.commit()
             log.info("Метрика: отправлено %s конверсий (%s)", len(part), kind)
+            _recovered(con)
 
 
 def stats_line(con):

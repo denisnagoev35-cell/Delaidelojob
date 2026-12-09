@@ -166,6 +166,8 @@ def allowed(uid, con=None):
         return uid in B.ADMIN_IDS
     if MODE != "on":
         return False
+    if uid in B.ADMIN_IDS:
+        return True                        # админ видит и проверяет всё сам
     return eligible(con or _con, uid)
 
 
@@ -294,7 +296,12 @@ def callback(con, uid, chat_id, mid, data):
         B.event(con, uid, "invite_ann_no")
         B.edit(chat_id, mid, "Понял, больше не напомню 👍")
         return
+    if not allowed(uid, con) and data in ("iv:more", "iv:open", "iv:get", "iv:terms"):
+        B.member(con, uid, 0)                    # мог только что подписаться — проверяем без кеша
     if not allowed(uid, con):
+        if data in ("iv:more", "iv:open", "iv:get", "iv:terms"):     # не молчим: обычно человек вышел из канала
+            B.send(chat_id, "🤝 Позвать друзей могут подписчики канала. Подпишись и нажми ещё раз 👇",
+                   B.kb([[("📢 Подписаться на канал", B.CHANNEL_INVITE)], [("🤝 Подробнее", "iv:more")]]))
         return
     if data == "iv:more":
         _ann_mark(con, uid, "more")
@@ -869,7 +876,8 @@ def stats_line(con):
                        "(SELECT pay_id FROM inv_joins WHERE demo=1 AND pay_id IS NOT NULL)").fetchone()["s"]
     a = {row["status"]: row["c"] for row in con.execute("SELECT status, COUNT(*) c FROM inv_ann GROUP BY status")}
     ev = {row["type"]: row["c"] for row in con.execute(
-        "SELECT type, COUNT(DISTINCT user_id) c FROM events WHERE type LIKE 'invite_%' GROUP BY type")}
+        "SELECT type, COUNT(DISTINCT user_id) c FROM events WHERE type LIKE 'invite_%' "
+        f"AND user_id NOT IN ({','.join(str(int(x)) for x in B.ADMIN_IDS) or '0'}) GROUP BY type")}   # свои проверки не считаем
     bans = con.execute("SELECT COUNT(*) c, COALESCE(SUM(removed),0) r FROM inv_ban").fetchone()
     line = (f"Приглашения ({MODE}): месяц {month_used(con)}/{MONTH_CAP} · ссылок {links} · вступили {r['n'] or 0} · засчитано {r['c'] or 0} · "
             f"через {HOLD_DAYS} дн. в канале {r['ok'] or 0} · выплачено {_rub(paid)}")

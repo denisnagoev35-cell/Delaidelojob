@@ -202,6 +202,46 @@ class MembershipTest(unittest.TestCase):
         self.assertIn("отправлено 1",bot.RM.stats_line(self.db,since))
         self.assertIn("ссылок 1",bot.IV.stats_line(self.db,since))
 
+    def test_home_and_salary_navigation(self):
+        with patch.object(bot,"_answer"), patch.object(bot,"send") as send, patch.object(bot,"edit") as edit, patch.object(bot,"podbor_allowed",return_value=True), patch.object(bot.AN,"allowed",return_value=True), patch.object(bot.AN,"enabled",return_value=False), patch.object(bot.IV,"enabled",return_value=False):
+            bot.on_start(self.db,{"from":{"id":1},"chat":{"id":1},"text":"/start"})
+            text, keyboard=send.call_args.args[1:]
+            self.assertIn("Делай Дело JOB",text)
+            self.assertIn("@delaidelojob",text)
+            self.assertIn(bot.T.PRIVACY_URL,text)
+            labels=[row[0]["text"] for row in keyboard["inline_keyboard"]]
+            self.assertEqual(labels,["🔎 Подобрать вакансии","💰 Узнать свою зарплату","📝 Создать анкету соискателя","🏪 Я работодатель"])
+            bot.on_callback(self.db,self.callback("salary:start"))
+            self.assertIn("p:cook",str(edit.call_args))
+            bot.on_callback(self.db,self.callback("home:start"))
+            self.assertIn("salary:start",str(edit.call_args))
+
+    def test_existing_profile_keeps_my_profile_label(self):
+        self.db.execute("INSERT INTO anketa(user_id,data,active) VALUES(1,'{}',1)")
+        with patch.object(bot,"podbor_allowed",return_value=True), patch.object(bot.AN,"allowed",return_value=True), patch.object(bot.IV,"enabled",return_value=False):
+            menu=bot.home_kb(self.db,1)
+            self.assertIn("Моя анкета",str(menu))
+            self.assertNotIn("Создать анкету",str(menu))
+
+    def test_salary_ads_keep_direct_professions(self):
+        with patch.object(bot,"send") as send, patch.object(bot,"podbor_allowed",return_value=True), patch.object(bot.AN,"allowed",return_value=True), patch.object(bot.AN,"enabled",return_value=False), patch.object(bot.IV,"enabled",return_value=False):
+            bot.on_start(self.db,{"from":{"id":1},"chat":{"id":1},"text":"/start tgton_a2"})
+            self.assertIn("p:cook",str(send.call_args))
+            self.assertIn("@delaidelojob",send.call_args.args[1])
+            bot.on_start(self.db,{"from":{"id":1},"chat":{"id":1},"text":"/start tgton_a2-cook-none"})
+            self.assertIn("e:cook:msk:none",str(send.call_args))
+            bot.on_start(self.db,{"from":{"id":1},"chat":{"id":1},"text":"/start channel"})
+            self.assertIn("salary:start",str(send.call_args))
+            self.assertNotIn("p:cook",str(send.call_args))
+
+    def test_home_keeps_feature_access_and_referral(self):
+        with patch.object(bot,"podbor_allowed",return_value=False), patch.object(bot.AN,"allowed",return_value=False), patch.object(bot.IV,"enabled",return_value=True), patch.object(bot.IV,"allowed",return_value=True), patch.object(bot.IV,"menu_btn",return_value=("Invite","iv:open")):
+            menu=bot.home_kb(self.db,1)
+            self.assertNotIn("pb:start",str(menu))
+            self.assertNotIn("an:start",str(menu))
+            self.assertIn("iv:open",str(menu))
+            self.assertIn("emp",str(menu))
+
     def test_legacy_migration(self):
         with tempfile.TemporaryDirectory() as td:
             path=td+"/legacy.db"

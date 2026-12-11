@@ -129,12 +129,18 @@ def upload_photo(chat_id, path, caption=None):
     body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"cover.png\"\r\n"
              f"Content-Type: image/png\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
     c = B.FastHTTPS("api.telegram.org", timeout=60)
+    started=False
     try:
+        c.connect()
+        started=True
         c.request("POST", f"/bot{B.TOKEN}/sendPhoto", body=body,
                   headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
         res = json.loads(c.getresponse().read().decode())
+        if not isinstance(res,dict) or "ok" not in res:
+            raise ValueError("unexpected response")
     except Exception as e:
-        raise B.TgError(f"sendPhoto(upload): {e.__class__.__name__}: {e}")
+        cls=B.TgUncertain if started else B.TgError
+        raise cls(f"sendPhoto(upload): {e.__class__.__name__}") from e
     finally:
         c.close()
     if not res.get("ok"):
@@ -171,6 +177,8 @@ def send(con, chat_id, text):
         try:
             m = B.tg("sendPhoto", chat_id=chat_id, photo=fid, caption=caption,
                      parse_mode="HTML" if caption else None)
+        except B.TgUncertain:
+            raise
         except B.TgError:
             fid = None
     if not fid:
@@ -262,6 +270,12 @@ def run(con, manual_chat=None):
                                   "Дай боту в канале право «Закрепление сообщений» или закрепи вручную.")
                     except B.TgError:
                         pass
+            return
+        except B.TgUncertain as e:
+            B.log.warning("digest publication uncertain: %s",e)
+            for a in B.ADMIN_IDS:
+                try: B.send(a,"⚠️ Подтверждение публикации дайджеста потеряно. Проверь канал перед повторной отправкой.")
+                except B.TgError: pass
             return
         except B.TgError as e:
             B.log.warning("digest publish: %s", e)

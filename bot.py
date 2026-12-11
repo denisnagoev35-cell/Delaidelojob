@@ -26,6 +26,7 @@ import zp as ZP
 import texts as T
 import ymconv as YM
 import membership as MB
+import delivery as DL
 
 log = logging.getLogger("ddbot")
 
@@ -52,6 +53,11 @@ PRESET_RE = re.compile(r"^(.*)-([a-z]+)-(none|lt1|1to3|gt3)$")
 # ---------- Telegram API ----------
 
 class TgError(Exception):
+    pass
+
+
+class TgUncertain(TgError):
+    """Telegram may have accepted a non-idempotent request, but no reply was confirmed."""
     pass
 
 
@@ -108,9 +114,15 @@ def tg(method, **params):
     timeout = params.get("timeout", 0) + 15
     path = f"/bot{TOKEN}/{method}"
     attempts = 4
+    non_idempotent = method.startswith(("send", "forward", "copy")) or method == "createChatInviteLink"
     for attempt in range(1, attempts + 1):
         c = _conn(kind, timeout)
+        started = False
         try:
+            # Connection failure before a request is sent is safe to retry.
+            if c.sock is None:
+                c.connect()
+            started = True
             c.request("POST", path, body=body, headers={"Content-Type": "application/json"})
             r = c.getresponse()
             raw = r.read()
@@ -118,16 +130,25 @@ def tg(method, **params):
         except (OSError, http.client.HTTPException) as e:
             c.close()
             _conns.pop(kind, None)
+            # Sending another request after a lost response can make a duplicate.
+            if non_idempotent and started:
+                raise TgUncertain(f"{method}: confirmation lost ({e.__class__.__name__})") from e
             if attempt == attempts:
-                raise TgError(f"{method}: {e.__class__.__name__}: {e}")
+                raise TgError(f"{method}: {e.__class__.__name__}: {e}") from e
             log.warning("%s: %s, повтор %s", method, e.__class__.__name__, attempt)
             time.sleep(min(attempt, 3))
     try:
         res = json.loads(raw.decode())
-    except ValueError:
-        raise TgError(f"{method}: bad response")
+        if not isinstance(res,dict) or "ok" not in res:
+            raise ValueError("unexpected response")
+    except (ValueError, UnicodeError) as e:
+        cls = TgUncertain if non_idempotent else TgError
+        raise cls(f"{method}: bad response") from e
     if not res.get("ok"):
         raise TgError(f"{method}: {res.get('description')}")
+    if "result" not in res:
+        cls = TgUncertain if non_idempotent else TgError
+        raise cls(f"{method}: missing result")
     return res["result"]
 
 
@@ -196,7 +217,12 @@ def db_connect(path=None):
     con.executescript(PO.SCHEMA)
     con.executescript(IV.SCHEMA)
     con.executescript(MB.SCHEMA)
+    con.executescript(DL.SCHEMA)
     MB.migrate(con)
+    DL.recover(con)
+    AN.recover_publications(con)
+    PO.recover_publications(con)
+    RM.recover(con)
     con.commit()
     return con
 
@@ -345,16 +371,38 @@ def complete_pending(con, uid):
     pending = con.execute("SELECT * FROM pending_full WHERE user_id=?", (uid,)).fetchone()
     failure = None
     if pending:
-        try:
-            send(pending["chat_id"], full_text(con, pending["profession"]), final_kb(uid))
-        except TgError as exc:
-            failure = exc
-        else:
-            con.execute("DELETE FROM pending_full WHERE user_id=?", (uid,))
-            con.execute("DELETE FROM state WHERE key=?", (f"rm_pending:{uid}",))
-            con.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"full_auto:{uid}", pending["profession"]))
+        key=f"full_sending:{uid}"
+        if con.execute("SELECT 1 FROM state WHERE key=?",(key,)).fetchone():
+            # The previous process stopped during the send; the user may already
+            # have received it. A deliberate request via the result button still works.
+            con.execute("DELETE FROM pending_full WHERE user_id=?",(uid,))
+            con.execute("DELETE FROM state WHERE key=?",(key,))
+            con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"full_uncertain",pending["profession"]))
             con.commit()
-            event(con, uid, "full", pending["profession"])
+        else:
+            body=full_text(con,pending["profession"])
+            markup=final_kb(uid)
+            con.execute("INSERT INTO state(key,value) VALUES(?,?)",(key,pending["profession"]))
+            con.commit()
+            try:
+                send(pending["chat_id"],body,markup)
+            except TgUncertain:
+                con.execute("DELETE FROM pending_full WHERE user_id=?",(uid,))
+                con.execute("DELETE FROM state WHERE key=?",(key,))
+                con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"full_uncertain",pending["profession"]))
+                con.commit()
+                log.warning("full result confirmation lost for %s",uid)
+            except TgError as exc:
+                con.execute("DELETE FROM state WHERE key=?",(key,))
+                con.commit()
+                failure=exc
+            else:
+                con.execute("DELETE FROM pending_full WHERE user_id=?",(uid,))
+                con.execute("DELETE FROM state WHERE key IN (?,?)",(key,f"rm_pending:{uid}"))
+                con.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (f"full_auto:{uid}",pending["profession"]))
+                con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"full",pending["profession"]))
+                con.commit()
     sub = con.execute("SELECT * FROM subs WHERE user_id=? AND active=1 AND paused_at IS NOT NULL", (uid,)).fetchone()
     if sub:
         resume_sub(con, uid, confirm=True)
@@ -687,7 +735,7 @@ def on_callback(con, cq):
         member(con, uid, 0, initial=True)
     RM.record_action(con, uid, data)
     if data.startswith("f:") and data[2:] in T.PROFESSIONS:
-        con.execute("DELETE FROM state WHERE key=?", (f"rm_pending:{uid}",))
+        con.execute("DELETE FROM state WHERE key IN (?,?)", (f"rm_pending:{uid}",f"full_sending:{uid}"))
         con.commit()
     answer_text = None
     answered = False
@@ -885,6 +933,7 @@ ADMIN_HELP = (
     "📋 <b>Анкеты</b>\n"
     "/anketa — пройти анкету соискателя\n"
     "/anketas — последние анкеты\n"
+    "/anketa_recover — проверка неподтверждённых публикаций\n"
     "/anketa_pin — сообщение с кнопкой для закрепа в чате\n"
     "/anketa_zavtra — прислать себе сейчас письмо «за сутки вышли новые вакансии» (тест)\n"
     "/kandidaty — анкеты глазами работодателя\n"
@@ -956,6 +1005,8 @@ def on_admin(con, msg, text):
         AN.admin_pin(con, chat)
     elif cmd == "/anketas":
         AN.admin_list(con, chat)
+    elif cmd == "/anketa_recover":
+        AN.recover_admin(con,chat,args)
     elif cmd == "/anketa_zavtra":
         if not AN.followup_tick(con, force_uid=msg["from"]["id"]):
             send(chat, "Письма «на завтра» нет: опубликуй свою анкету (/anketa) — или под неё нет вакансий за 7 дней. "
@@ -1361,20 +1412,40 @@ def notify_subscribers(con, message_id):
                     "WHERE v.message_id=? AND p.closed=0", (message_id,)).fetchone()
     if not r or (r["kind"] or "vacancy") != "vacancy":
         return
+    targets=[]
     for sub in con.execute("SELECT * FROM subs WHERE active=1").fetchall():
-        if not podbor_allowed(sub["user_id"]):  # тест: рассылка только админам
+        uid=sub["user_id"]
+        if not podbor_allowed(uid) or DL.seen(con,"vac",uid,message_id):
             continue
-        q = json.loads(sub["query"])
-        offer = PB.for_query(r, q)
-        if PB.offer_expired(offer) or PB.compare(offer, q):
+        try:
+            q=json.loads(sub["query"])
+            offer=PB.for_query(r,q)
+            if PB.offer_expired(offer) or PB.compare(offer,q):
+                continue
+        except Exception:
+            log.exception("matching vacancy %s for subscriber %s",message_id,uid)
             continue
-        deliver(con, sub, offer)
+        targets.append((sub,offer))
+        con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)",(uid,message_id,int(time.time())))
+    # All recipients' items are durable before the first network call.
+    con.commit()
+    for sub,offer in targets:
+        try:
+            deliver(con,sub,offer)
+        except Exception:
+            log.exception("vacancy delivery %s to %s; queued",message_id,sub["user_id"])
 
 
 def deliver(con, sub, r, force=False):
     """Сразу, если день и лимит не исчерпан; иначе — в очередь до сводки.
     Рассылка — только подписчикам канала: отписался → пауза, вакансии копятся до возвращения."""
     uid = sub["user_id"]
+    mid = r["message_id"]
+    if DL.seen(con,"vac",uid,mid):
+        return "duplicate"
+    # Persist the item before attempting any network send.
+    con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)",(uid,mid,int(time.time())))
+    con.commit()
     if not force and uid not in ADMIN_IDS:
         state = member(con, uid)
         if state is not True:
@@ -1398,17 +1469,27 @@ def deliver(con, sub, r, force=False):
         return "queued"
     q = json.loads(sub["query"])
     text = (f"🔔 <b>Новая вакансия под твой запрос</b>\n<i>{html.escape(query_title(q))}</i>\n\n" + vac_line(r))
+    markup=sub_kb()
+    ids=DL.claim(con,"vac",uid,[mid])
+    if not ids:
+        return "duplicate"
     try:
-        send(sub["user_id"], text, sub_kb())
+        send(uid,text,markup)
+    except TgUncertain:
+        DL.record_uncertain(con,"vac",uid,ids)
+        return "uncertain"
     except TgError as e:
-        log.warning("deliver %s: %s", sub["user_id"], e)
-        if "blocked" in str(e) or "deactivated" in str(e):
-            con.execute("UPDATE subs SET active=0 WHERE user_id=?", (sub["user_id"],))
+        DL.release(con,"vac",uid,ids)
+        log.warning("deliver %s: %s", uid, e)
+        if DL.terminal(e):
+            con.execute("UPDATE subs SET active=0 WHERE user_id=?", (uid,))
             con.commit()
         return "error"
-    con.execute("UPDATE subs SET day=?, sent_today=? WHERE user_id=?", (today, sent + 1, sub["user_id"]))
+    DL.finish(con,"vac",uid,ids,"sent")
+    con.execute("DELETE FROM sub_queue WHERE user_id=? AND message_id=?",(uid,mid))
+    con.execute("UPDATE subs SET day=?, sent_today=? WHERE user_id=?", (today, sent + 1, uid))
+    con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"sub_sent",str(mid)))
     con.commit()
-    event(con, sub["user_id"], "sub_sent", str(r["message_id"]))
     return "sent"
 
 
@@ -1437,7 +1518,17 @@ def resume_sub(con, uid, confirm=False):
         return 0
     n = send_digest(con, uid, force=True)
     if not n and confirm:
-        send(uid, "✅ Рассылка снова работает. Пришлю, как выйдут вакансии под твой запрос.", sub_kb())
+        ids=DL.claim(con,"resume",uid,[sub["paused_at"]])
+        if ids:
+            try:
+                send(uid, "✅ Рассылка снова работает. Пришлю, как выйдут вакансии под твой запрос.", sub_kb())
+            except TgUncertain:
+                DL.record_uncertain(con,"resume",uid,ids)
+            except TgError:
+                DL.release(con,"resume",uid,ids)
+                raise
+            else:
+                DL.finish(con,"resume",uid,ids,"sent")
     con.execute("UPDATE subs SET paused_at=NULL WHERE user_id=?", (uid,))
     con.commit()
     event(con, uid, "sub_resume")
@@ -1451,10 +1542,11 @@ def send_digest(con, uid, force=False):
         return 0
     if not force and uid not in ADMIN_IDS:
         state = member(con, uid)
-        if state is not True:   # очередь не трогаем
-            if state is False:
-                pause_sub(con, sub0)
-            return
+        if state is None:
+            raise TgError("membership check unavailable; digest retained")
+        if state is False:
+            pause_sub(con, sub0)
+            return 0
         if sub0["paused_at"]:
             return resume_sub(con, uid)
     rows = con.execute(
@@ -1464,22 +1556,50 @@ def send_digest(con, uid, force=False):
     # Re-evaluate queued posts against the current query: filters could have changed
     # or the post could have been edited/closed since it entered the queue.
     q = json.loads(sub0["query"])
-    rows = PB.matching_unique(rows, q)
+    rows = PB.matching_unique([r for r in rows if not DL.seen(con,"vac",uid,r["message_id"])], q)
     if not rows:
         con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
         con.commit()
         return 0
-    n = len(rows)
+    shown,remaining=rows[:10],rows[10:]
+    text=digest_text(q,shown)
+    if remaining:
+        text+=f"\n<i>Ещё {len(remaining)} — в следующей сводке.</i>"
+    markup=sub_kb()
+    ids=DL.claim(con,"vac",uid,[r["message_id"] for r in shown])
+    if not ids: return 0
+    n=len(ids)
+    try:
+        send(uid,text,markup)
+    except TgUncertain:
+        DL.record_uncertain(con,"vac",uid,ids)
+        return 0
+    except TgError as e:
+        DL.release(con,"vac",uid,ids)
+        if DL.terminal(e):
+            con.execute("UPDATE subs SET active=0 WHERE user_id=?",(uid,))
+            con.commit()
+            return 0
+        raise
+    DL.finish(con,"vac",uid,ids,"sent")
+    retain=[r["message_id"] for r in remaining]
+    if retain:
+        con.execute("DELETE FROM sub_queue WHERE user_id=? AND message_id NOT IN ("+",".join("?" for _ in retain)+")",(uid,*retain))
+    else:
+        con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
+    con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"sub_digest",str(n)))
+    con.commit()
+    return n
+
+
+def digest_text(q,rows):
+    n=len(rows)
     lines = [f"🔔 <b>{n} {plural(n, 'новая вакансия', 'новые вакансии', 'новых вакансий')} под твой запрос</b>",
              f"<i>{html.escape(query_title(q))}</i>", ""]
     lines += [vac_line(r) + "\n" for r in rows[:10]]
     if n > 10:
         lines.append(f"<i>…и ещё {n - 10} — все в подборке.</i>")
-    send(uid, "\n".join(lines), sub_kb())
-    con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
-    con.commit()
-    event(con, uid, "sub_digest", str(n))
-    return n
+    return "\n".join(lines)
 
 
 def ping_inactive(con, uid):
@@ -1495,16 +1615,7 @@ def subs_tick(con):
     now = msk_now()
     slot = time.strftime("%Y-%m-%d ", now) + str(now.tm_hour)
     if now.tm_hour in DIGEST_HOURS:
-        done = con.execute("SELECT value FROM state WHERE key='digest_slot'").fetchone()
-        if not done or done["value"] != slot:
-            con.execute("INSERT INTO state(key, value) VALUES('digest_slot', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (slot,))
-            con.commit()
-            for r in con.execute("SELECT DISTINCT user_id FROM sub_queue").fetchall():
-                try:
-                    send_digest(con, r["user_id"])
-                except Exception:
-                    log.exception("digest %s", r["user_id"])
+        DL.run_slot(con,"vac",slot,"digest_slot","sub_queue","subs",send_digest)
     if now.tm_hour == 12:
         old = int(time.time()) - INACTIVE_DAYS * 86400
         for r in con.execute("SELECT s.user_id, s.ping_at FROM subs s JOIN users u ON u.id=s.user_id "
@@ -1534,17 +1645,14 @@ def on_testrass(con, msg):
     note = "" if exact else " (точных нет — для показа беру похожие)"
     send(chat, f"🧪 <b>Тест рассылки</b>{note}. Ниже 3 сообщения — ровно как их увидит соискатель.")
     send(chat, "<b>1. Новая вакансия</b> — приходит сразу после выхода поста (днём, до 3 в день):")
-    deliver(con, sub, rows[0], force=True)
+    send(chat, f"🔔 <b>Новая вакансия под твой запрос</b>\n<i>{html.escape(query_title(q))}</i>\n\n" + vac_line(rows[0]), sub_kb())
     send(chat, "<b>2. Сводка</b> — если вакансий больше 3 в день или они вышли ночью, "
                "приходят одним сообщением в 10:00 и 20:00:")
-    for r in rows[:4]:
-        con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)", (uid, r["message_id"], int(time.time())))
-    con.commit()
-    send_digest(con, uid, force=True)
+    send(chat,digest_text(q,rows[:4]),sub_kb())
     send(chat, "<b>3. Проверка активности</b> — если человек месяц не открывал бота:")
-    ping_inactive(con, uid)
-    con.execute("UPDATE subs SET ping_at=NULL WHERE user_id=?", (uid,))
-    con.commit()
+    send(chat, "👋 Ты давно не заглядывал. <b>Рассылка вакансий ещё нужна?</b>\n\n"
+               "Если не ответишь за 3 дня — выключу, чтобы не беспокоить.",
+         kb([[("✅ Да, оставить","sb:keep"),("🔕 Выключить","sb:off")]]))
 
 
 def _answer(cq_id, text=None):

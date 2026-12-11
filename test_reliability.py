@@ -28,6 +28,21 @@ class ReliabilityTest(unittest.TestCase):
         self.c.execute("INSERT INTO anketa(user_id,data,created,chat_id,message_id,active) VALUES(1,?,?,'chat',10,1)",(json.dumps(self.d),int(time.time())))
         self.c.commit()
 
+    def test_new_anketa_funnel_records_real_successes_only(self):
+        with patch.object(AN,"MODE","on"), patch.object(bot,"send"), patch.object(bot,"edit"):
+            AN.start(self.c,1,1)
+            AN.callback(self.c,{"from":{"id":1}},1,1,5,"an:ok")
+            AN.preview(self.c,1,1,self.d)
+        self.assertEqual(bot.anketa_funnel(self.c),"Открыли 1 → начали 1 → заполнили 1 → опубликовали 0")
+        with patch.object(AN,"MODE","on"),patch.object(AN,"post",side_effect=bot.TgError("timeout")),patch.object(bot,"send"):
+            self.assertFalse(AN.publish(self.c,1,1,self.d))
+        self.assertEqual(bot.anketa_funnel(self.c),"Открыли 1 → начали 1 → заполнили 1 → опубликовали 0")
+        with patch.object(AN,"MODE","on"),patch.object(AN,"post",return_value={"message_id":20}),patch.object(bot,"send"),patch.object(bot,"member",return_value=True),patch.object(AN,"emp_notify"),patch.object(AN,"fresh_after_publish"),patch.object(bot,"ADMIN_IDS",set()):
+            AN.publish(self.c,1,1,self.d)
+            AN.start(self.c,1,1)
+        self.assertEqual(bot.anketa_funnel(self.c),"Открыли 1 → начали 1 → заполнили 1 → опубликовали 1")
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM events WHERE type='anketa_open'").fetchone()[0],1)
+
     def test_failed_profile_replacement_preserves_old_and_draft(self):
         self.old_profile()
         with patch.object(AN,"MODE","on"),patch.object(AN,"post",side_effect=bot.TgError("timeout")),patch.object(bot,"send") as send,patch.object(bot,"tg") as tg,patch.object(AN,"emp_notify") as notify:
@@ -52,6 +67,7 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual([tuple(r) for r in self.c.execute("SELECT id,active,message_id FROM anketa ORDER BY id")],[(1,0,10),(2,1,20)])
         self.assertFalse(AN.st_get(self.c,"an:1"))
         self.assertFalse(self.c.execute("SELECT * FROM anketa_cleanup").fetchall())
+        self.assertFalse(self.c.execute("SELECT 1 FROM events WHERE type='anketa_created'").fetchone())
 
     def test_failed_old_removal_is_retried(self):
         self.old_profile()

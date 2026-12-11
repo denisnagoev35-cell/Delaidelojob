@@ -226,6 +226,7 @@ def start(con, uid, chat_id):
     st_set(con, f"an:{uid}", {})
     B.send(chat_id, INTRO.format(url=CONSENT_URL),
            B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], [("Отмена", "an:cancel")]]))
+    B.event(con, uid, "anketa_open")
 
 
 def my_anketa(con, uid):
@@ -395,6 +396,8 @@ def preview(con, uid, chat_id, d):
     if d.get("photo"):
         B.tg("sendPhoto", chat_id=chat_id, photo=d["photo"], caption="📸 Фото к анкете")
     B.send(chat_id, txt, kb_preview())
+    if not my_anketa(con, uid):
+        B.event(con, uid, "anketa_preview")
 
 
 def contact_button(aid):
@@ -449,7 +452,8 @@ def unpublish(con, row):
 def activate_publication(con,uid,aid,target,mid):
     # Only after Telegram has confirmed the new post, atomically switch the
     # active profile and persist removal of the previous public message.
-    for old in con.execute("SELECT * FROM anketa WHERE user_id=? AND active=1 AND id!=?",(uid,aid)).fetchall():
+    old_profiles = con.execute("SELECT * FROM anketa WHERE user_id=? AND active=1 AND id!=?",(uid,aid)).fetchall()
+    for old in old_profiles:
         queue_cleanup(con,old)
         con.execute("UPDATE anketa SET active=0 WHERE id=?",(old["id"],))
     con.execute("UPDATE anketa SET active=1,chat_id=?,message_id=? WHERE id=? AND user_id=?",
@@ -457,6 +461,8 @@ def activate_publication(con,uid,aid,target,mid):
     con.execute("DELETE FROM anketa_attempt WHERE user_id=?",(uid,))
     con.execute("DELETE FROM state WHERE key=?",(f"an:{uid}",))
     con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"anketa_pub",str(aid)))
+    if not old_profiles:
+        con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"anketa_created",str(aid)))
     con.execute("INSERT OR IGNORE INTO anketa_notify_pending VALUES(?)",(aid,))
     con.commit()
     cleanup_tick(con)

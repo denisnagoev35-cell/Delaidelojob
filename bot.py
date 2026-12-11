@@ -676,6 +676,30 @@ def funnel(con, stages, since=0):
                       for kind, label in stages)
 
 
+def anketa_funnel(con, since=0):
+    # Count people who opened a new application in the reporting period.
+    # Subsequent stages must have actually been recorded in order.
+    row = con.execute("""WITH opened AS (
+        SELECT user_id, MIN(rowid) AS step FROM events
+        WHERE type='anketa_open' AND ts>=? GROUP BY user_id
+    ), begun AS (
+        SELECT o.user_id, MIN(e.rowid) AS step FROM opened o
+        JOIN events e ON e.user_id=o.user_id AND e.rowid>o.step
+        WHERE e.type='anketa_consent' GROUP BY o.user_id
+    ), filled AS (
+        SELECT b.user_id, MIN(e.rowid) AS step FROM begun b
+        JOIN events e ON e.user_id=b.user_id AND e.rowid>b.step
+        WHERE e.type='anketa_preview' GROUP BY b.user_id
+    ), published AS (
+        SELECT f.user_id FROM filled f
+        JOIN events e ON e.user_id=f.user_id AND e.rowid>f.step
+        WHERE e.type='anketa_created' GROUP BY f.user_id
+    ) SELECT (SELECT COUNT(*) FROM opened), (SELECT COUNT(*) FROM begun),
+             (SELECT COUNT(*) FROM filled), (SELECT COUNT(*) FROM published)""", (since,)).fetchone()
+    return " → ".join(f"{label} {count}" for label, count in zip(
+        ("Открыли", "начали", "заполнили", "опубликовали"), row))
+
+
 def stats_period(text, now=None):
     now = int(time.time()) if now is None else now
     args = set((text or "").lower().split()[1:])
@@ -733,7 +757,8 @@ def on_stats(con, msg):
                            ("result","результат"),("salary_open","открыть"),("need_sub","нужна подписка"),("full","полный разбор")], since),
               "", "<b>🔎 Воронка подбора вакансий</b>",
               funnel(con, [("pb_start","старт"),("pb_p","профессия"),("pb_w","место"),("pb_e","опыт"),
-                           ("pb_s","ставка"),("pb_g","график"),("podbor","подборка"),("sub_on","запрос рассылки"),("sub_ready","рассылка включена")], since)]
+                           ("pb_s","ставка"),("pb_g","график"),("podbor","подборка"),("sub_on","запрос рассылки"),("sub_ready","рассылка включена")], since),
+              "", "<b>📝 Воронка анкет</b>", anketa_funnel(con, since)]
     lines += ["", "<b>Профессии</b>:"]
     by_prof = q("SELECT profession, COUNT(*) c FROM users WHERE profession IS NOT NULL AND first_seen>=? "
                 "GROUP BY profession ORDER BY c DESC", since)
@@ -1195,7 +1220,7 @@ def pb_continue(con, uid, chat_id, mid):
     PB_ASK.get(step, pb_q_prof)(chat_id, mid)
 
 
-def pb_result_kb(sub_state="none", uid=None):
+def pb_result_kb(sub_state="none", uid=None, offer_anketa=False):
     """sub_state: none — не подписан; same — подписан на этот запрос; other — подписан на другой."""
     bell = {"none": ("🔔 Получать новые подходящие вакансии", "sb:on"),
             "same": ("🔕 Отписаться", "sb:off"),
@@ -1204,6 +1229,7 @@ def pb_result_kb(sub_state="none", uid=None):
     return kb([
         [bell],
         *([[("🔕 Отменить рассылку", "sb:off")]] if sub_state == "pending" else []),
+        *([[("📝 Создать анкету соискателя", "an:start")]] if offer_anketa else []),
         [("📍 Место", "pb:c:w"), ("💰 Ставка", "pb:c:s")],
         [("🕒 График", "pb:c:g"), ("🧑‍🍳 Опыт", "pb:c:e")],
         [("🆕 Новый поиск", "pb:new")],
@@ -1247,7 +1273,10 @@ def pb_show(con, uid, chat_id, mid, st):
         text += "\n\n🔔 <i>Запрос сохранён. Рассылка включится автоматически после подтверждения подписки на канал.</i>"
     else:
         text += "\n\n🔔 Включи персональную рассылку, и я сообщу, когда появится подходящая вакансия."
-    edit(chat_id, mid, text, pb_result_kb(state, uid))
+    offer_anketa = AN.allowed(uid) and not AN.my_anketa(con, uid)
+    if offer_anketa:
+        text += "\n\n📝 Создай анкету, чтобы работодатели сами могли с тобой связаться."
+    edit(chat_id, mid, text, pb_result_kb(state, uid, offer_anketa))
     event(con, uid, "podbor", json.dumps(st, ensure_ascii=False))
 
 

@@ -366,6 +366,101 @@ def parse_kind(text, tags, prof_keys):
     return "vacancy"
 
 
+# Formatted channel posts can contain separate profession/pay/location headings.
+# A role header is recognized only at the beginning of a line, not from a venue name
+# or a hashtag. A dash immediately before a pay number is the explicit pay delimiter.
+ROLE_HEAD = (
+    ("hostess", r"хостес\w*|администратор\w*|админ\b"),
+    ("waiter", r"официант\w*|раннер\w*"),
+    ("barista", r"бариста"),
+    ("bar", r"бармен\w*"),
+    ("kalyan", r"кальянщик\w*|кальянн\w*\s+мастер\w*"),
+    ("cook", r"повар\w*|шеф-повар\w*|пицца[йи]ол\w*|сушист\w*"),
+    ("staff", r"посудомо\w*|уборщ\w*|хозперсонал|мойщик\w*"),
+    ("courier", r"курьер\w*"),
+)
+ROLE_HEAD_RE = [(p, re.compile(r"^[^\w#]*(?:" + pattern + r")\b", re.I)) for p,pattern in ROLE_HEAD]
+PAY_DELIM = re.compile(r"\s+[—–-]\s*(?=(?:от\s+|до\s+)?\d)", re.I)
+
+
+def heading_role(line):
+    return next((p for p,rx in ROLE_HEAD_RE if rx.search(line)), None)
+
+
+def explicit_offer_pay(pay):
+    # The title delimiter makes a bare number such as "4 500 +%" a salary,
+    # rather than an address, age or phone number elsewhere in the post.
+    if not re.match(r"^\s*(?:от\s+|до\s+)?\d", pay, re.I):
+        return None
+    if re.match(r"^\s*(?:от\s+|до\s+)?\d[\d .,!]*%", pay, re.I):
+        return None
+    if re.match(r"^\s*\d{1,2}[:/]\d", pay):
+        return None
+    parsed = parse_salary("ставка: " + pay)
+    if parsed and parsed["sal_min"] and parsed["sal_max"] is None and not re.match(r"^\s*от\b", pay, re.I):
+        parsed["sal_max"] = parsed["sal_min"]
+    return parsed
+
+
+def structured_offers(text):
+    """Confident role-specific terms from standard posted headings (works on stored posts)."""
+    lines = (text or "").splitlines()
+    heads = []
+    for i, line in enumerate(lines):
+        prof = heading_role(line)
+        sep = PAY_DELIM.search(line)
+        if not prof or not sep:
+            continue
+        pay = line[sep.end():]
+        amount = explicit_offer_pay(pay)
+        if amount:
+            # A mixed headline ("Бармен и официант — ...") is not an independent role offer.
+            title = line[:sep.start()].strip()
+            if any(re.search(r"(?:\bи\b|,|/|\+)\s*(?:" + rx + r")\b", title, re.I)
+                   for p,rx in ROLE_HEAD if p != prof):
+                continue
+            heads.append((i, prof, title, pay, amount))
+    details = {}
+    active = None
+    header_indices = {h[0] for h in heads}
+    for i,line in enumerate(lines):
+        if i in header_indices:
+            active = None
+            continue
+        role = heading_role(line)
+        if role and re.search(r"\s[·:]", line):
+            active = role
+            details.setdefault(active, []).append(line)
+        elif active:
+            if not line.strip() or re.match(r"^[^\w]*(?:контакт|отклик|писать|звонить|#)", line, re.I):
+                active = None
+            else:
+                details[active].append(line)
+    out = []
+    for i, prof, title, pay, amount in heads:
+        area = []
+        for line in lines[i+1:i+4]:
+            if not line.strip() or heading_role(line):
+                break
+            if ("📍" in line or METRO_RE.search(line) or MOSCOW_RE.search(line)
+                    or find_cities(line)):
+                area.append(line)
+            else:
+                break
+        loc = "\n".join(area)
+        cities = find_cities(loc)
+        metro = METRO_RE.search(loc)
+        if (metro or MOSCOW_RE.search(loc)) and MOSCOW not in cities:
+            cities.insert(0, MOSCOW) if metro else cities.append(MOSCOW)
+        own_details = "\n".join(details.get(prof, ()))
+        bonus = parse_bonus_kind(pay + "\n" + own_details)
+        out.append({"prof":prof,"title":clean_title(title),**amount,
+                    "cities":cities,"metro":clean_metro(metro.group(1)) if metro else None,
+                    "schedule":parse_schedule(own_details),"noexp":parse_noexp(own_details),
+                    "bonus_kind":bonus,"bonus":int(bool(bonus))})
+    return out
+
+
 def parse_rules(text, tags, prof_keys):
     profs = find_profs(text, tags, prof_keys)
     out = {"profs": profs, "prof": profs[0] if profs else None}
@@ -382,6 +477,10 @@ def parse_rules(text, tags, prof_keys):
     out.update(parse_salary(text) or {"sal_min": None, "sal_max": None, "unit": None})
     out["schedule"] = parse_schedule(text)
     out["noexp"] = parse_noexp(text)
+    offers = structured_offers(text)
+    if len(offers) == 1 and profs == [offers[0]["prof"]]:
+        o = offers[0]
+        out.update({k:o[k] for k in ("sal_min","sal_max","unit")})
     return out
 
 
@@ -775,6 +874,51 @@ def dup_key(r):
     return (re.sub(r"[^а-яa-z0-9]", "", title), r["sal_min"], r["sal_max"], "|".join(row_cities(r)))
 
 
+def for_query(r, q):
+    """Project the stored post onto the requested role, including already stored posts.
+
+    Distinct role headings must never borrow another role's rate or metro.
+    Manual corrections on a single-role advertisement remain authoritative.
+    """
+    offers = structured_offers(r["text"] or "")
+    if not offers:
+        return r
+    roles = set(o["prof"] for o in offers)
+    selected = [o for o in offers if o["prof"] == q.get("prof")]
+    multi = len(roles) > 1 or len(offers) > 1 or len(row_profs(r)) > 1
+    if not selected:
+        if not multi or q.get("prof") not in row_profs(r):
+            return r
+        # There is evidence of separate roles, but this role has no explicit pay heading.
+        # Never display another role's pay, location or terms as its own.
+        return dict(r, title=None, sal_min=None, sal_max=None, unit=None, shift_eq=None,
+                    city=None, cities=None, metro=None, schedule=None, noexp=None,
+                    bonus=0, bonus_kind=None)
+    manual = {}
+    if not multi and "manual" in r.keys() and r["manual"]:
+        try:
+            manual = json.loads(r["manual"])
+        except (ValueError, TypeError):
+            pass
+    choices = []
+    for o in selected:
+        v = dict(r)
+        if multi:
+            v.update(prof=o["prof"], profs=" " + o["prof"] + " ", title=o["title"],
+                     city=(o["cities"] or [None])[0],
+                     cities=_join(o["cities"],"|"), metro=o["metro"], schedule=o["schedule"],
+                     noexp=o["noexp"], bonus=o["bonus"], bonus_kind=o["bonus_kind"])
+        elif not ({"city","metro"} & manual.keys()) and o["cities"]:
+            v.update(city=o["cities"][0], cities=_join(o["cities"],"|"), metro=o["metro"])
+        if not ({"sal_min","sal_max","unit"} & manual.keys()):
+            v.update({k:o[k] for k in ("sal_min","sal_max","unit")})
+            v["shift_eq"] = shift_equiv(v["sal_min"],v["sal_max"],v["unit"])
+        if not multi and o["bonus_kind"]:
+            v["bonus"],v["bonus_kind"] = o["bonus"],o["bonus_kind"]
+        choices.append(v)
+    return min(choices, key=lambda v: (len(compare(v,q)), -int(v.get("shift_eq") or 0)))
+
+
 def search_dup_key(r):
     """Conservative duplicate identity for search/mailing, not title+city+salary.
 
@@ -797,6 +941,7 @@ def matching_unique(rows, q):
         if key in seen:
             continue
         seen.add(key)
+        r = for_query(r, q)
         if not compare(r, q):
             out.append(r)
     return out
@@ -817,6 +962,7 @@ def match(con, q, days=7):
         if key in seen:
             continue  # повтор той же вакансии — оставляем самый свежий пост
         seen.add(key)
+        r = for_query(r, q)
         diffs = compare(r, q)
         (exact if not diffs else near).append((r, diffs))
     # новичкам первыми — те, где явно берут без опыта

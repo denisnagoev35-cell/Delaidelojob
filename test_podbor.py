@@ -64,6 +64,74 @@ class SearchTest(unittest.TestCase):
         self.assertIn("условия отличаются или требуют уточнения",text)
         self.assertIn("график нужно уточнить",text)
 
+    MULTI_POST = ("#хостес #официант\n"
+                  "🔔 Хостес в бар «Руки вверх» — 4 500 +% с депозитов\n"
+                  "📍 м. Отрадное\n"
+                  "🍽 Официант в бар «Моряк и Чайка» — 3 500 +% от выручки, чаевые 100%\n"
+                  "📍 м. Чистые пруды\n"
+                  "⭐ Оформление по ТК РФ · вкусное питание\n\n"
+                  "Хостес · ⏰ Смены в пятницу и субботу, праздничные дни с 17:00 до 06:00\n"
+                  "• Работа хостес\n\n"
+                  "Официант · без опыта, график 2/2")
+
+    def store_multi(self):
+        body=self.MULTI_POST
+        self.db.execute("INSERT INTO posts(message_id,date,text,tags,closed) VALUES(1,?,?,?,0)",(self.now,body,"#хостес #официант"))
+        # Recreate the stored record shown in the user's screenshot, without a recognized rate.
+        PB.store(self.db,1,self.now,body,{"prof":"hostess","profs":["hostess","waiter"],"cities":["Москва"],"metro":"Отрадное",
+                    "sal_min":None,"sal_max":None,"unit":None,"noexp":None,"schedule":None,"title":"Руки вверх","kind":"vacancy"}, "rules")
+
+    def test_rate_and_metro_from_screenshot_are_role_specific(self):
+        self.store_multi()
+        hq=dict(self.q,prof="hostess")
+        wq=dict(self.q,prof="waiter")
+        h=PB.match(self.db,hq)[1][0][0]
+        w=PB.match(self.db,wq)[1][0][0]
+        self.assertEqual((h["sal_min"],h["sal_max"],h["unit"],h["metro"]),(4500,4500,"shift","Отрадное"))
+        self.assertEqual((w["sal_min"],w["sal_max"],w["unit"],w["metro"]),(3500,3500,"shift","Чистые пруды"))
+        self.assertIn("Руки вверх",h["title"])
+        self.assertIn("Моряк и Чайка",w["title"])
+        self.assertIsNone(h["noexp"])
+        self.assertEqual(w["noexp"],1)
+        self.assertEqual(w["schedule"],"2/2")
+        self.assertEqual(PB.salary_str(h),"4 500 ₽/смена + %")
+        self.assertEqual(PB.salary_str(w),"3 500 ₽/смена + % и чаевые")
+        self.assertIn("4 500",bot.pb_result(self.db,hq))
+        self.assertNotIn("ставка не указана",bot.pb_result(self.db,hq))
+        card=bot.vac_card(self.db,1)
+        self.assertIn("4 500 ₽/смена",card)
+        self.assertIn("3 500 ₽/смена",card)
+
+    def test_old_stored_post_is_fixed_for_mailing_too(self):
+        self.store_multi()
+        self.q=dict(self.q,prof="waiter",salary=3000)
+        self.prepare_queue([1])
+        with patch.object(bot,"send") as send:
+            self.assertEqual(bot.send_digest(self.db,1,force=True),1)
+            self.assertIn("3 500 ₽/смена",send.call_args.args[1])
+            self.assertIn("Чистые пруды",send.call_args.args[1])
+            self.assertNotIn("4 500",send.call_args.args[1])
+        with patch.object(bot,"podbor_allowed",return_value=True),patch.object(bot,"deliver") as deliver:
+            bot.notify_subscribers(self.db,1)
+            self.assertEqual(deliver.call_args.args[2]["sal_min"],3500)
+
+    def test_single_role_heading_recovers_bare_amount_without_override_manual(self):
+        body="🍸 Бармен в баре — 4 500 +% с выручки\n📍 м. Пушкинская"
+        rules=PB.parse_rules(body,["#бармен"],bot.PROF_TAGS)
+        self.assertEqual(rules["sal_min"],4500)
+        raw=self.vacancy(1,body,lo=None)
+        offer=PB.for_query(raw,self.q)
+        self.assertEqual(offer["sal_min"],4500)
+        PB.set_field(self.db,1,manual=True,sal_min=6000,sal_max=6000,unit="shift")
+        raw=self.db.execute("SELECT v.*,p.text FROM vac v JOIN posts p USING(message_id) WHERE message_id=1").fetchone()
+        self.assertEqual(PB.for_query(raw,self.q)["sal_min"],6000)
+
+    def test_no_salary_in_address_or_percentage(self):
+        self.assertFalse(PB.structured_offers("Бармен — 20:00–05:00\nМосква"))
+        self.assertFalse(PB.structured_offers("Бармен — 200% чай"))
+        self.assertFalse(PB.structured_offers("Ищем бармена, 4500 без валюты"))
+        self.assertFalse(PB.structured_offers("Бармен и официант — 4 500 ₽"))
+
     def prepare_queue(self, ids):
         self.db.execute("INSERT INTO subs(user_id,query,active,created) VALUES(1,?,1,?)",(json.dumps(self.q),self.now))
         self.db.executemany("INSERT INTO sub_queue VALUES(1,?,?)",[(i,self.now) for i in ids])

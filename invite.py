@@ -385,7 +385,7 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
     u = B.get_user(con, uid) if uid > 0 else None
     if ln["owner"] == uid:
         status = "self"
-    elif u and u["sub_at"]:
+    elif u and (u["sub_at"] or con.execute("SELECT 1 FROM membership WHERE user_id=? AND (baseline=1 OR joined_at IS NOT NULL OR inferred=1)", (uid,)).fetchone()):
         status = "repeat"                 # уже подписывался раньше через бота
     elif counts(con, ln["id"])["counted"] >= ln["cap"]:
         status = "over"

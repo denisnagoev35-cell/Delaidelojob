@@ -327,7 +327,7 @@ class MembershipTest(unittest.TestCase):
         with patch.object(bot.RM,"MODE","on"), patch.object(bot.RM,"_next",0), patch.object(bot.time,"time",return_value=now), patch.object(bot,"member",return_value=False), patch.object(bot,"msk_now",return_value=type("MSK",(),{"tm_hour":13})()), patch.object(bot,"send"), patch.object(bot.RM,"_count_week",return_value=7):
             bot.RM.tick(self.db)
         self.assertEqual(self.db.execute("SELECT profession FROM pending_full").fetchone()[0],"cook")
-        self.assertIn("Полный разбор 1/0",bot.RM.stats_line(self.db))
+        self.assertIn("Полный разбор: отправлено 1 → вступили 0",bot.RM.stats_line(self.db))
         with patch.object(bot,"edit"):
             bot.RM.callback(self.db,1,1,5,"rm:off")
         self.assertIsNone(self.db.execute("SELECT profession FROM pending_full").fetchone())
@@ -336,6 +336,20 @@ class MembershipTest(unittest.TestCase):
         with patch.object(bot,"edit"):
             bot.RM.callback(self.db,1,1,5,"rm:off")
         self.assertIsNotNone(self.db.execute("SELECT profession FROM pending_full").fetchone())
+
+    def test_reminder_stats_categories_sum_to_total(self):
+        self.db.execute("INSERT INTO users(id,source,first_seen,last_seen,subscribed,sub_at) VALUES(2,'ad',10,60,1,60)")
+        self.db.execute("INSERT INTO users(id,source,first_seen,last_seen) VALUES(3,'ad',10,60)")
+        self.db.execute("INSERT INTO remind VALUES(1,'sent',20),(2,'optout',70),(3,'sent',30)")
+        self.db.execute("INSERT INTO events VALUES(20,1,'remind','cook'),(30,2,'remind','scenario:mail_offer'),(60,2,'subscribed','chat_member')")
+        out=bot.RM.stats_line(self.db)
+        self.assertIn("отправлено 3 → вступили после 1",out)
+        self.assertIn("Зарплата: отправлено 1 → вступили 0",out)
+        self.assertIn("Предложение рассылки: отправлено 1 → вступили 1",out)
+        self.assertIn("Остальные: отправлено 1 → вступили 0",out)
+        period=bot.RM.stats_line(self.db,25)
+        self.assertIn("отправлено 2 → вступили после 1",period)
+        self.assertNotIn("Зарплата:",period)
 
     def test_legacy_migration(self):
         with tempfile.TemporaryDirectory() as td:

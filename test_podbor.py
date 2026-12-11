@@ -18,6 +18,42 @@ class SearchTest(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
+    def test_search_progress_back_and_resume(self):
+        with patch.object(bot,"edit") as edit, patch.object(bot,"send",return_value={"message_id":5}):
+            bot.pb_open(self.db,1,1)
+            self.assertIn("1/5",edit.call_args.args[2])
+            bot.pb_callback(self.db,1,1,5,"pb:p:bar")
+            self.assertIn("2/5",edit.call_args.args[2])
+            bot.pb_callback(self.db,1,1,5,"pb:w:mo")
+            self.assertEqual(bot.pb_get(self.db,1)["wait"],"city")
+            bot.pb_open(self.db,1,1)
+            self.assertIn("Химки",edit.call_args.args[2])
+            bot.pb_callback(self.db,1,1,5,"pb:b:w")
+            self.assertNotIn("wait",bot.pb_get(self.db,1))
+            bot.pb_callback(self.db,1,1,5,"pb:w:msk")
+            self.assertIn("3/5",edit.call_args.args[2])
+            bot.pb_callback(self.db,1,1,5,"pb:e:none")
+            self.assertIn("4/5",edit.call_args.args[2])
+            bot.pb_callback(self.db,1,1,5,"pb:b:e")
+            bot.pb_open(self.db,1,1)
+            self.assertIn("3/5",edit.call_args.args[2])
+            bot.pb_callback(self.db,1,1,5,"pb:e:1to3")
+            bot.pb_callback(self.db,1,1,5,"pb:s:5000")
+            self.assertIn("5/5",edit.call_args.args[2])
+            bot.pb_callback(self.db,1,1,5,"pb:g:shift")
+            st=bot.pb_get(self.db,1)
+            self.assertTrue(st["done"])
+            self.assertEqual(st["exp"],"1to3")
+            self.assertNotIn("step",st)
+            self.assertIn("Получать новые подходящие вакансии",str(edit.call_args.args[3]))
+            self.assertIn("персональную рассылку",edit.call_args.args[2])
+            bot.pb_callback(self.db,1,1,5,"pb:c:s")
+            bot.pb_callback(self.db,1,1,5,"pb:b:e")
+            self.assertEqual(bot.pb_get(self.db,1),st)
+            bot.pb_callback(self.db,1,1,5,"pb:new")
+            self.assertNotIn("(тест)",edit.call_args.args[2])
+            self.assertEqual(bot.pb_get(self.db,1),{"step":"p"})
+
     def vacancy(self, mid, body, *, lo=5000, hi=None, unit="shift", bonus=0, exp=1,
                 schedule="2/2", prof="bar", city="Москва", kind="vacancy", closed=0):
         self.db.execute("INSERT INTO posts(message_id,date,text,tags,closed) VALUES(?,?,?,?,?)",

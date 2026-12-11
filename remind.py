@@ -287,37 +287,49 @@ def callback(con, uid, chat_id, mid, data):
 
 
 
-def _summary_line(con, since=0):
-    if since:
-        n = con.execute("SELECT COUNT(DISTINCT user_id) FROM events WHERE type='remind' AND ts>=?", (since,)).fetchone()[0]
-        back = con.execute("""SELECT COUNT(DISTINCT r.user_id) FROM events r
-            WHERE r.type='remind' AND r.ts>=? AND EXISTS(SELECT 1 FROM events e
-            WHERE e.user_id=r.user_id AND e.type='subscribed' AND e.ts>=r.ts)""", (since,)).fetchone()[0]
-        opted = con.execute("SELECT COUNT(DISTINCT user_id) FROM events WHERE type='remind_off' AND ts>=?", (since,)).fetchone()[0]
-        already = con.execute("SELECT COUNT(*) FROM remind WHERE status='subscribed' AND ts>=?", (since,)).fetchone()[0]
-        return f"Напоминания: отправлено {n} → подписались {back} · уже были в канале {already} · отказались {opted}"
-
-    r = {row["status"]: row["c"] for row in con.execute("SELECT status, COUNT(*) c FROM remind GROUP BY status")}
-    back = con.execute("SELECT COUNT(*) c FROM users u JOIN remind r ON r.user_id=u.id "
-                       "WHERE r.status='sent' AND u.subscribed=1").fetchone()["c"]
-    if not r:
-        return "Напоминания: пока не отправлялись"
-    total = r.get("sent", 0) + r.get("optout", 0)
-    return (f"Напоминания: отправлено {total} → подписались {back} · "
-            f"уже были в канале {r.get('subscribed', 0)} · отказались {r.get('optout', 0)}")
-
-
 def stats_line(con, since=0):
-    base = _summary_line(con, since)
-    rows = con.execute("""SELECT r.data, COUNT(DISTINCT r.user_id) sent,
-        COUNT(DISTINCT CASE WHEN EXISTS(SELECT 1 FROM events e WHERE e.user_id=r.user_id
-            AND e.type='subscribed' AND e.ts>=r.ts) THEN r.user_id END) joined
-        FROM events r WHERE r.type='remind' AND r.ts>=? AND r.data LIKE 'scenario:%'
-        GROUP BY r.data ORDER BY r.data""", (since,)).fetchall()
-    labels = {"salary_continue":"Расчёт зарплаты", "salary_join":"Полный разбор",
-              "podbor_continue":"Подбор вакансий", "mail_offer":"Подключение рассылки",
-              "mail_wait":"Подписка для рассылки", "home":"Главное меню"}
+    """Use the original send event, not the last status timestamp, for both totals and detail."""
+    rows = con.execute("""
+        WITH sent AS (
+            SELECT e.user_id, e.ts AS sent_at, e.data AS kind
+            FROM events e WHERE e.type='remind'
+            AND e.rowid=(SELECT MIN(x.rowid) FROM events x WHERE x.user_id=e.user_id AND x.type='remind')
+            UNION ALL
+            SELECT r.user_id, CASE WHEN r.status='sent' THEN r.ts END, NULL
+            FROM remind r WHERE r.status IN ('sent','optout')
+            AND NOT EXISTS(SELECT 1 FROM events e WHERE e.user_id=r.user_id AND e.type='remind')
+        ), classified AS (
+            SELECT s.user_id,
+                CASE
+                    WHEN s.kind LIKE 'scenario:%' THEN SUBSTR(s.kind,10)
+                    WHEN s.kind IS NOT NULL THEN 'salary'
+                    ELSE 'other'
+                END AS kind,
+                CASE WHEN s.sent_at IS NOT NULL AND (
+                    EXISTS(SELECT 1 FROM events e WHERE e.user_id=s.user_id AND
+                        e.type='subscribed' AND e.ts>=s.sent_at)
+                    OR (u.subscribed=1 AND u.sub_at>=s.sent_at)
+                ) THEN 1 ELSE 0 END AS joined
+            FROM sent s LEFT JOIN users u ON u.id=s.user_id
+            WHERE ?=0 OR s.sent_at>=?
+        )
+        SELECT kind, COUNT(*) sent, SUM(joined) joined
+        FROM classified GROUP BY kind ORDER BY kind
+    """, (since,since)).fetchall()
+    n = sum(r["sent"] for r in rows)
+    back = sum(r["joined"] for r in rows)
+    already = con.execute("SELECT COUNT(*) FROM remind WHERE status='subscribed' AND ts>=?", (since,)).fetchone()[0]
+    opted = con.execute("SELECT COUNT(*) FROM remind WHERE status='optout' AND ts>=?", (since,)).fetchone()[0]
+    if not n and not already and not opted:
+        return "Напоминания: пока не отправлялись"
+    base = (f"Напоминания: отправлено {n} → вступили после {back} · "
+            f"уже были в канале {already} · отказались {opted}")
+    labels = {"salary":"Зарплата", "salary_continue":"Продолжение расчёта", "salary_join":"Полный разбор",
+              "podbor_continue":"Продолжение подбора", "mail_offer":"Предложение рассылки",
+              "mail_wait":"Вступление для рассылки", "home":"Главное меню", "other":"Остальные"}
     if rows:
-        base += "\nПо сценариям (отправлено / вступили): " + " · ".join(
-            f"{labels.get(r['data'][9:],r['data'][9:])} {r['sent']}/{r['joined']}" for r in rows)
+        # Each person belongs to one category and detail adds up to the total.
+        base += "\n" + "\n".join(
+            f"• {labels.get(r['kind'],'Остальные')}: отправлено {r['sent']} → вступили {r['joined']}"
+            for r in rows)
     return base

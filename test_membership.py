@@ -242,6 +242,29 @@ class MembershipTest(unittest.TestCase):
             self.assertIn("iv:open",str(menu))
             self.assertIn("emp",str(menu))
 
+    def test_invite_menu_and_announcement_after_three_days(self):
+        now = 1_800_000_000
+        first = now - 3*86400
+        self.db.execute("UPDATE users SET first_seen=?,last_seen=? WHERE id=1",(first,first))
+        self.db.execute("INSERT INTO state(key,value) VALUES('iv:launch',?)",(str(first-1),))
+        self.db.commit()
+        M.observe(self.db,1,True,first,initial=True)
+        with patch.object(bot.IV,"MODE","on"), patch.object(bot.IV,"_con",None), patch.object(bot,"ADMIN_IDS",set()), patch.object(bot.AN,"allowed",return_value=False), patch.object(bot,"podbor_allowed",return_value=True), patch.object(bot,"member",return_value=True):
+            with patch.object(bot.time,"time",return_value=now-1):
+                self.assertNotIn("iv:open",str(bot.home_kb(self.db,1)))
+                self.assertFalse(bot.IV.ann_due(self.db))
+            with patch.object(bot.time,"time",return_value=now):
+                self.assertIn("iv:open",str(bot.home_kb(self.db,1)))
+                self.assertIn("iv:open",str(bot.professions_kb(1,self.db,back=True)))
+                self.assertEqual([r["id"] for r in bot.IV.ann_due(self.db)],[1])
+                with patch.object(bot,"msk_now",return_value=type("MSK",(),{"tm_hour":13})()), patch.object(bot,"send") as send:
+                    bot.IV.ann_tick(self.db)
+                    bot.IV.ann_tick(self.db)
+                    self.assertEqual(send.call_count,1)
+                self.assertIn("iv:open",str(bot.home_kb(self.db,1)))
+                self.db.execute("UPDATE inv_ann SET status='no' WHERE user_id=1")
+                self.assertNotIn("iv:open",str(bot.home_kb(self.db,1)))
+
     def test_legacy_migration(self):
         with tempfile.TemporaryDirectory() as td:
             path=td+"/legacy.db"

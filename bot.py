@@ -431,7 +431,7 @@ def home_kb(con, uid):
     anketa = anketa_menu_btn(con, uid)
     if anketa:
         rows.append([anketa])
-    if IV.enabled() and IV.allowed(uid):
+    if IV.enabled() and IV.allowed(uid, con):
         rows.append([IV.menu_btn()])
     rows.append([("🏪 Я работодатель", "emp")])
     return kb(rows)
@@ -449,7 +449,7 @@ def professions_kb(uid=None, con=None, back=False):
     anketa = anketa_menu_btn(con, uid)
     if anketa:
         rows.append([anketa])
-    if uid is not None and IV.enabled() and IV.allowed(uid):
+    if uid is not None and IV.enabled() and IV.allowed(uid, con):
         rows.append([IV.menu_btn()])
     rows.append([("🏪 Я работодатель", "emp")])
     if back:

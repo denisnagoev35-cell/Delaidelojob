@@ -15,6 +15,8 @@ import os
 import re
 import time
 
+import station_places as SP
+
 log = logging.getLogger("ddbot.podbor")
 
 YC_KEY = os.environ.get("YANDEX_API_KEY", "").strip()
@@ -72,6 +74,7 @@ def _city_re(name):
 
 CITY_RES = [(c, _city_re(c)) for c in CITIES]
 CITY_BY_NORM = {_norm(c): c for c in CITIES}
+CITY_BY_NORM.update({_norm(c):c for c in SP.SUBURBAN_LOCALITIES})
 
 
 # районы и бывшие города, которые входят в другие
@@ -454,20 +457,43 @@ def _head_key(title):
 
 def _location(lines):
     raw = "\n".join(lines)
-    # Venue names before the dot are not city evidence.
     address = "\n".join(re.sub(r"«[^»]*»", "", line.split("·",1)[1] if "·" in line and "«" in line.split("·",1)[0] else line) for line in lines)
-    # City and street are read only from explicit location lines, never the contact/footer.
-    cities = find_cities(address)
-    metro = list(METRO_RE.finditer(address))
-    local_metro = [m for m in metro if not re.search(r"мцд",m.group(0),re.I)]
-    if (MOSCOW_RE.search(address) or (local_metro and not cities)) and MOSCOW not in cities:
-        cities.insert(0,MOSCOW)
-    # MCD extends beyond Moscow; a station alone is not evidence of the city.
-    names = list(dict.fromkeys(clean_metro(m.group(1)) for m in metro if clean_metro(m.group(1))))
+    names, inferred, explicit, station_found = SP.scan(address)
+    # Explicit city/address wins over a nearby station; station names cannot
+    # themselves be mistaken for city mentions by the old loose city matcher.
+    cities = find_cities(explicit)
+    if MOSCOW_RE.search(explicit) and not re.search(r"москва\s+и\s+(?:мо|московская область)",explicit,re.I):
+        if MOSCOW not in cities: cities.insert(0,MOSCOW)
+    # Exact settlement names are also accepted, not just the large-city list.
+    for locality in SP.SUBURBAN_LOCALITIES:
+        if locality in cities: continue
+        if re.search(r"(?:^|[📍,;·]\s*|\b(?:г\.|пос\.|село|деревня|пгт)\s*)"+re.escape(locality)+r"(?=\W|$)",explicit,re.I|re.M):
+            cities.append(locality)
+    used_station=not cities and bool(inferred)
+    if used_station:
+        cities=[inferred]
     label = " · ".join(re.sub(r"^\s*📍\s*","",line).strip() for line in lines if line.strip())
-    if not cities and not names and not re.search(r"\b(?:ул\.|улиц\w*|пр-т|проспект|шоссе|дом|д\.)\s", address, re.I):
-        label = None
+    if not cities and not names and not re.search(r"\b(?:ул\.|улиц\w*|пр-т|проспект|шоссе|дом|д\.)\s",address,re.I):
+        label=None
+    if label and used_station:
+        if inferred==MOSCOW:
+            label+=" · Москва"
+        elif inferred==SP.SUBURB_UNKNOWN:
+            label+=" · Московская область"
+        elif SP.normalize(inferred) in SP.normalize(label):
+            label+=" · МО"
+        else:
+            label+=f" · {inferred}, МО"
     return cities, ", ".join(names[:3]) or None, label
+
+
+def location_lines(text):
+    """Use explicit location fields first; legacy posts may only have a station reference."""
+    lines=[x for x in (text or "").splitlines() if not x.lstrip().startswith(("📩","📝","💼","#"))]
+    area=[x for x in lines if x.lstrip().startswith("📍")]
+    if area:
+        return area
+    return [x for x in lines if SP.scan(x)[3]]
 
 
 def shift_hours(text):
@@ -563,7 +589,7 @@ def structured_offers(text):
             if not line.strip():
                 if area: break
                 continue
-            if line.lstrip().startswith("📍") or (not area and (METRO_RE.match(line.strip()) or MOSCOW_RE.match(line.strip()) or find_cities(line.strip()) and re.match(r"^(?:г\.\s*)?[А-ЯЁ]",line.strip()))):
+            if line.lstrip().startswith("📍") or (not area and (SP.PREFIX.match(line.strip()) or METRO_RE.match(line.strip()) or MOSCOW_RE.match(line.strip()) or find_cities(line.strip()) and re.match(r"^(?:г\.\s*)?[А-ЯЁ]",line.strip()))):
                 area.append(line)
                 continue
             if area: break
@@ -577,6 +603,11 @@ def structured_offers(text):
                 if line not in area and (line.lstrip().startswith(("⏰","👤","⭐")) or re.match(r"^\s*(?:график|опыт|требования|без опыта)",line,re.I)):
                     common.append(line)
         for h in group:
+            own_cities,own_metro,own_label=cities,metro,label
+            own_location=bool(area)
+            if not area and SP.scan(h["title"])[3]:
+                own_cities,own_metro,own_label=_location([h["title"]])
+                own_location=True
             key=_head_key(h["title"])
             detail=detail_by_title.get(key, [])
             if not detail and len(h["roles"])==1:
@@ -600,7 +631,7 @@ def structured_offers(text):
             amount,conflict=detailed_pay(h["amount"],terms)
             for prof in h["roles"]:
                 out.append({"prof":prof,"title":clean_title(h["title"]),**amount,
-                            "cities":cities,"metro":metro,"location_label":label,"location_explicit":bool(area),
+                            "cities":own_cities,"metro":own_metro,"location_label":own_label,"location_explicit":own_location,
                             "schedule":sch[0] if sch else None,"schedule_options":sch,
                             "noexp":noexp,"min_exp_months":months,"bonus_kind":bonus,"bonus":int(bool(bonus)),
                             "offer_text":terms,"shift_hours":shift_hours(terms),"salary_conflict":conflict})
@@ -610,16 +641,21 @@ def structured_offers(text):
 def parse_rules(text, tags, prof_keys):
     profs = find_profs(text, tags, prof_keys)
     out = {"profs": profs, "prof": profs[0] if profs else None}
-    cities = find_cities(text)
-    metro = METRO_RE.search(text)
-    if (metro or MOSCOW_RE.search(text)) and MOSCOW not in cities:
-        cities.insert(0, MOSCOW) if metro else cities.append(MOSCOW)
+    area = location_lines(text)
+    if area:
+        cities, metro_name, _ = _location(area)
+    else:
+        cities = find_cities(text)
+        if MOSCOW_RE.search(text) and MOSCOW not in cities:
+            cities.append(MOSCOW)
+        metro_name=None
     out["cities"] = cities
     out["city"] = cities[0] if cities else None
+    out["location_checked"] = bool(area)
     out["bonus_kind"] = parse_bonus_kind(text)
     out["bonus"] = 1 if out["bonus_kind"] else 0
     out["kind"] = parse_kind(text, tags, prof_keys)
-    out["metro"] = clean_metro(metro.group(1)) if metro else None
+    out["metro"] = metro_name
     out.update(parse_salary(text) or {"sal_min": None, "sal_max": None, "unit": None})
     out["schedule"] = parse_schedule(text)
     out["noexp"] = parse_noexp(text)
@@ -773,8 +809,10 @@ def from_gpt(g, prof_keys):
     if g.get("metro"):
         m = g["metro"]
         out["metro"] = clean_metro(", ".join(map(str, m)) if isinstance(m, list) else str(m))
-        if MOSCOW not in cities:
-            cities.insert(0, MOSCOW)
+        if not cities:
+            guesses=[SP.city_for_station(n.strip()) for n in (out["metro"] or "").split(",")]
+            if guesses and guesses[0] and all(c==guesses[0] for c in guesses):
+                cities.append(guesses[0])
     if cities:
         out["cities"], out["city"] = cities, cities[0]
     if isinstance(g.get("bonus"), bool):
@@ -827,6 +865,8 @@ def parse_post(text, tags, prof_keys, use_gpt=True):
     out = {}
     for f in FIELDS:
         out[f] = g.get(f) if g.get(f) not in (None, []) else rules.get(f)
+    if rules.get("location_checked"):
+        out.update(cities=rules["cities"], city=rules["city"], metro=rules["metro"])
     tag_profs = find_profs("", tags, prof_keys, use_words=False)
     if tag_profs:
         out["profs"] = tag_profs          # хэштеги надёжнее нейросети
@@ -987,7 +1027,7 @@ def compare(r, q):
     elif place == "msk" and MOSCOW not in cities:
         diffs.append("не Москва")
     elif place not in ("any", "msk") and place not in cities:
-        diffs.append("другое место")
+        diffs.append("город нужно уточнить" if SP.SUBURB_UNKNOWN in cities else "другое место")
     want = q.get("salary") or 0
     bonus = "bonus" in r.keys() and r["bonus"]
     if want:
@@ -1055,12 +1095,15 @@ def for_query(r, q):
     """
     offers = structured_offers(r["text"] or "")
     if not offers:
-        if len(row_profs(r)) != 1 or q.get("prof") not in row_profs(r):
+        if q.get("prof") not in row_profs(r):
             return r
         v = dict(r)
         text = r["text"] or ""
-        # A location marker is explicit; an establishment name alone is not a city.
-        area = [line for line in text.splitlines() if line.lstrip().startswith("📍")]
+        # A single explicit address can be shared by multiple roles, but never
+        # borrow their salary/schedule/experience.
+        area = location_lines(text)
+        if len(row_profs(r)) != 1 and len(area)!=1:
+            return r
         try:
             manual = json.loads(r["manual"] or "{}") if "manual" in r.keys() else {}
         except (ValueError, TypeError):
@@ -1068,6 +1111,8 @@ def for_query(r, q):
         if area and not ({"city","metro"} & manual.keys()):
             cities, metro, label = _location(area)
             v.update(city=(cities or [None])[0], cities=_join(cities,"|"), metro=metro, location_label=label)
+        if len(row_profs(r)) != 1:
+            return v
         terms="\n".join(line for line in text.splitlines() if line not in area and not line.lstrip().startswith(("📩","📝","💼","#")))
         v["shift_hours"]=shift_hours(terms)
         opts=parse_schedule_options(terms)
@@ -1108,9 +1153,14 @@ def for_query(r, q):
                      location_label=o["location_label"], schedule_options=o["schedule_options"],
                      min_exp_months=o["min_exp_months"])
         else:
-            if not ({"city","metro"} & manual.keys()) and (o["location_explicit"] or o["cities"]):
-                v.update(city=(o["cities"] or [None])[0], cities=_join(o["cities"],"|"), metro=o["metro"],
-                         location_label=o["location_label"])
+            if not ({"city","metro"} & manual.keys()):
+                area=location_lines(r["text"])
+                if o["location_explicit"] or o["cities"]:
+                    v.update(city=(o["cities"] or [None])[0], cities=_join(o["cities"],"|"), metro=o["metro"],
+                             location_label=o["location_label"])
+                elif len(area)==1:
+                    cc,mm,ll=_location(area)
+                    v.update(city=(cc or [None])[0],cities=_join(cc,"|"),metro=mm,location_label=ll)
             if o["schedule_options"]:
                 v.update(schedule=o["schedule"],schedule_options=o["schedule_options"])
             if o["noexp"] is not None:

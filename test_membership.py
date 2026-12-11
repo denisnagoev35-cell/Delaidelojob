@@ -187,8 +187,19 @@ class MembershipTest(unittest.TestCase):
             bot.on_stats(self.db,{"from":{"id":99},"chat":{"id":99},"text":"/stats"})
         self.assertEqual(send.call_count,1)
         summary=send.call_args.args[1]
-        for section in ("Подписки","Источники","Остались через 3 дн.","Остались через 7 дн.","Воронка зарплаты","Воронка подбора","Профессии","Вакансий","Метрика","Напоминания","Приглашения"):
+        for section in ("Подписки","Источники","Остались через 3 дн.","Остались через 7 дн.","Воронка зарплаты","Воронка подбора","Воронка анкет","Профессии","Вакансий","Метрика","Напоминания","Приглашения"):
             self.assertIn(section,summary)
+
+    def test_anketa_funnel_orders_stages_and_filters_opening_cohort(self):
+        events = [(10,1,"anketa_consent",""), (11,1,"anketa_pub",""), # historical
+                  (20,2,"anketa_open",""), (21,2,"anketa_consent",""),
+                  (22,2,"anketa_preview",""), (23,2,"anketa_created",""),
+                  (24,2,"anketa_created",""), (30,3,"anketa_open",""),
+                  (31,3,"anketa_consent",""), (40,4,"anketa_open",""),
+                  (41,4,"anketa_preview",""), (50,5,"anketa_open","")]
+        self.db.executemany("INSERT INTO events VALUES(?,?,?,?)",events)
+        self.assertEqual(bot.anketa_funnel(self.db),"Открыли 4 → начали 2 → заполнили 1 → опубликовали 1")
+        self.assertEqual(bot.anketa_funnel(self.db,30),"Открыли 3 → начали 1 → заполнили 0 → опубликовали 0")
 
     def test_stats_daily_weekly_filters(self):
         now = 1_800_000_000
@@ -242,6 +253,19 @@ class MembershipTest(unittest.TestCase):
             menu=bot.home_kb(self.db,1)
             self.assertIn("Моя анкета",str(menu))
             self.assertNotIn("Создать анкету",str(menu))
+
+    def test_anketa_offer_only_for_eligible_people_without_profile(self):
+        st={"done":True,"prof":"cook","place":"msk","exp":"none","salary":0,"schedule":"any"}
+        with patch.object(bot,"edit") as edit, patch.object(bot.AN,"allowed",return_value=True):
+            bot.pb_show(self.db,1,1,5,st)
+            self.assertIn("Создать анкету соискателя",str(edit.call_args.args[3]))
+            self.db.execute("INSERT INTO anketa(user_id,data,active) VALUES(1,'{}',1)")
+            bot.pb_show(self.db,1,1,5,st)
+            self.assertNotIn("Создать анкету",str(edit.call_args))
+        self.db.execute("DELETE FROM anketa")
+        with patch.object(bot,"edit") as edit, patch.object(bot.AN,"allowed",return_value=False):
+            bot.pb_show(self.db,1,1,5,st)
+            self.assertNotIn("Создать анкету",str(edit.call_args))
 
     def test_salary_ads_keep_direct_professions(self):
         with patch.object(bot,"send") as send, patch.object(bot,"podbor_allowed",return_value=True), patch.object(bot.AN,"allowed",return_value=True), patch.object(bot.AN,"enabled",return_value=False), patch.object(bot.IV,"enabled",return_value=False):

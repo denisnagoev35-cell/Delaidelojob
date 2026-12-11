@@ -265,6 +265,78 @@ class MembershipTest(unittest.TestCase):
                 self.db.execute("UPDATE inv_ann SET status='no' WHERE user_id=1")
                 self.assertNotIn("iv:open",str(bot.home_kb(self.db,1)))
 
+    def test_reminders_only_known_nonmembers_once(self):
+        now=1_800_000_000
+        for uid in range(2,7):
+            self.db.execute("INSERT INTO users(id,source,first_seen,last_seen) VALUES(?,?,?,?)",(uid,"ad",now-2*86400,now-86400))
+        self.db.execute("UPDATE users SET last_seen=? WHERE id=1",(now-86400,))
+        self.db.execute("UPDATE users SET last_seen=? WHERE id=6",(now-10,))
+        self.db.execute("UPDATE users SET subscribed=1 WHERE id=4")
+        self.db.execute("INSERT INTO remind VALUES(5,'optout',?)",(now-100,))
+        for uid in range(1,7):
+            bot.RM.record_flow(self.db,uid,"salary_begin")
+        def member(con,uid,max_age):
+            return {1:False,2:True,3:None}[uid]
+        with patch.object(bot.RM,"MODE","on"), patch.object(bot.RM,"_next",0), patch.object(bot.time,"time",return_value=now), patch.object(bot,"member",side_effect=member), patch.object(bot,"msk_now",return_value=type("MSK",(),{"tm_hour":13})()), patch.object(bot,"send") as send:
+            bot.RM.tick(self.db)
+            bot.RM._next=0
+            bot.RM.tick(self.db)
+            self.assertEqual(send.call_count,1)
+            self.assertEqual(send.call_args.args[0],1)
+        self.assertEqual(self.db.execute("SELECT status FROM remind WHERE user_id=2").fetchone()[0],"subscribed")
+        self.assertIsNone(self.db.execute("SELECT status FROM remind WHERE user_id=3").fetchone())
+
+    def test_reminder_skips_previous_member_even_if_left(self):
+        now=1_800_000_000
+        bot.RM.record_flow(self.db,1,"home")
+        M.observe(self.db,1,True,10,initial=True)
+        M.observe(self.db,1,False,20,previous=True)
+        self.assertFalse(bot.RM.due(self.db,now))
+
+    def test_reminder_scenarios_and_no_duplicate_mailing_offer(self):
+        u=bot.get_user(self.db,1)
+        with patch.object(bot,"podbor_allowed",return_value=True):
+            bot.RM.record_flow(self.db,1,"salary_exp",prof="cook",region="msk")
+            self.assertEqual(bot.RM.scenario(self.db,u),"salary_continue")
+            bot.RM.record_flow(self.db,1,"salary_result",prof="cook")
+            self.assertEqual(bot.RM.scenario(self.db,u),"salary_join")
+            bot.RM.record_flow(self.db,1,"podbor")
+            bot.pb_set(self.db,1,{"prof":"cook"})
+            self.assertEqual(bot.RM.scenario(self.db,u),"podbor_continue")
+            bot.pb_set(self.db,1,{"prof":"cook","done":True})
+            self.assertEqual(bot.RM.scenario(self.db,u),"mail_offer")
+            self.db.execute("INSERT INTO subs(user_id,query,active,paused_at) VALUES(1,'{}',1,42)")
+            self.assertEqual(bot.RM.scenario(self.db,u),"mail_wait")
+            self.assertNotIn("Включить рассылку",str(bot.RM.markup(kind="mail_wait")))
+            self.db.execute("UPDATE subs SET paused_at=NULL WHERE user_id=1")
+            self.assertIsNone(bot.RM.scenario(self.db,u))
+
+    def test_reminder_resume_salary_and_vacancies(self):
+        with patch.object(bot,"edit") as edit, patch.object(bot,"podbor_allowed",return_value=True):
+            bot.RM.record_flow(self.db,1,"salary_exp",prof="cook",region="msk")
+            bot.RM.callback(self.db,1,1,5,"rm:salary")
+            self.assertIn("e:cook:msk:none",str(edit.call_args))
+            bot.RM.record_flow(self.db,1,"podbor")
+            bot.pb_set(self.db,1,{"prof":"cook","place":"msk","exp":"none"})
+            bot.RM.callback(self.db,1,1,5,"rm:podbor")
+            self.assertIn("pb:s:0",str(edit.call_args))
+
+    def test_reminder_result_autodelivery_and_optout(self):
+        now=1_800_000_000
+        bot.RM.record_flow(self.db,1,"salary_result",prof="cook")
+        with patch.object(bot.RM,"MODE","on"), patch.object(bot.RM,"_next",0), patch.object(bot.time,"time",return_value=now), patch.object(bot,"member",return_value=False), patch.object(bot,"msk_now",return_value=type("MSK",(),{"tm_hour":13})()), patch.object(bot,"send"), patch.object(bot.RM,"_count_week",return_value=7):
+            bot.RM.tick(self.db)
+        self.assertEqual(self.db.execute("SELECT profession FROM pending_full").fetchone()[0],"cook")
+        self.assertIn("Полный разбор 1/0",bot.RM.stats_line(self.db))
+        with patch.object(bot,"edit"):
+            bot.RM.callback(self.db,1,1,5,"rm:off")
+        self.assertIsNone(self.db.execute("SELECT profession FROM pending_full").fetchone())
+        # A previously explicitly requested salary result must survive opt-out.
+        self.db.execute("INSERT INTO pending_full VALUES(1,1,'cook')")
+        with patch.object(bot,"edit"):
+            bot.RM.callback(self.db,1,1,5,"rm:off")
+        self.assertIsNotNone(self.db.execute("SELECT profession FROM pending_full").fetchone())
+
     def test_legacy_migration(self):
         with tempfile.TemporaryDirectory() as td:
             path=td+"/legacy.db"

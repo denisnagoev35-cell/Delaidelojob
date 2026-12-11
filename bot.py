@@ -819,11 +819,17 @@ def analyze_post(con, message_id, notify=False, use_gpt=True, force=False):
 
 
 def vac_card(con, n):
-    r = PB.get_vac(con, n)
+    r = con.execute("SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
+                    "WHERE v.message_id=?", (n,)).fetchone()
     if not r:
         return f"Пост №{n} в базе подборки не найден."
+    rows = [PB.for_query(r, {"prof":prof}) for prof in PB.row_profs(r)] if PB.structured_offers(r["text"]) else [r]
+    if not rows:
+        rows = [r]
+    # Admin inspection uses the same role-specific fields as selection.
+    descriptions = list(dict.fromkeys(PB.describe(offer, PROF_NAMES) for offer in rows))
     return (f"Пост <a href=\"{post_link(n)}\">№{n}</a> (разобрал: {r['parsed_by']}):\n"
-            f"{html.escape(PB.describe(r, PROF_NAMES))}")
+            + "\n".join(html.escape(x) for x in descriptions))
 
 
 def ask_admins(con, n, missing):
@@ -1358,9 +1364,11 @@ def notify_subscribers(con, message_id):
     for sub in con.execute("SELECT * FROM subs WHERE active=1").fetchall():
         if not podbor_allowed(sub["user_id"]):  # тест: рассылка только админам
             continue
-        if PB.compare(r, json.loads(sub["query"])):
+        q = json.loads(sub["query"])
+        offer = PB.for_query(r, q)
+        if PB.compare(offer, q):
             continue
-        deliver(con, sub, r)
+        deliver(con, sub, offer)
 
 
 def deliver(con, sub, r, force=False):

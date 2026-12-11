@@ -35,17 +35,6 @@ def enabled():
     return MODE in ("on", "test")
 
 
-def _member(uid):
-    """True/False — в канале или нет; None — Telegram не ответил (тогда не шлём)."""
-    try:
-        m = B.tg("getChatMember", chat_id=B.CHANNEL, user_id=uid)
-    except B.TgError as e:
-        log.warning("getChatMember %s: %s", uid, e)
-        return None
-    st = m.get("status")
-    return st in ("creator", "administrator", "member") or (st == "restricted" and bool(m.get("is_member")))
-
-
 def _count_week(con, prof):
     p = B.T.PROFESSIONS[prof]
     return len(B.fresh_vacancies(con, p["tag"], limit=1000, max_age_days=7, alt=B.ALT_TAGS.get(prof, ())))
@@ -103,12 +92,10 @@ def tick(con):
         return
     for u in due(con):
         uid = u["id"]
-        m = _member(uid)
+        m = B.member(con, uid, 0)
         if m is None:
             continue                       # Telegram не ответил — попробуем в следующий раз
         if m:
-            B.set_user(con, uid, subscribed=1, sub_at=int(time.time()))
-            B.event(con, uid, "subscribed", "remind_check")
             _mark(con, uid, "subscribed")
             continue
         try:
@@ -119,12 +106,15 @@ def tick(con):
             else:
                 log.warning("remind %s: %s", uid, e)
             continue
+        con.execute("INSERT OR IGNORE INTO pending_full VALUES(?,?,?)", (uid, uid, u["profession"]))
+        con.commit()
         _mark(con, uid, "sent")
         B.event(con, uid, "remind", u["profession"])
 
 
 def callback(con, uid, chat_id, mid, data):
     if data == "rm:off":
+        con.execute("DELETE FROM pending_full WHERE user_id=? AND profession=(SELECT profession FROM users WHERE id=?)", (uid, uid))
         _mark(con, uid, "optout")
         B.event(con, uid, "remind_off")
         try:

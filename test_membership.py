@@ -114,6 +114,9 @@ class MembershipTest(unittest.TestCase):
         bot.pb_set(self.db,1,{"done":True,"prof":"cook","place":"any","exp":"none","salary":0,"schedule":"any"})
         with patch.object(bot,"ADMIN_IDS",set()), patch.object(bot,"pb_show"), patch.object(bot,"send") as send, patch.object(bot,"is_subscribed",return_value=False):
             bot.sub_callback(self.db,1,1,5,"sb:on")
+            self.assertEqual(send.call_count,1)
+            self.assertIn("Твой запрос сохранён",send.call_args.args[1])
+            self.assertNotIn("рассылка подключена",send.call_args.args[1].lower())
             self.assertIsNotNone(self.db.execute("SELECT paused_at FROM subs").fetchone()[0])
             self.assertNotIn("sb:back",str(send.call_args))
             bot.membership_update(self.db,self.cm(ts=2_000_000_000))
@@ -121,6 +124,23 @@ class MembershipTest(unittest.TestCase):
             bot.membership_update(self.db,self.cm(ts=2_000_000_000))
             self.assertEqual(send.call_count,count)
             self.assertIsNone(self.db.execute("SELECT paused_at FROM subs").fetchone()[0])
+
+    def test_mail_already_member_and_unknown(self):
+        st={"done":True,"prof":"cook","place":"any","exp":"none","salary":0,"schedule":"any"}
+        bot.pb_set(self.db,1,st)
+        with patch.object(bot,"ADMIN_IDS",set()), patch.object(bot,"send") as send, patch.object(bot,"edit") as edit, patch.object(bot,"is_subscribed",return_value=None):
+            bot.sub_callback(self.db,1,1,5,"sb:on")
+            self.assertEqual(send.call_count,1)
+            self.assertIn("не удалось проверить",send.call_args.args[1])
+            self.assertEqual(bot.sub_state(self.db,1,st),"pending")
+            self.assertNotIn("Ты подписан",edit.call_args.args[2])
+        with patch.object(bot,"ADMIN_IDS",set()), patch.object(bot,"send") as send, patch.object(bot,"edit"), patch.object(bot,"is_subscribed",return_value=True):
+            bot.sub_callback(self.db,1,1,5,"sb:on")
+            bot.sub_callback(self.db,1,1,5,"sb:on")
+            self.assertIn("Персональная рассылка подключена",send.call_args.args[1])
+            self.assertEqual(bot.sub_state(self.db,1,st),"same")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE type='sub_on'").fetchone()[0],1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE type='sub_ready'").fetchone()[0],1)
 
     def test_retry_after_temporary_delivery_failure(self):
         self.db.execute("INSERT INTO pending_full VALUES(1,1,'cook')")

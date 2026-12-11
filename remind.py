@@ -277,16 +277,7 @@ def callback(con, uid, chat_id, mid, data):
             B.edit(chat_id, mid, B.salary_welcome(), B.professions_kb(uid, con, back=True))
         B.event(con, uid, "remind_return", "salary")
     elif data == "rm:podbor" and B.podbor_allowed(uid):
-        st = B.pb_get(con, uid)
-        if st.get("done") and st.get("prof") in WHO:
-            B.pb_show(con, uid, chat_id, mid, st)
-        elif st.get("wait") == "city":
-            B.edit(chat_id, mid, "🏙 Напиши город, например: <b>Химки</b>")
-        elif st.get("prof") not in WHO:
-            B.edit(chat_id, mid, "Кем хочешь работать?", B.pb_prof_kb())
-        else:
-            step = next((step for field,step in (("place","p"),("exp","w"),("salary","e"),("schedule","s")) if field not in st), "s")
-            B.PB_NEXT[step](chat_id, mid)
+        B.pb_continue(con, uid, chat_id, mid)
         B.event(con, uid, "remind_return", "podbor")
     elif data == "rm:mail" and B.podbor_allowed(uid):
         st = B.pb_get(con, uid)

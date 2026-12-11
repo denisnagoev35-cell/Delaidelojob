@@ -798,14 +798,7 @@ def on_callback(con, cq):
         sub_callback(con, uid, chat_id, mid, data)
     elif data == "pb:start" and podbor_allowed(uid):
         event(con, uid, "pb_start")
-        st = pb_get(con, uid)
-        if st.get("done") and st.get("prof") in T.PROFESSIONS:
-            m = send(chat_id, "…")
-            pb_show(con, uid, chat_id, m["message_id"], st)
-        else:
-            pb_set(con, uid, {})
-            send(chat_id, "🔎 <b>Подборка вакансий</b>\n\nОтветь на 5 коротких вопросов — покажу все вакансии "
-                          "из канала за неделю, которые тебе подходят.\n\nКем хочешь работать?", pb_prof_kb())
+        pb_open(con, uid, chat_id)
     elif data.startswith("pb:") and podbor_allowed(uid):
         pb_callback(con, uid, chat_id, mid, data)
     elif data.startswith("pm:") and uid in ADMIN_IDS:
@@ -958,7 +951,7 @@ ADMIN_HELP = (
     "/stavka N сумма ед — поправить ставку (<code>/stavka 65 4000-6000 смена</code>)\n"
     "/reparse [дни] — переразобрать посты за 14 дней (или за указанные)\n\n"
     "🔔 <b>Подборка и рассылка</b>\n"
-    "/podbor — подборка вакансий (тест)\n"
+    "/podbor — подборка вакансий\n"
     "/rass — подписки на новые вакансии и очередь\n"
     "/testrass — показать себе рассылку, как её видит соискатель\n\n"
     "📰 <b>Дайджест</b>\n"
@@ -1027,14 +1020,7 @@ def on_admin(con, msg, text):
         return
     if cmd == "/podbor":
         uid = msg["from"]["id"]
-        st = pb_get(con, uid)
-        st.pop("wait", None)
-        if st.get("done") and st.get("prof") in T.PROFESSIONS:
-            r = send(chat, "…")
-            pb_show(con, uid, chat, r["message_id"], st)
-        else:
-            pb_set(con, uid, {})
-            send(chat, "🔎 <b>Подборка вакансий</b> (тест)\n\nКем хочешь работать?", pb_prof_kb())
+        pb_open(con, uid, chat)
     elif cmd == "/anketa_pin":
         AN.admin_pin(con, chat)
     elif cmd == "/anketas":
@@ -1156,34 +1142,68 @@ PB_SCHED = [("Сменный 2/2, 3/3", "shift"), ("Пятидневка 5/2", "
 PB_SCHED_NAMES = {k: n for n, k in PB_SCHED}
 
 
+def pb_q_prof(chat_id, mid):
+    edit(chat_id, mid, "🔎 <b>Подборка вакансий</b>\n\nОтветь на 5 коротких вопросов — покажу вакансии "
+         "из канала за неделю, которые тебе подходят.\n\n1/5 · Кем хочешь работать?", pb_prof_kb())
+
+
 def pb_q_place(chat_id, mid):
-    edit(chat_id, mid, "📍 Где удобно работать?",
-         kb([[("Москва", "pb:w:msk"), ("Подмосковье", "pb:w:mo")], [("Не важно", "pb:w:any")]]))
+    edit(chat_id, mid, "2/5 · 📍 Где удобно работать?",
+         kb([[("Москва", "pb:w:msk"), ("Подмосковье", "pb:w:mo")], [("Не важно", "pb:w:any")],
+             [("⬅️ Назад", "pb:b:p")]]))
 
 
 def pb_q_exp(chat_id, mid, prefix=""):
-    edit(chat_id, mid, prefix + "🧑‍🍳 Какой у тебя опыт?",
-         kb([[(name, f"pb:e:{k}")] for k, name in T.EXPERIENCE.items()]))
+    edit(chat_id, mid, prefix + "3/5 · 🧑‍🍳 Какой у тебя опыт?",
+         kb([[(name, f"pb:e:{k}")] for k, name in T.EXPERIENCE.items()] + [[("⬅️ Назад", "pb:b:w")]]))
 
 
 def pb_q_salary(chat_id, mid):
-    edit(chat_id, mid, "💰 Сколько хочешь за смену (минимум)?",
+    edit(chat_id, mid, "4/5 · 💰 Сколько хочешь за смену (минимум)?",
          kb([[(f"от {PB.money(v)} ₽" if v else "Не важно", f"pb:s:{v}") for v in PB_SALARY[i:i + 2]]
-             for i in range(0, len(PB_SALARY), 2)]))
+             for i in range(0, len(PB_SALARY), 2)] + [[("⬅️ Назад", "pb:b:e")]]))
 
 
 def pb_q_sched(chat_id, mid):
-    edit(chat_id, mid, "🕒 Какой график нужен?",
-         kb([[(n, f"pb:g:{k}")] for n, k in PB_SCHED]))
+    edit(chat_id, mid, "5/5 · 🕒 Какой график нужен?",
+         kb([[(n, f"pb:g:{k}")] for n, k in PB_SCHED] + [[("⬅️ Назад", "pb:b:s")]]))
+
+
+def pb_q_city(chat_id, mid):
+    edit(chat_id, mid, "2/5 · 🏙 Напиши город, например: <b>Химки</b>",
+         kb([[("⬅️ Назад", "pb:b:w")]]))
+
+
+PB_ASK = {"p": pb_q_prof, "w": pb_q_place, "city": pb_q_city,
+          "e": pb_q_exp, "s": pb_q_salary, "g": pb_q_sched}
+PB_STEPS = (("p", "prof"), ("w", "place"), ("e", "exp"), ("s", "salary"), ("g", "schedule"))
+
+
+def pb_open(con, uid, chat_id):
+    m = send(chat_id, "…")
+    pb_continue(con, uid, chat_id, m["message_id"])
+
+
+def pb_continue(con, uid, chat_id, mid):
+    st = pb_get(con, uid)
+    if st.get("done") or st.get("prof") == "courier":
+        if st.get("prof") in T.PROFESSIONS and not st.get("step"):
+            pb_show(con, uid, chat_id, mid, st)
+            return
+    step = st.get("step") or ("city" if st.get("wait") == "city" else
+                              next((step for step, key in PB_STEPS if key not in st), "g"))
+    PB_ASK.get(step, pb_q_prof)(chat_id, mid)
 
 
 def pb_result_kb(sub_state="none", uid=None):
     """sub_state: none — не подписан; same — подписан на этот запрос; other — подписан на другой."""
-    bell = {"none": ("🔔 Сообщать о новых под запрос", "sb:on"),
+    bell = {"none": ("🔔 Получать новые подходящие вакансии", "sb:on"),
             "same": ("🔕 Отписаться", "sb:off"),
-            "other": ("🔔 Сообщать по этому", "sb:on")}[sub_state]
+            "pending": ("📢 Подписаться на канал", CHANNEL_INVITE),
+            "other": ("🔔 Получать вакансии по этому запросу", "sb:on")}[sub_state]
     return kb([
         [bell],
+        *([[("🔕 Отменить рассылку", "sb:off")]] if sub_state == "pending" else []),
         [("📍 Место", "pb:c:w"), ("💰 Ставка", "pb:c:s")],
         [("🕒 График", "pb:c:g"), ("🧑‍🍳 Опыт", "pb:c:e")],
         [("🆕 Новый поиск", "pb:new")],
@@ -1192,10 +1212,12 @@ def pb_result_kb(sub_state="none", uid=None):
 
 
 def sub_state(con, uid, st):
-    r = con.execute("SELECT query, active FROM subs WHERE user_id=?", (uid,)).fetchone()
+    r = con.execute("SELECT query, active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
     if not r or not r["active"]:
         return "none"
-    return "same" if json.loads(r["query"]) == pb_query(st) else "other"
+    if json.loads(r["query"]) != pb_query(st):
+        return "other"
+    return "pending" if r["paused_at"] is not None else "same"
 
 
 COURIER_TEXT = (
@@ -1221,12 +1243,16 @@ def pb_show(con, uid, chat_id, mid, st):
     state = sub_state(con, uid, st)
     if state == "same":
         text += "\n\n🔔 <i>Ты подписан: новые вакансии под этот запрос бот пришлёт сам.</i>"
+    elif state == "pending":
+        text += "\n\n🔔 <i>Запрос сохранён. Рассылка включится автоматически после подтверждения подписки на канал.</i>"
+    else:
+        text += "\n\n🔔 Включи персональную рассылку, и я сообщу, когда появится подходящая вакансия."
     edit(chat_id, mid, text, pb_result_kb(state, uid))
     event(con, uid, "podbor", json.dumps(st, ensure_ascii=False))
 
 
 # порядок вопросов; после первой выдачи (done) меняется только один параметр и сразу новая выдача
-PB_NEXT = {"p": pb_q_place, "w": pb_q_exp, "e": pb_q_salary, "s": pb_q_sched}
+PB_NEXT = {"p": "w", "w": "e", "e": "s", "s": "g"}
 
 
 def pb_after(con, uid, chat_id, mid, st, step):
@@ -1234,37 +1260,51 @@ def pb_after(con, uid, chat_id, mid, st, step):
     if st.get("done") or step == "g":
         st["done"] = True
         st.setdefault("place", "any")
+        st.pop("step", None)
+        st.pop("wait", None)
+        pb_set(con, uid, st)
         pb_show(con, uid, chat_id, mid, st)
     else:
-        PB_NEXT[step](chat_id, mid)
+        st["step"] = PB_NEXT[step]
+        pb_set(con, uid, st)
+        PB_ASK[st["step"]](chat_id, mid)
 
 
 def pb_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
     _, step, val = (data.split(":", 2) + ["", "", ""])[:3]
-    if step == "c":  # «изменить» с экрана результатов
+    if step in ("c", "b"):  # изменить фильтр либо вернуться к предыдущему вопросу
+        choosing_city = st.get("wait") == "city"
         st.pop("wait", None)
-        ask = {"p": None, "w": pb_q_place, "e": pb_q_exp, "s": pb_q_salary, "g": pb_q_sched}
-        if val == "p":
-            edit(chat_id, mid, "Кем хочешь работать?", pb_prof_kb())
-        elif val in ask:
-            ask[val](chat_id, mid)
+        if step == "b" and st.get("done") and not choosing_city:
+            st.pop("step", None)
+            pb_show(con, uid, chat_id, mid, st)
+        elif val in PB_ASK and val != "city":
+            st["step"] = val
+            pb_set(con, uid, st)
+            PB_ASK[val](chat_id, mid)
     elif step == "new":
-        st = {}
-        edit(chat_id, mid, "🔎 <b>Подборка вакансий</b> (тест)\n\nКем хочешь работать?", pb_prof_kb())
+        st = {"step": "p"}
+        event(con, uid, "pb_start")
+        pb_set(con, uid, st)
+        pb_q_prof(chat_id, mid)
     elif step == "p" and val == "courier":
         st = {"prof": "courier"}
         pb_courier(chat_id, mid)
     elif step == "p" and val in T.PROFESSIONS:
         st["prof"] = val
+        st.pop("wait", None)
         pb_after(con, uid, chat_id, mid, st, "p")
     elif "prof" not in st:
         edit(chat_id, mid, "Давай начнём заново 🙂", kb([[PODBOR_BTN]]))
-    elif step == "w":
+    elif step == "w" and val in ("msk", "mo", "any"):
         if val == "mo":
             st["wait"] = "city"
-            edit(chat_id, mid, "🏙 Напиши город, например: <b>Химки</b>")
+            st["step"] = "city"
+            pb_set(con, uid, st)
+            pb_q_city(chat_id, mid)
         else:
+            st.pop("wait", None)
             st["place"] = val
             pb_after(con, uid, chat_id, mid, st, "w")
     elif step == "e" and val in T.EXPERIENCE:
@@ -1274,6 +1314,12 @@ def pb_callback(con, uid, chat_id, mid, data):
         st["salary"] = int(val)
         pb_after(con, uid, chat_id, mid, st, "s")
     elif step == "g" and val in PB_SCHED_NAMES:
+        if not st.get("done") and any(key not in st for key in ("prof", "place", "exp", "salary")):
+            missing = next(step for step, key in PB_STEPS if key not in st)
+            st["step"] = missing
+            pb_set(con, uid, st)
+            PB_ASK[missing](chat_id, mid)
+            return
         st["schedule"] = val
         pb_after(con, uid, chat_id, mid, st, "g")
     pb_set(con, uid, st)
@@ -1333,7 +1379,7 @@ def pb_result(con, st):
                      + (f", показаны первые {len(show_exact)}:" if len(exact) > len(show_exact) else ":"))
         lines += [item(r) for r, _ in show_exact]
     else:
-        lines.append("😕 За 7 дней вакансий точно под твой запрос нет.")
+        lines.append("Пока за 7 дней нет вакансий, полностью подходящих под твой запрос.")
     if show_near:
         lines += ["", "🔸 <b>Похожие вакансии — условия отличаются или требуют уточнения:</b>"]
         lines += [item(r, d) for r, d in show_near]
@@ -1391,25 +1437,35 @@ def sub_kb():
 
 def sub_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
-    if data == "sb:on" and st.get("done"):
+    if data == "sb:on" and st.get("done") and not st.get("step") and st.get("prof") in T.PROFESSIONS and st["prof"] != "courier":
         q = pb_query(st)
-        con.execute("INSERT INTO subs(user_id, query, active, created, day, sent_today, ping_at) "
-                    "VALUES(?,?,1,?,?,0,NULL) ON CONFLICT(user_id) DO UPDATE SET query=excluded.query, "
-                    "active=1, ping_at=NULL, paused_at=NULL", (uid, json.dumps(q, ensure_ascii=False), int(time.time()), ""))
+        previous = con.execute("SELECT query, active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
+        same = bool(previous and previous["active"] and json.loads(previous["query"]) == q)
+        checked = True if uid in ADMIN_IDS else member(con, uid, 0)
+        paused = None if checked is True else (previous["paused_at"] if same and previous["paused_at"] is not None else int(time.time()))
+        con.execute("INSERT INTO subs(user_id, query, active, created, day, sent_today, ping_at, paused_at) "
+                    "VALUES(?,?,1,?,?,0,NULL,?) ON CONFLICT(user_id) DO UPDATE SET query=excluded.query, "
+                    "active=1, ping_at=NULL, paused_at=excluded.paused_at",
+                    (uid, json.dumps(q, ensure_ascii=False), int(time.time()), "", paused))
         con.commit()
-        event(con, uid, "sub_on", json.dumps(q, ensure_ascii=False))
-        pb_show(con, uid, chat_id, mid, st)
-        send(chat_id, "🔔 <b>Готово!</b> Как только в канале выйдет вакансия под твой запрос — пришлю сюда.\n\n"
-                      f"<i>{html.escape(query_title(q))}</i>\n\n"
-                      "Не больше 3 сообщений в день, ночью не беспокою. "
-                      "Отписаться можно в один клик под любым сообщением рассылки.")
-        if uid not in ADMIN_IDS and member(con, uid, 0) is not True:
-            con.execute("UPDATE subs SET paused_at=? WHERE user_id=?", (int(time.time()), uid))
-            con.commit()
-            send(chat_id, "☝️ Рассылка работает для подписчиков канала — подпишись, и она включится.",
-                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)]]))
-        else:
+        if not same:
+            event(con, uid, "sub_on", json.dumps(q, ensure_ascii=False))
+        if checked is True and (not same or previous["paused_at"] is not None):
             event(con, uid, "sub_ready")
+        pb_show(con, uid, chat_id, mid, st)
+        if checked is True:
+            send(chat_id, "✅ <b>Персональная рассылка подключена!</b>\n\n"
+                 "Как только появится подходящая вакансия, пришлю её сюда.\n\n"
+                 f"<i>{html.escape(query_title(q))}</i>\n\n"
+                 "Не больше 3 отдельных сообщений в день, ночью не беспокою. "
+                 "Отписаться можно в один клик под любым сообщением рассылки.", sub_kb())
+        else:
+            instruction = ("Подпишись на канал, и я автоматически начну присылать подходящие тебе вакансии."
+                           if checked is False else
+                           "Пока не удалось проверить подписку на канал. Если ты уже подписан, рассылка включится автоматически после проверки.")
+            send(chat_id, "🔔 <b>Твой запрос сохранён!</b>\n\n" + instruction +
+                 "\nВозвращаться в бот и нажимать дополнительные кнопки не нужно.",
+                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("🔕 Отменить рассылку", "sb:off")]]))
     elif data == "sb:off":
         con.execute("UPDATE subs SET active=0 WHERE user_id=?", (uid,))
         con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
@@ -1422,12 +1478,14 @@ def sub_callback(con, uid, chat_id, mid, data):
         if r:
             st.update(json.loads(r["query"]))
             st["done"] = True
+            st.pop("step", None)
+            st.pop("wait", None)
             pb_set(con, uid, st)
         if st.get("done"):
             m = send(chat_id, "…")
             pb_show(con, uid, chat_id, m["message_id"], st)
         else:
-            send(chat_id, "🔎 <b>Подборка вакансий</b>\n\nКем хочешь работать?", pb_prof_kb())
+            pb_open(con, uid, chat_id)
     elif data == "sb:back":
         if member(con, uid, 0) is True:
             complete_pending(con, uid)
@@ -1561,7 +1619,8 @@ def resume_sub(con, uid, confirm=False):
         ids=DL.claim(con,"resume",uid,[sub["paused_at"]])
         if ids:
             try:
-                send(uid, "✅ Рассылка снова работает. Пришлю, как выйдут вакансии под твой запрос.", sub_kb())
+                send(uid, "✅ <b>Персональная рассылка подключена!</b>\n\n"
+                     "Как только появится подходящая вакансия, пришлю её сюда.", sub_kb())
             except TgUncertain:
                 DL.record_uncertain(con,"resume",uid,ids)
             except TgBlocked:

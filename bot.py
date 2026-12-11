@@ -351,6 +351,7 @@ def complete_pending(con, uid):
             failure = exc
         else:
             con.execute("DELETE FROM pending_full WHERE user_id=?", (uid,))
+            con.execute("DELETE FROM state WHERE key=?", (f"rm_pending:{uid}",))
             con.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"full_auto:{uid}", pending["profession"]))
             con.commit()
             event(con, uid, "full", pending["profession"])
@@ -543,6 +544,7 @@ def on_start(con, msg):
     if new_user:
         member(con, uid, 0, initial=True)
     event(con, uid, "start", source or "")
+    RM.record_flow(con, uid, "other")
     if ym_cid:
         try:
             YM.on_start(con, uid, ym_cid)
@@ -568,14 +570,17 @@ def on_start(con, msg):
         event(con, uid, "profession", prof)
         event(con, uid, "salary_experience", exp)
         event(con, uid, "preset", f"{prof}:{exp}")
+        RM.record_flow(con, uid, "salary_preset", prof=prof, exp=exp)
         exp_txt = "" if prof == "staff" else f" · опыт: {T.EXPERIENCE[exp].lower()}"   # хозу опыт на сайте не спрашиваем
         send(chat, f"{p['emoji']} <b>{p['name']}</b>{exp_txt}\n\n"
                    f"Осталось одно — {T.ASK_REGION[2:].lower()}",
              kb([[(name, f"e:{prof}:{k}:{exp}") for k, name in T.REGIONS.items()]]))
         return
     if salary_source(source):
+        RM.record_flow(con, uid, "salary_begin")
         send(chat, salary_welcome(), professions_kb(uid, con, back=True))
     else:
+        RM.record_flow(con, uid, "home")
         send(chat, welcome(con, uid), home_kb(con, uid))
 
 
@@ -680,6 +685,10 @@ def on_callback(con, cq):
     touch_user(con, uid)
     if new_user:
         member(con, uid, 0, initial=True)
+    RM.record_action(con, uid, data)
+    if data.startswith("f:") and data[2:] in T.PROFESSIONS:
+        con.execute("DELETE FROM state WHERE key=?", (f"rm_pending:{uid}",))
+        con.commit()
     answer_text = None
     answered = False
     if not data.startswith("f:"):
@@ -1182,6 +1191,8 @@ def pb_callback(con, uid, chat_id, mid, data):
 def pb_city_text(con, msg, text):
     uid = msg["from"]["id"]
     chat = msg["chat"]["id"]
+    touch_user(con, uid)
+    RM.record_flow(con, uid, "podbor")
     st = pb_get(con, uid)
     city = PB.canon_city(text)
     if not city:
@@ -1569,9 +1580,14 @@ def handle(con, upd):
     if text.startswith("/start"):
         on_start(con, msg)
     elif text.split()[:1] == ["/anketa"] and AN.enabled():
+        if get_user(con, uid):
+            touch_user(con, uid)
+            RM.record_flow(con, uid, "other")
         AN.start(con, uid, msg["chat"]["id"])
     elif AN.enabled() and AN.waiting(con, uid) and not text.startswith("/") and AN.on_message(con, msg):
-        pass
+        if get_user(con, uid):
+            touch_user(con, uid)
+            RM.record_flow(con, uid, "other")
     elif IV.waiting(con, uid) and not text.startswith("/") and IV.on_message(con, msg):
         pass
     elif PO.allowed(uid) and PO.on_message(con, msg):
@@ -1587,6 +1603,7 @@ def handle(con, upd):
         touch_user(con, uid)
         if new_user:
             member(con, uid, 0, initial=True)
+        RM.record_flow(con, uid, "home")
         send(msg["chat"]["id"], welcome(con, uid), home_kb(con, uid))
 
 

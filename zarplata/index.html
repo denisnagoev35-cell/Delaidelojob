@@ -186,7 +186,7 @@ var EXPN={"1to3":"1–3 года",gt3:"3+ лет"};
 function chip(box,id,html,on){var b=document.createElement("button");b.type="button";b.className="chip";b.dataset.id=id;b.innerHTML=html;b.setAttribute("aria-pressed","false");b.onclick=on;box.appendChild(b);return b;}
 var pb=document.getElementById("profs"), eb=document.getElementById("exps");
 P.forEach(function(p){chip(pb,p[0],'<span aria-hidden="true">'+p[1]+'</span> '+p[2],function(){cur.p=p[0];render();if(!sent.p){sent.p=1;ddGoal('calc_select');}});});
-chip(pb,"courier","Курьер",function(){cur.p="courier";render();});
+chip(pb,"courier",'<span aria-hidden="true">🛵</span> Курьер',function(){cur.p="courier";render();});
 E.forEach(function(e){chip(eb,e[0],e[1]+(LOCK[e[0]]?'<span class="lock" aria-label="в боте">🔒</span>':''),function(){cur.e=e[0];render();if(!sent.e){sent.e=1;try{if(typeof ym==='function')ym(113889494,'reachGoal','calc_exp');}catch(e){}}if(LOCK[cur.e]&&!sent.l){sent.l=1;ddGoal('calc_locked');}});});
 function render(){
   [].forEach.call(pb.querySelectorAll("button[data-id]"),function(b){b.setAttribute("aria-pressed",b.dataset.id===cur.p?"true":"false")});
@@ -201,7 +201,7 @@ function render(){
     r.hidden=false;r.dataset.p=cur.p;pb.classList.remove("hint");
     eb.classList.remove("on");document.getElementById("step-exp").classList.remove("on");
     document.getElementById("cta").hidden=false;
-    document.getElementById("r-name").textContent="🛵 Курьер в Яндекс Еду";
+    document.getElementById("r-name").textContent="🛵 Курьер";
     document.getElementById("r-sum").innerHTML='<span>Работа и подработка</span><small>Москва и МО · свободный график</small>';
     document.getElementById("r-src").textContent="Партнёрская программа агентства «Делай Дело»";
     var note=document.getElementById("r-note");note.className="r-note";

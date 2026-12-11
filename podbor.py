@@ -735,16 +735,32 @@ def compare(r, q):
         diffs.append("другое место")
     want = q.get("salary") or 0
     bonus = "bonus" in r.keys() and r["bonus"]
-    if want and r["shift_eq"] is None:
-        diffs.append("ставка не указана")
-    elif want and r["shift_eq"] < want and not (bonus and r["shift_eq"] >= want * 0.5):
-        # со ставкой + % и чаевыми фикс бывает вдвое ниже итога — такие не отсекаем
-        diffs.append("ставка ниже")
-    if q.get("exp") == "none" and r["noexp"] == 0:
-        diffs.append("нужен опыт")
+    if want:
+        lo, hi, unit = r["sal_min"], r["sal_max"], r["unit"]
+        lower = shift_equiv(lo, None, unit) if lo else None
+        upper = shift_equiv(lo, hi, unit) if lo or hi else None
+        if upper is None:
+            diffs.append("ставка не указана")
+        elif unit not in ("hour", "shift", "month"):
+            diffs.append("период оплаты нужно уточнить")
+        elif upper < want:
+            diffs.append("ставка ниже, с доплатами может подойти" if bonus else "ставка ниже")
+        elif lower is None:
+            diffs.append("минимальная ставка не указана")
+        elif lower < want:
+            diffs.append("минимальная ставка ниже запроса, с доплатами может подойти" if bonus else
+                         "минимальная ставка ниже запроса")
+    if q.get("exp") in ("none", "lt1", "1to3", "gt3"):
+        if q["exp"] == "none" and r["noexp"] == 0:
+            diffs.append("нужен опыт")
+        elif r["noexp"] is None:
+            diffs.append("требования к опыту нужно уточнить")
     sch = q.get("schedule", "any")
-    if sch in WANT_SCHEDULE and r["schedule"] and r["schedule"] not in WANT_SCHEDULE[sch]:
-        diffs.append(f"график {SCHEDULES.get(r['schedule'], r['schedule'])}")  # графика в строке нет
+    if sch in WANT_SCHEDULE:
+        if not r["schedule"]:
+            diffs.append("график нужно уточнить")
+        elif r["schedule"] not in WANT_SCHEDULE[sch]:
+            diffs.append(f"график {SCHEDULES.get(r['schedule'], r['schedule'])}")
     return diffs
 
 
@@ -759,6 +775,33 @@ def dup_key(r):
     return (re.sub(r"[^а-яa-z0-9]", "", title), r["sal_min"], r["sal_max"], "|".join(row_cities(r)))
 
 
+def search_dup_key(r):
+    """Conservative duplicate identity for search/mailing, not title+city+salary.
+
+    The full advertisement retains venue, street/metro, role, terms and contact.
+    Only repeated equivalent bodies are collapsed; punctuation/spacing/case aren't material.
+    """
+    body = " ".join(re.findall(r"[а-яa-z0-9]+|[%₽$€/@+]", _norm(r["text"] or "")))
+    if not body:
+        return ("id", r["message_id"])
+    return ("text", hashlib.sha256(body.encode("utf-8")).hexdigest())
+
+
+def matching_unique(rows, q):
+    """Latest matching version of each actual posting; used by the mailing queue."""
+    out, seen = [], set()
+    for r in rows:
+        if (r["kind"] or "vacancy") != "vacancy":
+            continue
+        key = search_dup_key(r)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not compare(r, q):
+            out.append(r)
+    return out
+
+
 def match(con, q, days=7):
     """q: prof, place ('msk' | 'any' | имя города), exp, salary (за смену или 0), schedule ('any' или код).
     Возвращает (точные, ближайшие с пометкой «чем отличается»)."""
@@ -766,11 +809,11 @@ def match(con, q, days=7):
     rows = con.execute(
         "SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
         "WHERE p.closed=0 AND v.date>=? AND (v.prof=? OR v.profs LIKE ?) "
-        "AND COALESCE(v.kind, 'vacancy')='vacancy' ORDER BY v.date DESC",
+        "AND COALESCE(v.kind, 'vacancy')='vacancy' ORDER BY v.date DESC, v.message_id DESC",
         (since, q["prof"], f"% {q['prof']} %")).fetchall()
     exact, near, seen = [], [], set()
     for r in rows:
-        key = dup_key(r)
+        key = search_dup_key(r)
         if key in seen:
             continue  # повтор той же вакансии — оставляем самый свежий пост
         seen.add(key)
@@ -780,5 +823,8 @@ def match(con, q, days=7):
     if q.get("exp") == "none":
         exact.sort(key=lambda x: 0 if x[0]["noexp"] == 1 else 1)
     # среди «близких» первыми — те, что в нужном месте
-    near.sort(key=lambda x: (any(d in ("не Москва", "другое место", "место не указано") for d in x[1]), len(x[1])))
+    near.sort(key=lambda x: (any(d in ("не Москва", "другое место", "место не указано") for d in x[1]),
+                             sum(d in ("не Москва", "другое место", "нужен опыт", "ставка ниже")
+                                 or (d.startswith("график ") and "уточнить" not in d) for d in x[1]),
+                             len(x[1])))
     return exact, near

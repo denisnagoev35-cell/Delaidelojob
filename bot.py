@@ -1244,7 +1244,7 @@ def pb_result(con, st):
     else:
         lines.append("😕 За 7 дней вакансий точно под твой запрос нет.")
     if show_near:
-        lines += ["", "🔸 <b>Похожие, но не всё совпадает:</b>"]
+        lines += ["", "🔸 <b>Похожие вакансии — условия отличаются или требуют уточнения:</b>"]
         lines += [item(r, d) for r, d in show_near]
         if len(near) > len(show_near):
             rest = len(near) - len(show_near)
@@ -1439,24 +1439,28 @@ def resume_sub(con, uid, confirm=False):
 
 def send_digest(con, uid, force=False):
     sub0 = con.execute("SELECT * FROM subs WHERE user_id=?", (uid,)).fetchone()
-    if not force and sub0 and uid not in ADMIN_IDS:
+    if not sub0 or not sub0["active"]:
+        return 0
+    if not force and uid not in ADMIN_IDS:
         state = member(con, uid)
         if state is not True:   # очередь не трогаем
             if state is False:
                 pause_sub(con, sub0)
             return
         if sub0["paused_at"]:
-            con.execute("UPDATE subs SET paused_at=NULL WHERE user_id=?", (uid,))
-            con.commit()
-            event(con, uid, "sub_resume")
+            return resume_sub(con, uid)
     rows = con.execute(
         "SELECT v.*, p.text FROM sub_queue q JOIN vac v ON v.message_id=q.message_id "
-        "JOIN posts p ON p.message_id=q.message_id WHERE q.user_id=? AND p.closed=0 ORDER BY v.date DESC",
+        "JOIN posts p ON p.message_id=q.message_id WHERE q.user_id=? AND p.closed=0 ORDER BY v.date DESC, v.message_id DESC",
         (uid,)).fetchall()
-    sub = con.execute("SELECT * FROM subs WHERE user_id=?", (uid,)).fetchone()
-    if not rows or not sub or not sub["active"]:
+    # Re-evaluate queued posts against the current query: filters could have changed
+    # or the post could have been edited/closed since it entered the queue.
+    q = json.loads(sub0["query"])
+    rows = PB.matching_unique(rows, q)
+    if not rows:
+        con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
+        con.commit()
         return 0
-    q = json.loads(sub["query"])
     n = len(rows)
     lines = [f"🔔 <b>{n} {plural(n, 'новая вакансия', 'новые вакансии', 'новых вакансий')} под твой запрос</b>",
              f"<i>{html.escape(query_title(q))}</i>", ""]

@@ -549,67 +549,83 @@ def pct(n, d):
     return f"{100*n/d:.1f}%" if d else "—"
 
 
-def funnel(con, stages):
-    # Unique people at each recorded stage, not number of button presses.
-    return " → ".join(f"{label} {con.execute('SELECT COUNT(DISTINCT user_id) FROM events WHERE type=?', (kind,)).fetchone()[0]}"
+def funnel(con, stages, since=0):
+    # Unique users at each recorded stage, in the selected reporting period.
+    return " → ".join(f"{label} {con.execute('SELECT COUNT(DISTINCT user_id) FROM events WHERE type=? AND ts>=?', (kind, since)).fetchone()[0]}"
                       for kind, label in stages)
+
+
+def stats_period(text, now=None):
+    now = int(time.time()) if now is None else now
+    args = set((text or "").lower().split()[1:])
+    if args & {"день", "day", "today", "сегодня"}:
+        return now - (now + 3 * 3600) % 86400, "за сегодня (МСК)", True
+    if args & {"неделя", "week", "7д"}:
+        return now - 7 * 86400, "за 7 дней", True
+    return 0, "за всё время", "все" in args or "all" in args
 
 
 def on_stats(con, msg):
     if msg["from"]["id"] not in ADMIN_IDS:
         return
     q = lambda sql, *a: con.execute(sql, a).fetchall()
-    week = int(time.time()) - 7 * 86400
-    total = q("SELECT COUNT(*) c FROM users")[0]["c"]
-    subs = q("SELECT COUNT(*) c FROM users WHERE subscribed=1")[0]["c"]
-    new7 = q("SELECT COUNT(*) c FROM users WHERE first_seen>=?", week)[0]["c"]
-    by_src = q("""SELECT u.source, COUNT(*) c, SUM(u.subscribed) s, MAX(u.first_seen) last,
+    now = int(time.time())
+    since, title, full = stats_period(msg.get("text"), now)
+    by_src = q("""SELECT u.source, COUNT(*) c, COALESCE(SUM(u.subscribed),0) s, MAX(u.first_seen) last,
                   SUM(CASE WHEN m.joined_at IS NOT NULL OR (m.baseline=0 AND u.subscribed=1 AND m.inferred=1) THEN 1 ELSE 0 END) joined,
                   SUM(CASE WHEN m.baseline=1 THEN 1 ELSE 0 END) already,
-                  SUM(CASE WHEN m.baseline=0 OR m.joined_at IS NOT NULL THEN 1 ELSE 0 END) eligible
-                  FROM users u LEFT JOIN membership m ON u.id=m.user_id GROUP BY u.source ORDER BY c DESC""")
-    fresh = int(time.time()) - 14 * 86400          # метка без новых людей 14 дней — в архив одной строкой
-    full = "все" in (msg.get("text") or "")        # /stats все — показать всё списком
+                  SUM(CASE WHEN m.current=1 AND COALESCE(m.attempted_at,0)<=m.observed_at THEN 1 ELSE 0 END) current,
+                  SUM(CASE WHEN m.current=0 AND COALESCE(m.attempted_at,0)<=m.observed_at AND
+                    (m.joined_at IS NOT NULL OR (m.baseline=0 AND m.inferred=1)) THEN 1 ELSE 0 END) departed,
+                  SUM(CASE WHEN m.current IS NULL OR COALESCE(m.attempted_at,0)>m.observed_at THEN 1 ELSE 0 END) unknown
+                  FROM users u LEFT JOIN membership m ON u.id=m.user_id
+                  WHERE u.first_seen>=? GROUP BY u.source ORDER BY c DESC""", since)
+    sums = lambda key: sum(r[key] or 0 for r in by_src)
+    total, subs, joined = sums("c"), sums("s"), sums("joined")
+    fresh = now - 14 * 86400
     live = [r for r in by_src if full or (r["last"] or 0) >= fresh]
     dead = [r for r in by_src if r not in live]
-    by_prof = q("SELECT profession, COUNT(*) c FROM users WHERE profession IS NOT NULL "
-                "GROUP BY profession ORDER BY c DESC")
-    joined = sum(r["joined"] for r in by_src)
-    already = sum(r["already"] for r in by_src)
-    eligible = sum(r["eligible"] for r in by_src)
-    current = q("SELECT COUNT(*) FROM membership WHERE current=1 AND COALESCE(attempted_at,0)<=observed_at")[0][0]
-    left = q("SELECT COUNT(*) FROM membership WHERE current=0 AND COALESCE(attempted_at,0)<=observed_at AND (joined_at IS NOT NULL OR (baseline=0 AND inferred=1))")[0][0]
-    unknown = total - q("SELECT COUNT(*) FROM membership WHERE current IS NOT NULL AND COALESCE(attempted_at,0)<=observed_at")[0][0]
-    lines = ["📊 <b>Статистика бота</b>",
-             f"Всего: {total} · за 7 дней: {new7}", "",
-             "<b>👥 Подписки и конверсия</b>",
-             f"Подписок учтено всего: {subs} (в том числе новых подтверждено: {joined})",
-             f"Исторический учёт без подтверждения нового вступления: {subs-joined}",
-             f"Конверсия новых: {joined}/{total} ({pct(joined,total)})",
-             f"Вступили из известных неучастников: {joined}/{eligible} ({pct(joined,eligible)})",
-             f"Уже состояли при первом входе: {already} · вход неизвестен: {total-already-eligible}",
-             f"Сейчас в канале (последние проверки): {current} · вышли из новых: {left} · текущий статус неизвестен: {unknown}"]
+    lines = [f"📊 <b>Статистика бота — {title}</b>",
+             f"Пришли: {total}" + (f" · за 7 дней: {q('SELECT COUNT(*) FROM users WHERE first_seen>=?', now-7*86400)[0][0]}" if not since else ""),
+             "", "<b>👥 Подписки</b>",
+             f"Вступили{' из пришедших' if since else ''}: {joined} · конверсия: {pct(joined,total)}",
+             f"Всего учтено подписок: {subs}",
+             f"Уже были в канале: {sums('already')}",
+             f"Сейчас в канале: {sums('current')} · отписались: {sums('departed')} · не проверены: {sums('unknown')}"]
+    if since:
+        changes = q("""SELECT COUNT(DISTINCT CASE WHEN member=1 THEN user_id END),
+            COUNT(DISTINCT CASE WHEN member=0 THEN user_id END)
+            FROM membership_events WHERE ts>=?""", since)[0]
+        lines.insert(4, f"За период: вступили {changes[0]} · вышли {changes[1]}")
     for d in (3, 7):
-        k, n, uncertain = MB.retention(con, d)
-        lines.append(f"Удержание D{d} (без выхода): {k}/{n} ({pct(k,n)}) · неизвестно: {uncertain}")
-    lines += ["", "<b>Источники</b> (пришли / новые / конверсия · всего учтено)"]
-    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['joined']} / {pct(r['joined'],r['c'])} · всего {r['s'] or 0}"
+        k, n, uncertain = MB.retention(con, d, now=now, since=since)
+        lines.append(f"Остались через {d} дн.: {pct(k,n)}" + (f" ({k}/{n})" if n else "") + (f" · не проверены {uncertain}" if uncertain else ""))
+    lines += ["", "<b>Источники</b> (пришли / вступили / конверсия)"]
+    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['joined']} / {pct(r['joined'],r['c'])}"
+              + (f" · учтено {r['s']}" if r['s'] != r['joined'] else "")
               for r in live] or ["—"]
     if dead:
-        c, j = sum(r["c"] for r in dead), sum(r["joined"] for r in dead)
-        lines.append(f"• архив ({html.escape(', '.join(r['source'] or '—' for r in dead))}): "
-                     f"{c} / {j} / {pct(j,c)} · всего {sum(r['s'] or 0 for r in dead)} · /stats все")
-    lines += ["", "<b>💰 Воронка зарплаты</b> (людей, события; старые неполные)",
+        c, j, s = sum(r["c"] for r in dead), sum(r["joined"] for r in dead), sum(r["s"] for r in dead)
+        lines.append(f"• архив ({html.escape(', '.join(r['source'] or '—' for r in dead))}): {c} / {j} / {pct(j,c)}" + (f" · учтено {s}" if s != j else "") + " · /stats все")
+    lines += ["", "<b>💰 Воронка зарплаты</b>",
               funnel(con, [("profession","профессия"),("salary_region","район"),("salary_experience","опыт"),
-                           ("result","результат"),("salary_open","открыть"),("need_sub","нужна подписка"),("full","полный разбор")]),
-              "", "<b>🔎 Воронка подбора вакансий</b> (людей, события; старые неполные)",
+                           ("result","результат"),("salary_open","открыть"),("need_sub","нужна подписка"),("full","полный разбор")], since),
+              "", "<b>🔎 Воронка подбора вакансий</b>",
               funnel(con, [("pb_start","старт"),("pb_p","профессия"),("pb_w","место"),("pb_e","опыт"),
-                           ("pb_s","ставка"),("pb_g","график"),("podbor","подборка"),("sub_on","запрос рассылки"),("sub_ready","рассылка включена")])]
+                           ("pb_s","ставка"),("pb_g","график"),("podbor","подборка"),("sub_on","запрос рассылки"),("sub_ready","рассылка включена")], since)]
     lines += ["", "<b>Профессии</b>:"]
+    by_prof = q("SELECT profession, COUNT(*) c FROM users WHERE profession IS NOT NULL AND first_seen>=? "
+                "GROUP BY profession ORDER BY c DESC", since)
     lines += [f"• {T.PROFESSIONS.get(r['profession'], {}).get('name', r['profession'])}: {r['c']}"
               for r in by_prof] or ["—"]
-    posts = q("SELECT COUNT(*) c FROM posts WHERE closed=0")[0]["c"]
-    lines += ["", f"Вакансий в базе бота: {posts}", YM.stats_line(con), RM.stats_line(con), IV.stats_line(con)]
+    posts = q("SELECT COUNT(*) FROM posts WHERE closed=0")[0][0]
+    if since:
+        period_posts = q("SELECT COUNT(*) FROM posts WHERE date>=?", since)[0][0]
+        lines += ["", f"Вакансий опубликовано: {period_posts} · в базе: {posts}"]
+    else:
+        lines += ["", f"Вакансий в базе бота: {posts}"]
+    lines += [YM.stats_line(con, since), RM.stats_line(con, since), IV.stats_line(con, since)]
+    lines += ["", "/stats · /stats день · /stats неделя"]
     chunk = ""
     for line in lines:
         if chunk and len(chunk) + len(line) + 1 > 3900:
@@ -824,7 +840,7 @@ ADMIN_HELP = (
     "/empsubs — подписки работодателей\n\n"
     "🤝 <b>Позови друзей</b> (тест)\n"
     "/priglas_help — команды приглашений: экран, анонс, демо, выплата, /ref\n\n"
-    "📊 /stats — статистика бота (старые метки — в архиве; /stats все — полный список)\n"
+    "📊 /stats — статистика · /stats день · /stats неделя · /stats все\n"
     "❓ /help — этот список"
 )
 

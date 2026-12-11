@@ -122,7 +122,16 @@ def callback(con, uid, chat_id, mid, data):
             pass
 
 
-def stats_line(con):
+def stats_line(con, since=0):
+    if since:
+        n = con.execute("SELECT COUNT(DISTINCT user_id) FROM events WHERE type='remind' AND ts>=?", (since,)).fetchone()[0]
+        back = con.execute("""SELECT COUNT(DISTINCT r.user_id) FROM events r
+            WHERE r.type='remind' AND r.ts>=? AND EXISTS(SELECT 1 FROM events e
+            WHERE e.user_id=r.user_id AND e.type='subscribed' AND e.ts>=r.ts)""", (since,)).fetchone()[0]
+        opted = con.execute("SELECT COUNT(DISTINCT user_id) FROM events WHERE type='remind_off' AND ts>=?", (since,)).fetchone()[0]
+        already = con.execute("SELECT COUNT(*) FROM remind WHERE status='subscribed' AND ts>=?", (since,)).fetchone()[0]
+        return f"Напоминания: отправлено {n} → подписались {back} · уже были в канале {already} · отказались {opted}"
+
     r = {row["status"]: row["c"] for row in con.execute("SELECT status, COUNT(*) c FROM remind GROUP BY status")}
     back = con.execute("SELECT COUNT(*) c FROM users u JOIN remind r ON r.user_id=u.id "
                        "WHERE r.status='sent' AND u.subscribed=1").fetchone()["c"]

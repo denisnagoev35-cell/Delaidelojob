@@ -167,8 +167,40 @@ class MembershipTest(unittest.TestCase):
             bot.on_stats(self.db,{"from":{"id":99},"chat":{"id":99},"text":"/stats"})
         self.assertEqual(send.call_count,1)
         summary=send.call_args.args[1]
-        for section in ("Подписки и конверсия","Источники","Удержание D3","Удержание D7","Воронка зарплаты","Воронка подбора","Профессии","Вакансий","Метрика","Напоминания","Приглашения"):
+        for section in ("Подписки","Источники","Остались через 3 дн.","Остались через 7 дн.","Воронка зарплаты","Воронка подбора","Профессии","Вакансий","Метрика","Напоминания","Приглашения"):
             self.assertIn(section,summary)
+
+    def test_stats_daily_weekly_filters(self):
+        now = 1_800_000_000
+        today, _, _ = bot.stats_period("/stats день", now)
+        week, _, _ = bot.stats_period("/stats неделя", now)
+        self.assertEqual(week,now-7*86400)
+        self.assertEqual((today+3*3600)%86400,0)
+        for uid, ts, src in ((2,today,"today_src"),(3,today-1,"week_src"),(4,week-1,"old_src")):
+            self.db.execute("INSERT INTO users(id,source,first_seen,last_seen) VALUES(?,?,?,?)",(uid,src,ts,ts))
+            self.db.execute("INSERT INTO events VALUES(?,?,?,?)",(ts,uid,"result","cook"))
+        for cmd, present, absent, count in (
+             ("/stats день",["today_src"],["week_src","old_src"],1),
+             ("/stats неделя",["today_src","week_src"],["old_src"],2)):
+            with patch.object(bot,"ADMIN_IDS",{99}), patch.object(bot.time,"time",return_value=now), patch.object(bot,"send") as send:
+                bot.on_stats(self.db,{"from":{"id":99},"chat":{"id":99},"text":cmd})
+            out=send.call_args.args[1]
+            self.assertIn(f"Пришли: {count}",out)
+            self.assertIn(f"результат {count}",out)
+            for src in present:
+                self.assertIn(src,out)
+            for src in absent:
+                self.assertNotIn(src,out)
+
+    def test_period_sections_use_dates(self):
+        now=1_800_000_000
+        since=now-86400
+        self.db.execute("INSERT INTO ym_queue(cid,target,ts) VALUES('old','tg_start',?),('new','tg_start',?)",(since-1,since))
+        self.db.execute("INSERT INTO events VALUES(?,?,?,?)",(since,1,"remind","cook"))
+        self.db.execute("INSERT INTO inv_links(owner,created) VALUES(1,?),(1,?)",(since-1,since))
+        self.assertIn("запуски 1",bot.YM.stats_line(self.db,since))
+        self.assertIn("отправлено 1",bot.RM.stats_line(self.db,since))
+        self.assertIn("ссылок 1",bot.IV.stats_line(self.db,since))
 
     def test_legacy_migration(self):
         with tempfile.TemporaryDirectory() as td:

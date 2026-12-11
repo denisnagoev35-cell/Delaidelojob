@@ -82,10 +82,93 @@ class MembershipTest(unittest.TestCase):
             self.assertEqual(send.call_count,1)
         self.assertIsNone(self.db.execute("SELECT paused_at FROM subs").fetchone()[0])
 
+    def callback(self, data, message=""):
+        return {"id":"callback","from":{"id":1},"data":data,
+                "message":{"chat":{"id":1},"message_id":5,"text":message}}
+
+    def cm(self, old="left", new="member", ts=30):
+        return {"chat":{"username":bot.channel_username()},
+                "old_chat_member":{"status":old},
+                "new_chat_member":{"status":new,"user":{"id":1}},
+                "date":ts}
+
+    def test_full_flow_without_confirmation(self):
+        M.observe(self.db,1,False,10,initial=True)
+        with patch.object(bot,"_answer"), patch.object(bot,"send") as send, patch.object(bot,"full_text",return_value="FULL"), patch.object(bot,"is_subscribed",return_value=False):
+            bot.on_callback(self.db,self.callback("f:cook"))
+            self.assertEqual(send.call_count,1)
+            self.assertNotIn("f:cook",str(send.call_args))
+            self.assertNotIn("Я подписался",str(send.call_args))
+            bot.membership_update(self.db,self.cm(ts=2_000_000_000))
+            bot.membership_update(self.db,self.cm(ts=2_000_000_000))
+            self.assertEqual(sum(c.args[1]=="FULL" for c in send.call_args_list),1)
+
+    def test_existing_member_immediate_access(self):
+        with patch.object(bot,"_answer"), patch.object(bot,"send") as send, patch.object(bot,"full_text",return_value="FULL"), patch.object(bot,"is_subscribed",return_value=True):
+            bot.on_callback(self.db,self.callback("f:cook"))
+            self.assertEqual(send.call_args.args[1],"FULL")
+            self.assertFalse(self.db.execute("SELECT * FROM pending_full").fetchall())
+
+    def test_mail_flow_without_confirmation(self):
+        M.observe(self.db,1,False,10,initial=True)
+        bot.pb_set(self.db,1,{"done":True,"prof":"cook","place":"any","exp":"none","salary":0,"schedule":"any"})
+        with patch.object(bot,"ADMIN_IDS",set()), patch.object(bot,"pb_show"), patch.object(bot,"send") as send, patch.object(bot,"is_subscribed",return_value=False):
+            bot.sub_callback(self.db,1,1,5,"sb:on")
+            self.assertIsNotNone(self.db.execute("SELECT paused_at FROM subs").fetchone()[0])
+            self.assertNotIn("sb:back",str(send.call_args))
+            bot.membership_update(self.db,self.cm(ts=2_000_000_000))
+            count=send.call_count
+            bot.membership_update(self.db,self.cm(ts=2_000_000_000))
+            self.assertEqual(send.call_count,count)
+            self.assertIsNone(self.db.execute("SELECT paused_at FROM subs").fetchone()[0])
+
+    def test_retry_after_temporary_delivery_failure(self):
+        self.db.execute("INSERT INTO pending_full VALUES(1,1,'cook')")
+        self.db.execute("INSERT INTO subs(user_id,query,active,paused_at) VALUES(1,'{}',1,42)")
+        with patch.object(bot,"full_text",return_value="FULL"), patch.object(bot,"send",side_effect=[bot.TgError("timeout"),bot.TgError("timeout")]):
+            with self.assertRaises(bot.TgError):
+                bot.complete_pending(self.db,1)
+        self.assertTrue(self.db.execute("SELECT * FROM pending_full").fetchone())
+        self.assertIsNotNone(self.db.execute("SELECT paused_at FROM subs").fetchone()[0])
+        with patch.object(bot,"full_text",return_value="FULL"), patch.object(bot,"send") as send:
+            bot.complete_pending(self.db,1)
+            bot.complete_pending(self.db,1)
+            self.assertEqual(send.call_count,2)
+
+    def test_no_event_poll_fallback(self):
+        M.observe(self.db,1,False,10,initial=True)
+        self.db.execute("INSERT INTO pending_full VALUES(1,1,'cook')")
+        with patch.object(bot,"_next_membership",0), patch.object(bot,"is_subscribed",return_value=True), patch.object(bot,"full_text",return_value="FULL"), patch.object(bot,"send") as send:
+            bot.membership_tick(self.db)
+            self.assertEqual(send.call_args.args[1],"FULL")
+
+    def test_no_resume_after_user_optout(self):
+        self.db.execute("INSERT INTO subs(user_id,query,active,paused_at) VALUES(1,'{}',0,42)")
+        with patch.object(bot,"send") as send:
+            bot.membership_update(self.db,self.cm())
+            self.assertFalse(send.called)
+
+    def test_legacy_pending_migration_only_latest_unserved(self):
+        self.db.execute("DELETE FROM state WHERE key='membership_pending_migration_v2'")
+        self.db.execute("INSERT INTO users(id,source,first_seen,last_seen) VALUES(2,'ad',10,10)")
+        self.db.execute("INSERT INTO events VALUES(20,1,'need_sub','cook')")
+        self.db.execute("INSERT INTO events VALUES(20,2,'need_sub','cook')")
+        self.db.execute("INSERT INTO events VALUES(20,2,'full','cook')")
+        M.migrate(self.db)
+        M.migrate(self.db)
+        self.assertEqual([r[0] for r in self.db.execute("SELECT user_id FROM pending_full")],[1])
+
+    def test_reminder_no_confirmation(self):
+        self.assertNotIn("f:cook",str(bot.RM.markup("cook")))
+        self.assertIn("rm:off",str(bot.RM.markup("cook")))
+
     def test_stats_sections(self):
         with patch.object(bot,"ADMIN_IDS",{99}), patch.object(bot,"send") as send:
             bot.on_stats(self.db,{"from":{"id":99},"chat":{"id":99},"text":"/stats"})
-        self.assertTrue(send.called)
+        self.assertEqual(send.call_count,1)
+        summary=send.call_args.args[1]
+        for section in ("Подписки и конверсия","Источники","Удержание D3","Удержание D7","Воронка зарплаты","Воронка подбора","Профессии","Вакансий","Метрика","Напоминания","Приглашения"):
+            self.assertIn(section,summary)
 
     def test_legacy_migration(self):
         with tempfile.TemporaryDirectory() as td:

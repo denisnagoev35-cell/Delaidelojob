@@ -196,6 +196,7 @@ def db_connect(path=None):
     con.executescript(PO.SCHEMA)
     con.executescript(IV.SCHEMA)
     con.executescript(MB.SCHEMA)
+    MB.migrate(con)
     con.commit()
     return con
 
@@ -208,7 +209,7 @@ def touch_user(con, uid, source=None):
                     (uid, source or "direct", now, now))
     else:
         # источник запоминаем по первому заходу, чтобы не перебивать статистику
-        if source and row["source"] == "direct":
+        if source and row["source"] == "direct" and not con.execute("SELECT 1 FROM membership WHERE user_id=? AND baseline_at IS NOT NULL", (uid,)).fetchone():
             con.execute("UPDATE users SET source=? WHERE id=?", (source, uid))
         con.execute("UPDATE users SET last_seen=? WHERE id=?", (now, uid))
     con.commit()
@@ -328,9 +329,9 @@ def is_subscribed(uid):
 
 
 def member(con, uid, max_age=1800, initial=False):
-    r = con.execute("SELECT current, observed_at FROM membership WHERE user_id=?", (uid,)).fetchone()
+    r = con.execute("SELECT current, observed_at, attempted_at FROM membership WHERE user_id=?", (uid,)).fetchone()
     now = int(time.time())
-    if not initial and r and r["observed_at"] and now - r["observed_at"] < max_age:
+    if not initial and r and r["observed_at"] and now - r["observed_at"] < max_age and (r["attempted_at"] or 0) <= r["observed_at"]:
         return bool(r["current"])
     ok = is_subscribed(uid)
     con.execute("INSERT INTO membership(user_id,attempted_at) SELECT id,? FROM users WHERE id=? ON CONFLICT(user_id) DO UPDATE SET attempted_at=excluded.attempted_at", (now, uid))
@@ -342,17 +343,22 @@ def member(con, uid, max_age=1800, initial=False):
 
 def complete_pending(con, uid):
     pending = con.execute("SELECT * FROM pending_full WHERE user_id=?", (uid,)).fetchone()
+    failure = None
     if pending:
-        send(pending["chat_id"], full_text(con, pending["profession"]), final_kb(uid))
-        con.execute("DELETE FROM pending_full WHERE user_id=?", (uid,))
-        con.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"full_auto:{uid}", pending["profession"]))
-        con.commit()
-        event(con, uid, "full", pending["profession"])
+        try:
+            send(pending["chat_id"], full_text(con, pending["profession"]), final_kb(uid))
+        except TgError as exc:
+            failure = exc
+        else:
+            con.execute("DELETE FROM pending_full WHERE user_id=?", (uid,))
+            con.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (f"full_auto:{uid}", pending["profession"]))
+            con.commit()
+            event(con, uid, "full", pending["profession"])
     sub = con.execute("SELECT * FROM subs WHERE user_id=? AND active=1 AND paused_at IS NOT NULL", (uid,)).fetchone()
     if sub:
-        if not resume_sub(con, uid):
-            send(uid, "✅ Рассылка снова работает. Пришлю, как выйдут вакансии под твой запрос.", sub_kb())
-        event(con, uid, "sub_ready")
+        resume_sub(con, uid, confirm=True)
+    if failure is not None:
+        raise failure
 
 
 def membership_update(con, cm):
@@ -370,7 +376,8 @@ def membership_update(con, cm):
         return
     if MB.observe(con, uid, state, cm.get("date"), previous=old):
         YM.on_subscribed(con, uid)
-    if state and member(con, uid, 0) is True:
+    latest = con.execute("SELECT current, observed_at FROM membership WHERE user_id=?", (uid,)).fetchone()
+    if state and latest and latest["current"] == 1:
         complete_pending(con, uid)
 
 
@@ -381,14 +388,20 @@ def membership_tick(con):
     if time.time() < _next_membership:
         return
     _next_membership = time.time() + 60
-    rows = con.execute("""SELECT u.id FROM users u LEFT JOIN membership m ON m.user_id=u.id
-        ORDER BY COALESCE(m.attempted_at,0), CASE WHEN EXISTS(SELECT 1 FROM pending_full p WHERE p.user_id=u.id)
-          OR EXISTS(SELECT 1 FROM subs s WHERE s.user_id=u.id AND s.active=1 AND s.paused_at IS NOT NULL)
-          THEN 0 ELSE 1 END LIMIT 10""").fetchall()
-    for r in rows:
-        uid = r["id"]
-        if member(con, uid, 0) is True:
-            complete_pending(con, uid)
+    pending = """(EXISTS(SELECT 1 FROM pending_full p WHERE p.user_id=u.id)
+                 OR EXISTS(SELECT 1 FROM subs s WHERE s.user_id=u.id AND s.active=1 AND s.paused_at IS NOT NULL))"""
+    for condition, count in ((pending, 20), ("NOT " + pending, 10)):
+        rows = con.execute(f"""SELECT u.id FROM users u LEFT JOIN membership m ON m.user_id=u.id
+            WHERE {condition} ORDER BY COALESCE(m.attempted_at,0), u.id LIMIT ?""", (count,)).fetchall()
+        for r in rows:
+            uid = r["id"]
+            try:
+                if member(con, uid, 0) is True:
+                    complete_pending(con, uid)
+            except TgError as e:
+                log.warning("pending membership %s: %s", uid, e)
+
+
 
 
 # Вход в подборку для обычного пользователя — кнопкой, без команд.
@@ -564,27 +577,28 @@ def on_stats(con, msg):
     joined = sum(r["joined"] for r in by_src)
     already = sum(r["already"] for r in by_src)
     eligible = sum(r["eligible"] for r in by_src)
-    current = q("SELECT COUNT(*) FROM membership WHERE current=1")[0][0]
-    left = q("SELECT COUNT(*) FROM membership WHERE current=0 AND (joined_at IS NOT NULL OR inferred=1)")[0][0]
-    unknown = total - q("SELECT COUNT(*) FROM membership WHERE current IS NOT NULL")[0][0]
+    current = q("SELECT COUNT(*) FROM membership WHERE current=1 AND COALESCE(attempted_at,0)<=observed_at")[0][0]
+    left = q("SELECT COUNT(*) FROM membership WHERE current=0 AND COALESCE(attempted_at,0)<=observed_at AND (joined_at IS NOT NULL OR (baseline=0 AND inferred=1))")[0][0]
+    unknown = total - q("SELECT COUNT(*) FROM membership WHERE current IS NOT NULL AND COALESCE(attempted_at,0)<=observed_at")[0][0]
     lines = ["📊 <b>Статистика бота</b>",
-             f"Всего: {total} · за 7 дней: {new7}",
-             f"Исторический счётчик подписок (вкл. новые): {subs}", "",
-             "<b>👥 Подписки</b> (новый учёт)",
-             f"Новые вступления: {joined} · уже состояли: {already}",
-             f"В канале по последней проверке: {current} · вышли из новых: {left} · статус неизвестен: {unknown}",
-             f"Конверсия общая: {joined}/{total} ({pct(joined,total)})",
-             f"Среди известных неучастников: {joined}/{eligible} ({pct(joined,eligible)}) · вход неизвестен: {total-already-eligible}"]
+             f"Всего: {total} · за 7 дней: {new7}", "",
+             "<b>👥 Подписки и конверсия</b>",
+             f"Подписок учтено всего: {subs} (в том числе новых подтверждено: {joined})",
+             f"Исторический учёт без подтверждения нового вступления: {subs-joined}",
+             f"Конверсия новых: {joined}/{total} ({pct(joined,total)})",
+             f"Вступили из известных неучастников: {joined}/{eligible} ({pct(joined,eligible)})",
+             f"Уже состояли при первом входе: {already} · вход неизвестен: {total-already-eligible}",
+             f"Сейчас в канале (последние проверки): {current} · вышли из новых: {left} · текущий статус неизвестен: {unknown}"]
     for d in (3, 7):
         k, n, uncertain = MB.retention(con, d)
         lines.append(f"Удержание D{d} (без выхода): {k}/{n} ({pct(k,n)}) · неизвестно: {uncertain}")
-    lines += ["", "<b>Источники</b> (пришли / новые вступления / конверсия; ист. счётчик)"]
-    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['joined']} / {pct(r['joined'],r['c'])} · ист. {r['s'] or 0}"
+    lines += ["", "<b>Источники</b> (пришли / новые / конверсия · всего учтено)"]
+    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['joined']} / {pct(r['joined'],r['c'])} · всего {r['s'] or 0}"
               for r in live] or ["—"]
     if dead:
         c, j = sum(r["c"] for r in dead), sum(r["joined"] for r in dead)
         lines.append(f"• архив ({html.escape(', '.join(r['source'] or '—' for r in dead))}): "
-                     f"{c} / {j} / {pct(j,c)} · ист. {sum(r['s'] or 0 for r in dead)} · /stats все")
+                     f"{c} / {j} / {pct(j,c)} · всего {sum(r['s'] or 0 for r in dead)} · /stats все")
     lines += ["", "<b>💰 Воронка зарплаты</b> (людей, события; старые неполные)",
               funnel(con, [("profession","профессия"),("salary_region","район"),("salary_experience","опыт"),
                            ("result","результат"),("salary_open","открыть"),("need_sub","нужна подписка"),("full","полный разбор")]),
@@ -598,7 +612,7 @@ def on_stats(con, msg):
     lines += ["", f"Вакансий в базе бота: {posts}", YM.stats_line(con), RM.stats_line(con), IV.stats_line(con)]
     chunk = ""
     for line in lines:
-        if chunk and len(chunk) + len(line) > 3500:
+        if chunk and len(chunk) + len(line) + 1 > 3900:
             send(msg["chat"]["id"], chunk)
             chunk = ""
         chunk += ("\n" if chunk else "") + line
@@ -696,11 +710,13 @@ def on_callback(con, cq):
         event(con, uid, "salary_open", prof)
         if member(con, uid, 0) is True:
             pending = con.execute("SELECT * FROM pending_full WHERE user_id=?", (uid,)).fetchone()
-            if pending:
+            if pending and pending["profession"] == prof:
                 complete_pending(con, uid)
             elif not ((msg.get("text") or "").startswith(("🔒", "👋")) and
                       con.execute("SELECT 1 FROM state WHERE key=? AND value=?", (f"full_auto:{uid}", prof)).fetchone()):
                 send(chat_id, full_text(con, prof), final_kb(uid))
+                con.execute("DELETE FROM pending_full WHERE user_id=?", (uid,))
+                con.commit()
                 event(con, uid, "full", prof)
         else:
             con.execute("INSERT INTO pending_full VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET chat_id=excluded.chat_id, profession=excluded.profession", (uid, chat_id, prof))
@@ -710,8 +726,7 @@ def on_callback(con, cq):
                 answer_text = T.NOT_SUBSCRIBED_YET
             else:
                 send(chat_id, T.NEED_SUB,
-                     kb([[("📢 Подписаться на канал", CHANNEL_INVITE)],
-                         [("✅ Я подписался", f"f:{prof}")]]))
+                     kb([[("📢 Подписаться на канал", CHANNEL_INVITE)]]))
     if not answered:
         _answer(cq["id"], answer_text)
 
@@ -1238,7 +1253,7 @@ def sub_callback(con, uid, chat_id, mid, data):
             con.execute("UPDATE subs SET paused_at=? WHERE user_id=?", (int(time.time()), uid))
             con.commit()
             send(chat_id, "☝️ Рассылка работает для подписчиков канала — подпишись, и она включится.",
-                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("✅ Я подписался", "sb:back")]]))
+                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)]]))
         else:
             event(con, uid, "sub_ready")
     elif data == "sb:off":
@@ -1263,8 +1278,8 @@ def sub_callback(con, uid, chat_id, mid, data):
         if member(con, uid, 0) is True:
             complete_pending(con, uid)
         else:
-            send(chat_id, "Пока не вижу тебя в канале. Подпишись и нажми ещё раз 👇",
-                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("✅ Я вернулся", "sb:back")]]))
+            send(chat_id, "Пока не вижу тебя в канале. Подпишись — рассылка включится автоматически 👇",
+                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)]]))
     elif data == "sb:keep":
         con.execute("UPDATE subs SET ping_at=NULL WHERE user_id=?", (uid,))
         con.commit()
@@ -1340,17 +1355,23 @@ def pause_sub(con, sub):
     event(con, uid, "sub_pause")
     try:
         send(uid, PAUSE_TEXT, kb([[("📢 Вернуться в канал", CHANNEL_INVITE)],
-                                  [("✅ Я вернулся", "sb:back"), ("🔕 Выключить", "sb:off")]]))
+                                  [("🔕 Выключить", "sb:off")]]))
     except TgError as e:
         log.warning("pause %s: %s", uid, e)
 
 
-def resume_sub(con, uid):
-    if not con.execute("UPDATE subs SET paused_at=NULL WHERE user_id=? AND active=1 AND paused_at IS NOT NULL", (uid,)).rowcount:
+def resume_sub(con, uid, confirm=False):
+    sub = con.execute("SELECT active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
+    if not sub or not sub["active"] or sub["paused_at"] is None:
         return 0
+    n = send_digest(con, uid, force=True)
+    if not n and confirm:
+        send(uid, "✅ Рассылка снова работает. Пришлю, как выйдут вакансии под твой запрос.", sub_kb())
+    con.execute("UPDATE subs SET paused_at=NULL WHERE user_id=?", (uid,))
     con.commit()
     event(con, uid, "sub_resume")
-    return send_digest(con, uid, force=True)
+    event(con, uid, "sub_ready")
+    return n
 
 
 def send_digest(con, uid, force=False):

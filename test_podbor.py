@@ -106,6 +106,9 @@ class SearchTest(unittest.TestCase):
         self.store_multi()
         self.q=dict(self.q,prof="waiter",salary=3000)
         self.prepare_queue([1])
+        with patch.object(bot,"podbor_allowed",return_value=True),patch.object(bot,"deliver") as deliver:
+            bot.notify_subscribers(self.db,1)
+            self.assertEqual(deliver.call_args.args[2]["sal_min"],3500)
         with patch.object(bot,"send") as send:
             self.assertEqual(bot.send_digest(self.db,1,force=True),1)
             self.assertIn("3 500 ₽/смена",send.call_args.args[1])
@@ -113,7 +116,7 @@ class SearchTest(unittest.TestCase):
             self.assertNotIn("4 500",send.call_args.args[1])
         with patch.object(bot,"podbor_allowed",return_value=True),patch.object(bot,"deliver") as deliver:
             bot.notify_subscribers(self.db,1)
-            self.assertEqual(deliver.call_args.args[2]["sal_min"],3500)
+            deliver.assert_not_called()
 
     def test_single_role_heading_recovers_bare_amount_without_override_manual(self):
         body="🍸 Бармен в баре — 4 500 +% с выручки\n📍 м. Пушкинская"

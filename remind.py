@@ -200,6 +200,11 @@ def due(con, now=None):
     return out
 
 
+def recover(con):
+    con.execute("UPDATE remind SET status='uncertain' WHERE status='sending'")
+    con.commit()
+
+
 def tick(con):
     global _next
     if not enabled() or time.time() < _next:
@@ -219,12 +224,20 @@ def tick(con):
         kind = scenario(con, u)
         if not kind:
             continue
+        body,keyboard=text(con,u,kind),markup(kind=kind)
+        _mark(con,uid,"sending")
         try:
-            B.send(uid, text(con, u, kind), markup(kind=kind))
+            B.send(uid,body,keyboard)
+        except B.TgUncertain as e:
+            log.warning("reminder confirmation lost for %s: %s",uid,e)
+            _mark(con,uid,"uncertain")
+            continue
         except B.TgError as e:
             if any(w in str(e) for w in ("blocked","deactivated","chat not found")):
                 _mark(con, uid, "blocked")
             else:
+                con.execute("DELETE FROM remind WHERE user_id=? AND status='sending'",(uid,))
+                con.commit()
                 log.warning("remind %s: %s", uid, e)
             continue
         if kind == "salary_join":

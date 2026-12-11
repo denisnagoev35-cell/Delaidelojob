@@ -212,9 +212,10 @@ class SearchTest(unittest.TestCase):
         raw=self.store_post(1,"👨‍🍳 Повар — 6 000 ₽ за выход\n📍 МЦД Немчиновка, ул. 1-я Запрудная, 13А\n⏰ 6/1\n👤 Опыт обязателен",["cook"],city="Москва")
         q=dict(self.q,prof="cook",exp="1to3",schedule="any")
         r=PB.for_query(raw,q)
-        self.assertEqual(PB.row_cities(r),[])
+        self.assertEqual(PB.row_cities(r),["Немчиновка"])
         self.assertIn("Немчиновка",PB.place_str(r))
-        self.assertIn("город нужно уточнить",PB.compare(r,q))
+        self.assertIn("не Москва",PB.compare(r,q))
+        self.assertEqual(PB.compare(r,dict(q,place="Немчиновка")),[])
         raw2=self.store_post(2,"💨 Кальянный мастер — от 160 000 ₽ в месяц + чаевые\n📍 «Cactus J»\n⏰ Сменный график\n👤 Опыт от 2 лет",["kalyan"],city="Москва")
         r2=PB.for_query(raw2,dict(q,prof="kalyan"))
         self.assertFalse(PB.row_cities(r2))
@@ -272,6 +273,53 @@ class SearchTest(unittest.TestCase):
         self.assertFalse(near)
         fields,_=PB.parse_post(body,["#официант"],bot.PROF_TAGS,use_gpt=False)
         self.assertEqual(set(fields["profs"]),{"bar","waiter"})
+
+    def test_station_directory_moscow_and_oblast(self):
+        import station_places as S
+        for name, city in (("Отрадное","Москва"),("Народного Ополчения","Москва"),("МЦК Зорге","Москва"),
+                           ("МЦД-1 Немчиновка","Немчиновка"),("МЦД D2 Павшино","Красногорск"),
+                           ("D3 Сходня","Химки"),("МЦД-4 Железнодорожная","Балашиха"),
+                           ("м. Мякинино","Красногорск"),("м.Отрадное","Москва"),("МЦД Битца","Битца"),
+                           ("МЦД Крекшино","Москва"),("МЦД Есенинская","Московская область"),("станция МЦД-1 Немчиновка","Немчиновка")):
+            text=name if S.scan(name)[3] else "м. "+name
+            with self.subTest(name=name):
+                self.assertEqual(PB._location(["📍 "+text])[0],[city])
+        self.assertEqual(PB.canon_city("Немчиновка"),"Немчиновка")
+        self.assertEqual(PB.canon_city("Нахабино"),"Нахабино")
+        self.assertGreater(len(S.DIRECTORY),330)
+
+    def test_boundary_and_unknown_station_are_not_exact(self):
+        for name in ("м. Котельники","метро Новокосино","МЦД Пенягино","МЦД Сколково","МЦД Новоподрезково","м. Неизвестная"):
+            with self.subTest(name=name):
+                self.assertEqual(PB._location(["📍 "+name])[0],[])
+        self.assertEqual(PB._location(["📍 г. Котельники, метро Котельники"])[0],["Котельники"])
+        self.assertEqual(PB._location(["📍 Москва, м. Котельники"])[0],["Москва"])
+        self.assertEqual(PB._location(["📍 м. Таганская, Немчиновка"])[0],[])
+        self.assertEqual(PB._location(["📍 м. Ховрино, Химки, ул. Ленина, 1"])[0],["Химки"])
+
+    def test_station_legacy_and_gpt_city_correction(self):
+        body="🍸 Бармен — 5 000 ₽ за смену\n📍 МЦД-2 Павшино\n⏰ 2/2\n👤 Без опыта"
+        raw=self.store_post(1,body,["bar"],city="Москва",lo=5000,schedule="2/2",exp=1)
+        q=dict(self.q,place="Красногорск")
+        projected=PB.for_query(raw,q)
+        self.assertEqual(PB.compare(projected,q),[])
+        self.assertIn("не Москва",PB.compare(projected,self.q))
+        with patch.object(PB,"gpt_parse",return_value={"kind":"vacancy","profession":"bar","city":"Москва","metro":"Павшино","salary_min":5000,"salary_unit":"shift"}):
+            fields,_=PB.parse_post(body,["#бармен"],bot.PROF_TAGS)
+        self.assertEqual(fields["city"],"Красногорск")
+        self.assertEqual(PB.from_gpt({"metro":"Немчиновка"},bot.PROF_TAGS)["city"],"Немчиновка")
+
+    def test_moscow_mailing_rejects_suburban_station_even_if_old_city_was_moscow(self):
+        body="🍸 Бармен — 5 000 ₽ за смену\n📍 МЦД Павшино\n⏰ 2/2\n👤 Без опыта"
+        self.store_post(1,body,["bar"],city="Москва",lo=5000,schedule="2/2",exp=1)
+        self.prepare_queue([1])
+        with patch.object(bot,"podbor_allowed",return_value=True),patch.object(bot,"deliver") as deliver:
+            bot.notify_subscribers(self.db,1)
+            self.assertFalse(deliver.called)
+        with patch.object(bot,"send") as send:
+            self.assertEqual(bot.send_digest(self.db,1,force=True),0)
+            self.assertFalse(send.called)
+        self.assertEqual(len(PB.match(self.db,dict(self.q,place="Красногорск"))[0]),1)
 
     def prepare_queue(self, ids):
         self.db.execute("INSERT INTO subs(user_id,query,active,created) VALUES(1,?,1,?)",(json.dumps(self.q),self.now))

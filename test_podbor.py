@@ -130,7 +130,148 @@ class SearchTest(unittest.TestCase):
         self.assertFalse(PB.structured_offers("Бармен — 20:00–05:00\nМосква"))
         self.assertFalse(PB.structured_offers("Бармен — 200% чай"))
         self.assertFalse(PB.structured_offers("Ищем бармена, 4500 без валюты"))
-        self.assertFalse(PB.structured_offers("Бармен и официант — 4 500 ₽"))
+        self.assertEqual({x["prof"] for x in PB.structured_offers("Бармен и официант — 4 500 ₽")},{"bar","waiter"})
+
+    def store_post(self, mid, body, profs, *, city=None, lo=None, schedule=None, exp=None, date=None):
+        date=self.now if date is None else date
+        self.db.execute("INSERT INTO posts(message_id,date,text,tags,closed) VALUES(?,?,?,?,0)",(mid,date,body,""))
+        PB.store(self.db,mid,date,body,{"prof":profs[0],"profs":profs,"cities":[city] if city else [],"sal_min":lo,
+                    "sal_max":lo,"unit":"shift" if lo else None,"schedule":schedule,"noexp":exp,
+                    "title":"Вакансия","kind":"vacancy"},"rules")
+        return self.db.execute("SELECT v.*,p.text FROM vac v JOIN posts p USING(message_id) WHERE message_id=?",(mid,)).fetchone()
+
+    def test_common_address_screenshot_for_both_roles(self):
+        body=("#бармен #официант\n🍸 Бармен — 4 000 ₽ за смену + 2% с барной кассы\n"
+              "🍽 Официант — 2 000 ₽ за смену + 5% с бара + 5% с кухни + чай\n"
+              "📍 «Мята лаунж» · г. Москва, ул. Адмирала Лазарева, 2\n⭐ Высокий доход")
+        raw=self.store_post(1,body,["bar","waiter"])
+        bar=PB.for_query(raw,dict(self.q,prof="bar"))
+        waiter=PB.for_query(raw,dict(self.q,prof="waiter"))
+        self.assertEqual((bar["sal_min"],waiter["sal_min"]),(4000,2000))
+        for offer in (bar,waiter):
+            self.assertEqual(PB.row_cities(offer),["Москва"])
+            self.assertIn("Адмирала Лазарева",PB.place_str(offer))
+            self.assertNotIn("место не указано",PB.compare(offer,dict(self.q,prof=offer["prof"])))
+        self.assertNotIn("чаевые",PB.salary_str(bar))
+        self.assertIn("чаевые",PB.salary_str(waiter))
+
+    def test_shared_hybrid_roles_and_minimum_experience(self):
+        body=("🍸 Бармен-официант — 6 000 ₽ + чай\n📍 «Мята Lounge» · м. Водный стадион, Адмирала Макарова, 6\n"
+              "⏰ 2/2\n👤 Опыт от 6 месяцев")
+        raw=self.store_post(1,body,["bar","waiter"])
+        for prof in ("bar","waiter"):
+            q=dict(self.q,prof=prof,exp="lt1")
+            r=PB.for_query(raw,q)
+            self.assertEqual((r["sal_min"],r["metro"],r["min_exp_months"]),(6000,"Водный стадион",6))
+            self.assertIn("нужен опыт от 6 мес.",PB.compare(r,q))
+            self.assertEqual(PB.compare(r,dict(q,exp="1to3")),[])
+
+    def test_unknown_role_does_not_break_shared_address(self):
+        body=("🍽 Официант — 5 000 ₽ смена\n🍸 Бармен — 5 000 ₽ смена\n💼 Гардеробщик — 2 000 ₽ смена\n"
+              "📍 м. Кропоткинская\n⭐ Разовая смена\n"
+              "Официант · ⏰ 15:00–20:00\n👤 Без опыта\nБармен · ⏰ 15:00–20:00\n👤 Опыт от 1 года\n"
+              "Гардеробщик · ⏰ 15:00–20:00\n👤 Без опыта")
+        raw=self.store_post(1,body,["bar","waiter"])
+        bar=PB.for_query(raw,dict(self.q,prof="bar"))
+        waiter=PB.for_query(raw,dict(self.q,prof="waiter"))
+        self.assertEqual(bar["metro"],"Кропоткинская")
+        self.assertEqual(waiter["metro"],"Кропоткинская")
+        self.assertEqual(bar["min_exp_months"],12)
+        self.assertEqual(waiter["noexp"],1)
+        self.assertEqual(bar["schedule_options"],["parttime"])
+
+    def test_explicit_multiple_schedules_and_no_experience_forms(self):
+        body=("🍽 Официант — 3 000 ₽\n📍 «ULLU» · м. Раменки, Мичуринский проспект 22/1\n"
+              "⏰ 3/2, 3/1, 5/2 · 11:00–23:00\n👤 Опыт работы от года")
+        raw=self.store_post(1,body,["waiter"])
+        q=dict(self.q,prof="waiter",exp="1to3",salary=3000,schedule="52")
+        r=PB.for_query(raw,q)
+        self.assertEqual(r["schedule_options"],["3/2","3/1","5/2"])
+        self.assertEqual(PB.compare(r,q),[])
+        self.assertEqual(PB.parse_experience("👤 Опыт работы не обязателен"),(1,0))
+        self.assertEqual(PB.parse_experience("👤 Опыт любой"),(1,0))
+        self.assertEqual(PB.parse_experience("👤 Опыт работы"),(0,None))
+        self.assertEqual(PB.parse_experience("👤 Опыт приветствуется"),(None,None))
+        self.assertEqual(PB.parse_experience("Опыт от 3 месяцев"),(0,3))
+        self.assertEqual(PB.parse_experience("Без опыта не рассматриваем"),(0,None))
+        self.assertFalse(PB.parse_schedule_options("📍 Москва, ул. Ленина, д. 2/2"))
+
+    def test_actual_hourly_ranges_and_metro(self):
+        body=("☕ Бариста — 300–450 ₽ за час\n"
+              "📍 «Кофе Бюро» · Москва, Парк Горького, Пушкинская набережная, 37\n"
+              "⭐ Научим с нуля\n⏰ Сменный график 2/2\n"
+              "✅ 450 ₽/час для кандидатов с опытом работы от года")
+        raw=self.store_post(1,body,["barista"])
+        q=dict(self.q,prof="barista",salary=3000)
+        r=PB.for_query(raw,q)
+        self.assertEqual((r["sal_min"],r["sal_max"],r["unit"],r["noexp"],r["schedule"]),(300,450,"hour",1,"2/2"))
+        self.assertEqual(PB.compare(r,q),[])
+        self.assertTrue(PB.compare(r,dict(q,salary=4000)))
+
+    def test_mcd_or_venue_name_alone_does_not_invent_moscow(self):
+        raw=self.store_post(1,"👨‍🍳 Повар — 6 000 ₽ за выход\n📍 МЦД Немчиновка, ул. 1-я Запрудная, 13А\n⏰ 6/1\n👤 Опыт обязателен",["cook"],city="Москва")
+        q=dict(self.q,prof="cook",exp="1to3",schedule="any")
+        r=PB.for_query(raw,q)
+        self.assertEqual(PB.row_cities(r),[])
+        self.assertIn("Немчиновка",PB.place_str(r))
+        self.assertIn("город нужно уточнить",PB.compare(r,q))
+        raw2=self.store_post(2,"💨 Кальянный мастер — от 160 000 ₽ в месяц + чаевые\n📍 «Cactus J»\n⏰ Сменный график\n👤 Опыт от 2 лет",["kalyan"],city="Москва")
+        r2=PB.for_query(raw2,dict(q,prof="kalyan"))
+        self.assertFalse(PB.row_cities(r2))
+        self.assertEqual(r2["min_exp_months"],24)
+        self.assertFalse(PB.structured_offers("🍸 Бармен — 5 000 ₽\n📍 «Москва»")[0]["cities"])
+
+    def test_wrong_tag_does_not_add_a_different_explicit_role(self):
+        self.store_post(1,"🍽 Официант — 5 000 ₽ за смену\n📍 Москва\n👤 Без опыта",["bar","waiter"])
+        exact,near=PB.match(self.db,self.q)
+        self.assertEqual(exact+near,[])
+
+    def test_expired_one_off_not_shown_or_sent(self):
+        import datetime
+        date=int(datetime.datetime(2026,12,10,10,tzinfo=datetime.timezone.utc).timestamp())
+        now=int(datetime.datetime(2026,12,11,10,tzinfo=datetime.timezone.utc).timestamp())
+        raw=self.store_post(1,"🍸 Бармен — 6 000 ₽\n📍 Москва\n⭐ Подмена · 10 декабря\n⏰ 8, 9, 10 декабря\n👤 Без опыта",["bar"],date=date)
+        self.assertTrue(PB.offer_expired(raw,now))
+        self.assertFalse(PB.offer_expired(raw,date))
+        with patch.object(PB.time,"time",return_value=now):
+            self.assertEqual(PB.match(self.db,self.q),([],[]))
+            self.prepare_queue([1])
+            with patch.object(bot,"send") as send:
+                self.assertEqual(bot.send_digest(self.db,1,force=True),0)
+                self.assertFalse(send.called)
+
+    def test_explicit_lower_fix_and_conflicting_rate_units(self):
+        body=("🍽 Официант — 3 000 ₽\n📍 м. Раменки\n⏰ 3/2, 3/1, 5/2\n"
+              "💰 (ставка 2 000 ₽ + от 2% от личных продаж) + личные чаевые\n👤 Опыт от года")
+        raw=self.store_post(1,body,["waiter"])
+        q=dict(self.q,prof="waiter",salary=3000,exp="1to3")
+        r=PB.for_query(raw,q)
+        self.assertEqual(r["sal_min"],2000)
+        self.assertIn("с доплатами может подойти",str(PB.compare(r,q)))
+        raw2=self.store_post(2,"🍸 Бармен — 5 000 ₽ смена\n📍 м. Кропоткинская\n⏰ 15:00–20:00\n• Ставка 500 ₽ в час\n👤 Без опыта",["bar"])
+        r2=PB.for_query(raw2,self.q)
+        self.assertIn("условия оплаты нужно уточнить",PB.compare(r2,self.q))
+
+    def test_actual_working_hours_and_monthly_schedule(self):
+        raw=self.store_post(1,"☕ Бариста — 400 ₽ за час\n📍 Москва\n⏰ 2/2, 15:00–20:00\n👤 Без опыта",["barista"])
+        q=dict(self.q,prof="barista",salary=3000)
+        r=PB.for_query(raw,q)
+        self.assertEqual(r["shift_hours"],5)
+        self.assertIn("ставка ниже",PB.compare(r,q))
+        raw=self.store_post(2,"👨‍🍳 Повар — от 100 000 ₽ в месяц\n📍 Москва\n⏰ 5/2\n👤 Без опыта",["cook"])
+        q=dict(self.q,prof="cook",salary=5000,schedule="52")
+        self.assertIn("ставка ниже",PB.compare(PB.for_query(raw,q),q))
+
+    def test_explicit_role_missing_from_old_tags_is_recovered(self):
+        body=("🍸 Бармен — 5 000 ₽ за смену\n🍽 Официант — 5 000 ₽ за смену\n📍 Москва\n"
+              "⏰ 2/2\n👤 Без опыта")
+        self.store_post(1,body,["waiter"])
+        exact,near=PB.match(self.db,self.q)
+        self.assertEqual(len(exact),1)
+        self.assertEqual(exact[0][0]["prof"],"bar")
+        self.assertFalse(near)
+        fields,_=PB.parse_post(body,["#официант"],bot.PROF_TAGS,use_gpt=False)
+        self.assertEqual(set(fields["profs"]),{"bar","waiter"})
 
     def prepare_queue(self, ids):
         self.db.execute("INSERT INTO subs(user_id,query,active,created) VALUES(1,?,1,?)",(json.dumps(self.q),self.now))

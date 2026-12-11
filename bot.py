@@ -1292,8 +1292,8 @@ def query_title(q):
 def vac_line(r):
     s = f"<a href=\"{post_link(r['message_id'])}\">{html.escape(vac_title(r['text'], title=r['title']))}</a>\n" \
         f"📍 {html.escape(PB.place_str(r))} · 💰 {html.escape(PB.salary_str(r))}"
-    if r["schedule"]:
-        s += f" · 🕒 {html.escape(PB.SCHEDULES.get(r['schedule'], r['schedule']))}"
+    if PB.schedule_str(r):
+        s += f" · 🕒 {html.escape(PB.schedule_str(r))}"
     if r["noexp"] == 1:
         s += " · без опыта"
     return s
@@ -1359,14 +1359,14 @@ def sub_callback(con, uid, chat_id, mid, data):
 def notify_subscribers(con, message_id):
     r = con.execute("SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
                     "WHERE v.message_id=? AND p.closed=0", (message_id,)).fetchone()
-    if not r or not r["prof"] or (r["kind"] or "vacancy") != "vacancy":
+    if not r or (r["kind"] or "vacancy") != "vacancy":
         return
     for sub in con.execute("SELECT * FROM subs WHERE active=1").fetchall():
         if not podbor_allowed(sub["user_id"]):  # тест: рассылка только админам
             continue
         q = json.loads(sub["query"])
         offer = PB.for_query(r, q)
-        if PB.compare(offer, q):
+        if PB.offer_expired(offer) or PB.compare(offer, q):
             continue
         deliver(con, sub, offer)
 

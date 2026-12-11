@@ -46,7 +46,7 @@ h1 em{color:var(--y);font-style:italic;display:block}
 .step-exp.on{display:flex}
 .chips.hint .chip{animation:pulse 4s ease-in-out infinite}
 @keyframes pulse{0%,100%{border-color:#2A2A2A}50%{border-color:rgba(255,198,3,.45)}}
-.chips .chip{display:flex;align-items:center;gap:6px;white-space:normal;text-align:left;overflow-wrap:normal}.chips .chip span{flex:none}.chips .chip:last-child:nth-child(odd){grid-column:1/-1}.chip::after{content:"›";margin-left:auto;color:var(--y);font-weight:900;flex:none}
+.chips .chip{display:flex;align-items:center;gap:6px;white-space:normal;text-align:left;overflow-wrap:normal}.chips .chip span{flex:none}.chips .courier-chip{border-color:#2A2A2A;background:var(--bk2);text-decoration:none;color:var(--tx)}.chips .courier-chip .courier-star{color:var(--y);font-size:13px;margin-left:auto}.chips .courier-chip::after{margin-left:0}.chips .courier-chip:hover{border-color:var(--y);background:#1d1803}.chip::after{content:"›";margin-left:auto;color:var(--y);font-weight:900;flex:none}
 .exp .chip::after{content:none}
 .btn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;min-height:58px;padding:14px 16px;border-radius:16px;text-decoration:none;font-weight:800;font-size:16px;line-height:1.35;text-align:center}.btn span{min-width:0;max-width:100%;text-wrap:balance}
 .btn svg{width:22px;height:22px;flex:none}
@@ -185,9 +185,10 @@ var EXPN={"1to3":"1–3 года",gt3:"3+ лет"};
 function chip(box,id,html,on){var b=document.createElement("button");b.type="button";b.className="chip";b.dataset.id=id;b.innerHTML=html;b.setAttribute("aria-pressed","false");b.onclick=on;box.appendChild(b);return b;}
 var pb=document.getElementById("profs"), eb=document.getElementById("exps");
 P.forEach(function(p){chip(pb,p[0],'<span aria-hidden="true">'+p[1]+'</span> '+p[2],function(){cur.p=p[0];render();if(!sent.p){sent.p=1;ddGoal('calc_select');}});});
+var courier=document.createElement("a");courier.className="chip courier-chip";courier.href="https://24delaidelo.ru/?utm_source=salary_bot&utm_medium=referral&utm_campaign=courier_landing";courier.innerHTML='<span aria-hidden="true">🛵</span> Курьер <span class="courier-star" aria-hidden="true">★</span>';courier.onclick=function(ev){return ddGo(ev,courier,'courier_click');};pb.appendChild(courier);
 E.forEach(function(e){chip(eb,e[0],e[1]+(LOCK[e[0]]?'<span class="lock" aria-label="в боте">🔒</span>':''),function(){cur.e=e[0];render();if(!sent.e){sent.e=1;try{if(typeof ym==='function')ym(113889494,'reachGoal','calc_exp');}catch(e){}}if(LOCK[cur.e]&&!sent.l){sent.l=1;ddGoal('calc_locked');}});});
 function render(){
-  [].forEach.call(pb.children,function(b){b.setAttribute("aria-pressed",b.dataset.id===cur.p?"true":"false")});
+  [].forEach.call(pb.querySelectorAll("button[data-id]"),function(b){b.setAttribute("aria-pressed",b.dataset.id===cur.p?"true":"false")});
   [].forEach.call(eb.children,function(b){b.setAttribute("aria-pressed",b.dataset.id===cur.e?"true":"false")});
   if(!cur.p)return;
   var p=P.filter(function(x){return x[0]===cur.p})[0], noexp=p[0]==="staff";   // хозу опыт не важен — ставка одна
@@ -228,7 +229,7 @@ function countUp(el,txt){
   requestAnimationFrame(step);
 }
 // После выбора профессии — плавно к результату, если он ниже экрана.
-pb.addEventListener("click",function(){setTimeout(function(){var r=document.getElementById("result");
+pb.addEventListener("click",function(ev){if(!ev.target.closest("button[data-id]"))return;setTimeout(function(){var r=document.getElementById("result");
   if(r.getBoundingClientRect().bottom>window.innerHeight)r.scrollIntoView({behavior:"smooth",block:"center"});
   r.classList.remove("pop");void r.offsetWidth;r.classList.add("pop");},30);});
 render();

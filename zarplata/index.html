@@ -46,7 +46,7 @@ h1 em{color:var(--y);font-style:italic;display:block}
 .step-exp.on{display:flex}
 .chips.hint .chip{animation:pulse 4s ease-in-out infinite}
 @keyframes pulse{0%,100%{border-color:#2A2A2A}50%{border-color:rgba(255,198,3,.45)}}
-.chips .chip{display:flex;align-items:center;gap:6px;white-space:normal;text-align:left;overflow-wrap:normal}.chips .chip span{flex:none}.chips .courier-chip{border-color:#2A2A2A;background:var(--bk2);text-decoration:none;color:var(--tx)}.chips .courier-chip .courier-star{color:var(--y);font-size:13px;margin-left:auto}.chips .courier-chip::after{margin-left:0}.chips .courier-chip:hover{border-color:var(--y);background:#1d1803}.chip::after{content:"›";margin-left:auto;color:var(--y);font-weight:900;flex:none}
+.chips .chip{display:flex;align-items:center;gap:6px;white-space:normal;text-align:left;overflow-wrap:normal}.chips .chip span{flex:none}.chip::after{content:"›";margin-left:auto;color:var(--y);font-weight:900;flex:none}
 .exp .chip::after{content:none}
 .btn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;min-height:58px;padding:14px 16px;border-radius:16px;text-decoration:none;font-weight:800;font-size:16px;line-height:1.35;text-align:center}.btn span{min-width:0;max-width:100%;text-wrap:balance}
 .btn svg{width:22px;height:22px;flex:none}
@@ -63,7 +63,7 @@ h1 em{color:var(--y);font-style:italic;display:block}
 .result.pop{animation:pop .35s ease-out}
 @keyframes pop{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 .hint{font-size:13px;color:#DADADA;font-weight:500;line-height:1.5;text-align:center;margin:10px 4px 0;text-wrap:balance}
-.benefits{list-style:none;margin:16px 0 0;padding:14px 16px;background:var(--bk2);border:1px solid #3A3A3A;border-radius:16px;display:grid;gap:12px}.benefits li{display:grid;grid-template-columns:24px minmax(0,1fr);align-items:center;column-gap:10px;font-size:14px;line-height:1.45;color:#F5F5F5;font-weight:700}.benefits svg{width:22px;height:22px;color:var(--y);fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.benefits{list-style:none;margin:16px 0 0;padding:14px 16px;background:var(--bk2);border:1px solid #3A3A3A;border-radius:16px;display:grid;gap:12px}.benefits[hidden],.btn-sec[hidden]{display:none}.benefits li{display:grid;grid-template-columns:24px minmax(0,1fr);align-items:center;column-gap:10px;font-size:14px;line-height:1.45;color:#F5F5F5;font-weight:700}.benefits svg{width:22px;height:22px;color:var(--y);fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .note{font-size:13px;color:var(--mut);line-height:1.5;margin:10px 4px 0;text-align:center}
 @media(max-width:370px){main{padding:16px 12px 32px}.top{gap:9px}.top span{font-size:10px;letter-spacing:.04em}.chips .chip{font-size:13px;padding:12px 8px}.exp{grid-template-columns:repeat(2,minmax(0,1fr))}.btn{font-size:14.5px;padding:12px}.benefits{padding:13px 12px}.benefits li{font-size:13px}}
 footer{margin-top:28px;color:#6F6F6F;font-size:12px;line-height:1.6;text-align:center}
@@ -140,12 +140,12 @@ function ddGo(ev, a, g){
   </section>
 
   <div class="cta" id="cta" hidden>
-    <a class="btn btn-main" id="bot-btn" href="https://t.me/delaidelo24bot?start=vk_ads_bot" onclick="return ddGo(event,this,'bot_click')">
+    <a class="btn btn-main" id="bot-btn" href="https://t.me/delaidelo24bot?start=vk_ads_bot" onclick="return ddGo(event,this,cur.p==='courier'?'courier_click':'bot_click')">
       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M21.9 4.3 18.6 20c-.2 1-.9 1.3-1.7.8l-5-3.7-2.4 2.3c-.3.3-.5.5-1 .5l.4-5.1 9.2-8.3c.4-.4-.1-.6-.6-.2L6.1 13.4l-4.9-1.5c-1.1-.3-1.1-1 .2-1.6l19.1-7.4c.9-.3 1.7.2 1.4 1.4z"/></svg>
       <span id="bot-label">Узнать зарплату и получить вакансии</span>
     </a>
     <p class="hint" id="bot-hint">Профессия и опыт уже выбраны — в Telegram нажми «Старт» и укажи район.</p>
-    <ul class="benefits" aria-label="Возможности бота">
+    <ul class="benefits" id="benefits" aria-label="Возможности бота">
       <li><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg><span>Подбор подходящих вакансий</span></li>
       <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 9h18c0-1-3-2-3-9M10 21h4"/></svg><span>Персональная рассылка</span></li>
       <li><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="16" rx="2"/><path d="M9 5V3h6v2M9 10h6M9 14h6M9 18h4"/></svg><span>Анкета для работодателей</span></li>
@@ -178,19 +178,37 @@ var EN={none:"Без опыта обычно начинают стажёром �
  gt3:"Ты — опытный специалист: самые высокие ставки, старший смены. Ищи вакансии с процентом от выручки."};
 var cur={p:null,e:"none"}, sent={};
 var BOT_BASE="https://t.me/delaidelo24bot?start=vk_ads_bot";
-function botHref(){var a=document.getElementById("bot-btn");if(a)a.href=BOT_BASE+(cur.p?"-"+cur.p+"-"+cur.e:"");}
+var COURIER_URL="https://24delaidelo.ru/?utm_source=salary_bot&utm_medium=referral&utm_campaign=courier_landing";
+function botHref(){var a=document.getElementById("bot-btn");if(a)a.href=cur.p==="courier"?COURIER_URL:BOT_BASE+(cur.p?"-"+cur.p+"-"+cur.e:"");}
 // Вилки «1–3 года» и «3+» — только в боте: сайт отвечает на вопрос частично, полный ответ и вакансии под него — в Telegram.
 var LOCK={"1to3":1,gt3:1};
 var EXPN={"1to3":"1–3 года",gt3:"3+ лет"};
 function chip(box,id,html,on){var b=document.createElement("button");b.type="button";b.className="chip";b.dataset.id=id;b.innerHTML=html;b.setAttribute("aria-pressed","false");b.onclick=on;box.appendChild(b);return b;}
 var pb=document.getElementById("profs"), eb=document.getElementById("exps");
 P.forEach(function(p){chip(pb,p[0],'<span aria-hidden="true">'+p[1]+'</span> '+p[2],function(){cur.p=p[0];render();if(!sent.p){sent.p=1;ddGoal('calc_select');}});});
-var courier=document.createElement("a");courier.className="chip courier-chip";courier.href="https://24delaidelo.ru/?utm_source=salary_bot&utm_medium=referral&utm_campaign=courier_landing";courier.innerHTML='<span aria-hidden="true">🛵</span> Курьер <span class="courier-star" aria-hidden="true">★</span>';courier.onclick=function(ev){return ddGo(ev,courier,'courier_click');};pb.appendChild(courier);
+chip(pb,"courier",'<span aria-hidden="true">🛵</span> Курьер',function(){cur.p="courier";render();});
 E.forEach(function(e){chip(eb,e[0],e[1]+(LOCK[e[0]]?'<span class="lock" aria-label="в боте">🔒</span>':''),function(){cur.e=e[0];render();if(!sent.e){sent.e=1;try{if(typeof ym==='function')ym(113889494,'reachGoal','calc_exp');}catch(e){}}if(LOCK[cur.e]&&!sent.l){sent.l=1;ddGoal('calc_locked');}});});
 function render(){
   [].forEach.call(pb.querySelectorAll("button[data-id]"),function(b){b.setAttribute("aria-pressed",b.dataset.id===cur.p?"true":"false")});
   [].forEach.call(eb.children,function(b){b.setAttribute("aria-pressed",b.dataset.id===cur.e?"true":"false")});
   if(!cur.p)return;
+  var isCourier=cur.p==="courier";
+  document.getElementById("benefits").hidden=isCourier;
+  document.getElementById("ch-btn").hidden=isCourier;
+  if(isCourier){
+    var r=document.getElementById("result");
+    r.hidden=false;r.dataset.p=cur.p;pb.classList.remove("hint");
+    eb.classList.remove("on");document.getElementById("step-exp").classList.remove("on");
+    document.getElementById("cta").hidden=false;
+    document.getElementById("r-name").textContent="🛵 Курьер в Яндекс Еду";
+    document.getElementById("r-sum").innerHTML='<span>Работа и подработка</span><small>Москва и МО · свободный график</small>';
+    document.getElementById("r-src").textContent="Партнёрская программа агентства «Делай Дело»";
+    var note=document.getElementById("r-note");note.className="r-note";
+    note.textContent="Работай пешком, на велосипеде или автомобиле. Выбирай удобный район и график самостоятельно. Условия, доход и заявка — на нашем сайте.";
+    document.getElementById("bot-label").textContent="Стать курьером";
+    document.getElementById("bot-hint").textContent="Перейди на сайт — там все условия и заявка.";
+    botHref();return;
+  }
   var p=P.filter(function(x){return x[0]===cur.p})[0], noexp=p[0]==="staff";   // хозу опыт не важен — ставка одна
   if(noexp)cur.e="none";
   document.getElementById("bot-hint").textContent=noexp?"Профессия уже выбрана — в Telegram нажми «Старт» и укажи район.":"Профессия и опыт уже выбраны — в Telegram нажми «Старт» и укажи район.";

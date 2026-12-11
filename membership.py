@@ -79,10 +79,10 @@ def observe(con, uid, state, ts=None, previous=None, initial=False):
     con.commit()
     return joined
 
-def retention(con, days, now=None):
+def retention(con, days, now=None, since=0):
     """Continuous first-spell retention, only cohorts old enough; uncertain rows excluded."""
     now = int(time.time()) if now is None else now
     span = days * 86400
-    rows = con.execute("SELECT joined_at, first_left, inferred, observed_at FROM membership WHERE joined_at<=?", (now-span,)).fetchall()
+    rows = con.execute("SELECT joined_at, first_left, inferred, observed_at FROM membership WHERE joined_at BETWEEN ? AND ?", (since, now-span,)).fetchall()
     known = [r for r in rows if not r["inferred"] and (r["first_left"] is not None or (r["observed_at"] or 0)>=r["joined_at"]+span)]
     return sum(r["first_left"] is None or r["first_left"]>=r["joined_at"]+span for r in known), len(known), len(rows)-len(known)

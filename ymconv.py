@@ -178,8 +178,8 @@ def tick(con):
             _recovered(con)
 
 
-def stats_line(con):
-    n = lambda where, *a: con.execute("SELECT COUNT(*) FROM ym_queue WHERE " + where, a).fetchone()[0]
+def stats_line(con, since=0):
+    n = lambda where, *a: con.execute("SELECT COUNT(*) FROM ym_queue WHERE ts>=? AND " + where, (since, *a)).fetchone()[0]
     starts, subs, wait = n("target=?", T_START), n("target=?", T_SUB), n("sent=0")
     yc = n("target=? AND cid LIKE 'y:%'", T_START)
     return (f"Метрика (Директ): запуски {starts} (по yclid {yc}), подписки {subs}, ждут отправки {wait}"

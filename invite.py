@@ -376,7 +376,7 @@ def on_chat_member(con, cm):
                          (il["name"],)).fetchone()
     if not ln:
         return
-    register_join(con, ln, uid, bool(user.get("username")))
+    register_join(con, ln, uid, bool(user.get("username")), ts=cm.get("date"))
 
 
 def register_join(con, ln, uid, has_un, demo=0, ts=None):
@@ -385,7 +385,7 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
     u = B.get_user(con, uid) if uid > 0 else None
     if ln["owner"] == uid:
         status = "self"
-    elif u and (u["sub_at"] or con.execute("SELECT 1 FROM membership WHERE user_id=? AND (baseline=1 OR joined_at IS NOT NULL OR inferred=1)", (uid,)).fetchone()):
+    elif u and (u["sub_at"] or con.execute("SELECT 1 FROM membership WHERE user_id=? AND (baseline=1 OR joined_at IS NOT NULL OR EXISTS(SELECT 1 FROM membership_events me WHERE me.user_id=membership.user_id AND me.member=0))", (uid,)).fetchone()):
         status = "repeat"                 # уже подписывался раньше через бота
     elif counts(con, ln["id"])["counted"] >= ln["cap"]:
         status = "over"
@@ -684,7 +684,7 @@ def ann_due(con, now=None):
     day0 = now - (now + 3 * 3600) % 86400            # полночь МСК
     return con.execute(
         "SELECT u.id FROM users u LEFT JOIN inv_ann a ON a.user_id=u.id LEFT JOIN remind r ON r.user_id=u.id "
-        "WHERE (a.status='old' OR ((a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND u.subscribed=1 "
+        "WHERE (a.status='old' OR ((a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND (u.subscribed=1 OR u.member=1) "
         "AND u.first_seen<=? AND u.first_seen>=?)) "
         "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
         "AND u.id NOT IN (SELECT user_id FROM events WHERE ts>=? AND type IN ('remind','invite_ann')) "
@@ -706,7 +706,10 @@ def ann_tick(con):
         if banned(con, uid):
             _ann_mark(con, uid, "ban")
             continue
-        if not B.member(con, uid):
+        state = B.member(con, uid)
+        if state is None:
+            continue
+        if state is False:
             _ann_mark(con, uid, "nm")      # не в канале — попробуем через неделю
             continue
         if con.execute("SELECT 1 FROM sub_queue WHERE user_id=?", (uid,)).fetchone():

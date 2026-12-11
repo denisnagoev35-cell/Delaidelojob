@@ -418,21 +418,49 @@ def podbor_allowed(uid):
     return PODBOR_FOR_ALL or uid in ADMIN_IDS or uid in TESTER_IDS
 
 
-def professions_kb(uid=None):
+def anketa_menu_btn(con, uid):
+    if uid is None or not AN.allowed(uid):
+        return None
+    title = "📝 Моя анкета" if con is not None and AN.my_anketa(con, uid) else "📝 Создать анкету соискателя"
+    return (title, "an:start")
+
+
+def home_kb(con, uid):
+    rows = [[PODBOR_BTN]] if podbor_allowed(uid) else []
+    rows.append([("💰 Узнать свою зарплату", "salary:start")])
+    anketa = anketa_menu_btn(con, uid)
+    if anketa:
+        rows.append([anketa])
+    if IV.enabled() and IV.allowed(uid):
+        rows.append([IV.menu_btn()])
+    rows.append([("🏪 Я работодатель", "emp")])
+    return kb(rows)
+
+
+def professions_kb(uid=None, con=None, back=False):
     keys = list(T.PROFESSIONS)
     rows = []
     for i in range(0, len(keys), 2):
         rows.append([(f"{T.PROFESSIONS[k]['emoji']} {T.PROFESSIONS[k]['name']}", f"p:{k}")
                      for k in keys[i:i + 2]])
-    # подборка — под профессиями: кто пришёл с рекламы «узнай зарплату», сначала видит профессии
+    # Реклама зарплат ведёт сразу к выбору профессии; другие возможности остаются доступны.
     if uid is not None and podbor_allowed(uid):
         rows.append([PODBOR_BTN])
-    if uid is not None and AN.allowed(uid):
-        rows.append([("📝 Моя анкета", "an:start")])
+    anketa = anketa_menu_btn(con, uid)
+    if anketa:
+        rows.append([anketa])
     if uid is not None and IV.enabled() and IV.allowed(uid):
         rows.append([IV.menu_btn()])
     rows.append([("🏪 Я работодатель", "emp")])
+    if back:
+        rows.append([("⬅️ Главное меню", "home:start")])
     return kb(rows)
+
+
+def salary_source(source):
+    """Only known salary campaigns bypass the general screen; ordinary channel links don't."""
+    return bool(source and (source.startswith(("tgton_", "vk_", "salary_", "zarplata_"))
+                            or source in {"ya_direct", "share", "salary", "zarplata"}))
 
 
 SHARE_TEXT = ("Узнай, сколько платят в HoReCa в Москве и МО за смену — "
@@ -493,8 +521,11 @@ def full_text(con, prof_key):
 
 
 def welcome(con, uid):
-    """Текст приветствия: с рекламы — про зарплату, как в объявлении; остальным — общий."""
     return T.WELCOME.format(privacy=T.PRIVACY_URL)
+
+
+def salary_welcome():
+    return T.SALARY_WELCOME.format(privacy=T.PRIVACY_URL)
 
 
 def on_start(con, msg):
@@ -542,7 +573,10 @@ def on_start(con, msg):
                    f"Осталось одно — {T.ASK_REGION[2:].lower()}",
              kb([[(name, f"e:{prof}:{k}:{exp}") for k, name in T.REGIONS.items()]]))
         return
-    send(chat, welcome(con, uid), professions_kb(uid))
+    if salary_source(source):
+        send(chat, salary_welcome(), professions_kb(uid, con, back=True))
+    else:
+        send(chat, welcome(con, uid), home_kb(con, uid))
 
 
 def pct(n, d):
@@ -692,8 +726,10 @@ def on_callback(con, cq):
             else:
                 PB.set_field(con, int(n), manual=True, city=PB.MOSCOW)
                 edit(chat_id, mid, vac_card(con, int(n)))
-    elif data == "restart":
-        edit(chat_id, mid, welcome(con, uid), professions_kb(uid))
+    elif data in ("restart", "salary:start"):
+        edit(chat_id, mid, salary_welcome(), professions_kb(uid, con, back=True))
+    elif data == "home:start":
+        edit(chat_id, mid, welcome(con, uid), home_kb(con, uid))
     elif data == "emp":
         event(con, uid, "employer")
         rows = [[("📋 Анкеты кандидатов", "ae:start")]] if AN.emp_allowed(uid) else []
@@ -1551,7 +1587,7 @@ def handle(con, upd):
         touch_user(con, uid)
         if new_user:
             member(con, uid, 0, initial=True)
-        send(msg["chat"]["id"], welcome(con, msg["from"]["id"]), professions_kb(msg["from"]["id"]))
+        send(msg["chat"]["id"], welcome(con, uid), home_kb(con, uid))
 
 
 def main():

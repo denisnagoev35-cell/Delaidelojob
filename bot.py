@@ -56,6 +56,11 @@ class TgError(Exception):
     pass
 
 
+class TgBlocked(TgError):
+    """Telegram explicitly reports that the recipient blocked the bot."""
+    pass
+
+
 class TgUncertain(TgError):
     """Telegram may have accepted a non-idempotent request, but no reply was confirmed."""
     pass
@@ -145,7 +150,10 @@ def tg(method, **params):
         cls = TgUncertain if non_idempotent else TgError
         raise cls(f"{method}: bad response") from e
     if not res.get("ok"):
-        raise TgError(f"{method}: {res.get('description')}")
+        description = res.get("description") or ""
+        cls = TgBlocked if (res.get("error_code") == 403 and method.startswith("send")
+                            and "bot was blocked by the user" in description.lower()) else TgError
+        raise cls(f"{method}: {description}")
     if "result" not in res:
         cls = TgUncertain if non_idempotent else TgError
         raise cls(f"{method}: missing result")
@@ -367,7 +375,30 @@ def member(con, uid, max_age=1800, initial=False):
     return ok
 
 
+def pending_blocked(con, uid):
+    return con.execute("SELECT 1 FROM state WHERE key=?", (f"pending_blocked:{uid}",)).fetchone() is not None
+
+
+def set_pending_blocked(con, uid, blocked):
+    key = f"pending_blocked:{uid}"
+    if blocked:
+        con.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?, '1')", (key,))
+    else:
+        con.execute("DELETE FROM state WHERE key=?", (key,))
+    con.commit()
+
+
 def complete_pending(con, uid):
+    if pending_blocked(con, uid):
+        return
+    try:
+        _complete_pending(con, uid)
+    except TgBlocked:
+        set_pending_blocked(con, uid, True)
+        log.info("pending membership %s: paused until bot is unblocked", uid)
+
+
+def _complete_pending(con, uid):
     pending = con.execute("SELECT * FROM pending_full WHERE user_id=?", (uid,)).fetchone()
     failure = None
     if pending:
@@ -395,6 +426,8 @@ def complete_pending(con, uid):
             except TgError as exc:
                 con.execute("DELETE FROM state WHERE key=?",(key,))
                 con.commit()
+                if isinstance(exc, TgBlocked):
+                    raise
                 failure=exc
             else:
                 con.execute("DELETE FROM pending_full WHERE user_id=?",(uid,))
@@ -437,8 +470,9 @@ def membership_tick(con):
     if time.time() < _next_membership:
         return
     _next_membership = time.time() + 60
-    pending = """(EXISTS(SELECT 1 FROM pending_full p WHERE p.user_id=u.id)
-                 OR EXISTS(SELECT 1 FROM subs s WHERE s.user_id=u.id AND s.active=1 AND s.paused_at IS NOT NULL))"""
+    pending = """((EXISTS(SELECT 1 FROM pending_full p WHERE p.user_id=u.id)
+                 OR EXISTS(SELECT 1 FROM subs s WHERE s.user_id=u.id AND s.active=1 AND s.paused_at IS NOT NULL))
+                 AND NOT EXISTS(SELECT 1 FROM state WHERE key='pending_blocked:' || u.id))"""
     for condition, count in ((pending, 20), ("NOT " + pending, 10)):
         rows = con.execute(f"""SELECT u.id FROM users u LEFT JOIN membership m ON m.user_id=u.id
             WHERE {condition} ORDER BY COALESCE(m.attempted_at,0), u.id LIMIT ?""", (count,)).fetchall()
@@ -1513,10 +1547,16 @@ def pause_sub(con, sub):
 
 
 def resume_sub(con, uid, confirm=False):
+    if pending_blocked(con, uid):
+        return 0
     sub = con.execute("SELECT active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
     if not sub or not sub["active"] or sub["paused_at"] is None:
         return 0
-    n = send_digest(con, uid, force=True)
+    try:
+        n = send_digest(con, uid, force=True)
+    except TgBlocked:
+        set_pending_blocked(con, uid, True)
+        return 0
     if not n and confirm:
         ids=DL.claim(con,"resume",uid,[sub["paused_at"]])
         if ids:
@@ -1524,6 +1564,10 @@ def resume_sub(con, uid, confirm=False):
                 send(uid, "✅ Рассылка снова работает. Пришлю, как выйдут вакансии под твой запрос.", sub_kb())
             except TgUncertain:
                 DL.record_uncertain(con,"resume",uid,ids)
+            except TgBlocked:
+                DL.release(con,"resume",uid,ids)
+                set_pending_blocked(con, uid, True)
+                return 0
             except TgError:
                 DL.release(con,"resume",uid,ids)
                 raise
@@ -1576,6 +1620,8 @@ def send_digest(con, uid, force=False):
         return 0
     except TgError as e:
         DL.release(con,"vac",uid,ids)
+        if force and isinstance(e, TgBlocked):
+            raise
         if DL.terminal(e):
             con.execute("UPDATE subs SET active=0 WHERE user_id=?",(uid,))
             con.commit()
@@ -1685,18 +1731,34 @@ def handle(con, upd):
             except Exception:
                 log.exception("analyze_post %s failed", post.get("message_id"))
         return
+    if "my_chat_member" in upd:
+        change = upd["my_chat_member"]
+        chat = change.get("chat", {})
+        if chat.get("type") == "private" and get_user(con, chat["id"]):
+            state = change.get("new_chat_member", {}).get("status")
+            if state == "kicked":
+                set_pending_blocked(con, chat["id"], True)
+            elif state == "member":
+                set_pending_blocked(con, chat["id"], False)
+        return
     if "chat_member" in upd:
         IV.on_chat_member(con, upd["chat_member"])
         membership_update(con, upd["chat_member"])
         return
     if "callback_query" in upd:
-        on_callback(con, upd["callback_query"])
+        cq = upd["callback_query"]
+        if (cq.get("message") or {}).get("chat", {}).get("type") == "private":
+            if pending_blocked(con, cq["from"]["id"]):
+                set_pending_blocked(con, cq["from"]["id"], False)
+        on_callback(con, cq)
         return
     msg = upd.get("message")
     if not msg or msg.get("chat", {}).get("type") != "private":
         return
     text = msg.get("text") or ""
     uid = msg["from"]["id"]
+    if pending_blocked(con, uid):
+        set_pending_blocked(con, uid, False)
     if text.startswith("/start"):
         on_start(con, msg)
     elif text.split()[:1] == ["/anketa"] and AN.enabled():
@@ -1753,7 +1815,7 @@ def main():
              AN.EMP_MODE or "выкл", DG.MODE)
     row = con.execute("SELECT value FROM state WHERE key='offset'").fetchone()
     offset = int(row["value"]) if row else None
-    allowed = ["message", "callback_query", "channel_post", "edited_channel_post", "chat_member"]
+    allowed = ["message", "callback_query", "channel_post", "edited_channel_post", "chat_member", "my_chat_member"]
     while True:
         try:
             # 25 с: запланированные посты выходят не позже чем через ~25 с после своей минуты

@@ -293,5 +293,43 @@ class ReliabilityTest(unittest.TestCase):
             self.assertEqual(send.call_count,1)
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM events WHERE type='full_uncertain'").fetchone()[0],1)
 
+    def test_blocked_full_retained_until_private_unblock(self):
+        self.c.execute("INSERT INTO pending_full VALUES(1,1,'cook')")
+        self.c.commit()
+        with patch.object(bot,"full_text",return_value="text"),patch.object(bot,"send",side_effect=bot.TgBlocked("blocked")) as send:
+            bot.complete_pending(self.c,1)
+            bot.complete_pending(self.c,1)
+            self.assertEqual(send.call_count,1)
+        self.assertTrue(bot.pending_blocked(self.c,1))
+        self.assertTrue(self.c.execute("SELECT 1 FROM pending_full").fetchone())
+        self.assertFalse(self.c.execute("SELECT 1 FROM events WHERE type='full'").fetchone())
+        bot.handle(self.c,{"my_chat_member":{"chat":{"id":1,"type":"private"},"new_chat_member":{"status":"member"}}})
+        with patch.object(bot,"full_text",return_value="text"),patch.object(bot,"send") as send:
+            bot.complete_pending(self.c,1)
+            bot.complete_pending(self.c,1)
+            self.assertEqual(send.call_count,1)
+        self.assertFalse(bot.pending_blocked(self.c,1))
+
+    def test_transient_pending_failure_still_retries(self):
+        self.c.execute("INSERT INTO pending_full VALUES(1,1,'cook')")
+        self.c.commit()
+        with patch.object(bot,"full_text",return_value="text"),patch.object(bot,"send",side_effect=bot.TgError("timeout")):
+            with self.assertRaises(bot.TgError):
+                bot.complete_pending(self.c,1)
+        self.assertFalse(bot.pending_blocked(self.c,1))
+        self.assertTrue(self.c.execute("SELECT 1 FROM pending_full").fetchone())
+
+    def test_blocked_resume_stays_paused(self):
+        self.c.execute("INSERT INTO subs(user_id,query,active,created,paused_at) VALUES(1,?,1,1,1)",(json.dumps(self.q),))
+        self.c.commit()
+        with patch.object(bot,"send_digest",return_value=0),patch.object(bot,"send",side_effect=bot.TgBlocked("blocked")) as send:
+            bot.complete_pending(self.c,1)
+            bot.complete_pending(self.c,1)
+            self.assertEqual(send.call_count,1)
+        self.assertTrue(bot.pending_blocked(self.c,1))
+        self.assertEqual(tuple(self.c.execute("SELECT active,paused_at FROM subs").fetchone()),(1,1))
+        self.assertFalse(self.c.execute("SELECT 1 FROM events WHERE type='sub_resume'").fetchone())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS anketa(
   chat_id TEXT, message_id INTEGER, active INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS anketa_req(
   ts INTEGER, anketa_id INTEGER, requester INTEGER, venue TEXT);
+CREATE TABLE IF NOT EXISTS anketa_attempt(
+  user_id INTEGER PRIMARY KEY, anketa_id INTEGER NOT NULL, target TEXT, status TEXT NOT NULL, ts INTEGER);
+CREATE TABLE IF NOT EXISTS anketa_cleanup(
+  chat_id TEXT, message_id INTEGER, next_try INTEGER, PRIMARY KEY(chat_id,message_id));
+CREATE TABLE IF NOT EXISTS anketa_notify_pending(anketa_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS anketa_unknown_cleanup(anketa_id INTEGER PRIMARY KEY,target TEXT);
+
 """
 
 
@@ -219,6 +226,7 @@ def start(con, uid, chat_id):
     st_set(con, f"an:{uid}", {})
     B.send(chat_id, INTRO.format(url=CONSENT_URL),
            B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], [("Отмена", "an:cancel")]]))
+    B.event(con, uid, "anketa_open")
 
 
 def my_anketa(con, uid):
@@ -258,8 +266,9 @@ def callback(con, cq, uid, chat_id, mid, data):
         podbor_from_anketa(con, uid, chat_id)
         return
     if step == "del":
-        delete_all(con, uid)
-        B.edit(chat_id, mid, "🗑 Анкета удалена из чата, данные стёрты. Заполнить снова — /anketa")
+        removed=delete_all(con,uid)
+        B.edit(chat_id,mid,"🗑 Анкета удалена из чата, данные стёрты. Заполнить снова — /anketa" if removed else
+               "🗑 Данные анкеты стёрты. Удаление публикации из чата ещё проверяется. Заполнить снова — /anketa")
         return
     if not d.get("consent"):
         B.edit(chat_id, mid, "Давай начнём сначала: /anketa")
@@ -387,6 +396,8 @@ def preview(con, uid, chat_id, d):
     if d.get("photo"):
         B.tg("sendPhoto", chat_id=chat_id, photo=d["photo"], caption="📸 Фото к анкете")
     B.send(chat_id, txt, kb_preview())
+    if not my_anketa(con, uid):
+        B.event(con, uid, "anketa_preview")
 
 
 def contact_button(aid):
@@ -403,39 +414,118 @@ def post(target, d, aid, test):
                 reply_markup=contact_button(aid), disable_notification=True)
 
 
-def unpublish(con, row):
+def recover_publications(con):
+    # A restart during a Telegram send cannot prove whether it succeeded.
+    con.execute("UPDATE anketa_attempt SET status='uncertain' WHERE status='sending'")
+    con.commit()
+
+
+def queue_cleanup(con, row):
     if row["chat_id"] and row["message_id"]:
+        con.execute("INSERT OR IGNORE INTO anketa_cleanup VALUES(?,?,?)",
+                    (str(row["chat_id"]),row["message_id"],int(time.time())))
+
+
+def cleanup_tick(con):
+    now=int(time.time())
+    for row in con.execute("SELECT * FROM anketa_cleanup WHERE next_try<=? LIMIT 10",(now,)).fetchall():
         try:
-            B.tg("deleteMessage", chat_id=row["chat_id"], message_id=row["message_id"])
+            B.tg("deleteMessage",chat_id=row["chat_id"],message_id=row["message_id"])
         except B.TgError as e:
-            B.log.warning("anketa delete %s: %s", row["id"], e)
+            # A previous deletion may have succeeded despite a lost response.
+            if "message to delete not found" not in str(e).lower() and "message not found" not in str(e).lower():
+                B.log.warning("anketa cleanup %s/%s: %s",row["chat_id"],row["message_id"],e)
+                con.execute("UPDATE anketa_cleanup SET next_try=? WHERE chat_id=? AND message_id=?",
+                            (now+600,row["chat_id"],row["message_id"]))
+                con.commit()
+                continue
+        con.execute("DELETE FROM anketa_cleanup WHERE chat_id=? AND message_id=?",(row["chat_id"],row["message_id"]))
+        con.commit()
+
+
+def unpublish(con, row):
+    queue_cleanup(con,row)
+    con.commit()
+    cleanup_tick(con)
+
+
+def activate_publication(con,uid,aid,target,mid):
+    # Only after Telegram has confirmed the new post, atomically switch the
+    # active profile and persist removal of the previous public message.
+    old_profiles = con.execute("SELECT * FROM anketa WHERE user_id=? AND active=1 AND id!=?",(uid,aid)).fetchall()
+    for old in old_profiles:
+        queue_cleanup(con,old)
+        con.execute("UPDATE anketa SET active=0 WHERE id=?",(old["id"],))
+    con.execute("UPDATE anketa SET active=1,chat_id=?,message_id=? WHERE id=? AND user_id=?",
+                (str(target),mid,aid,uid))
+    con.execute("DELETE FROM anketa_attempt WHERE user_id=?",(uid,))
+    con.execute("DELETE FROM state WHERE key=?",(f"an:{uid}",))
+    con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"anketa_pub",str(aid)))
+    if not old_profiles:
+        con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"anketa_created",str(aid)))
+    con.execute("INSERT OR IGNORE INTO anketa_notify_pending VALUES(?)",(aid,))
+    con.commit()
+    cleanup_tick(con)
+
+
+def notify_published(con, aid):
+    emp_notify(con,aid)
+    con.execute("DELETE FROM anketa_notify_pending WHERE anketa_id=?",(aid,))
+    con.commit()
 
 
 def publish(con, uid, chat_id, d):
-    old = my_anketa(con, uid)
-    if old:
-        unpublish(con, old)
-        con.execute("UPDATE anketa SET active=0 WHERE id=?", (old["id"],))
-    d = {k: v for k, v in d.items() if k != "wait"}
-    cur = con.execute("INSERT INTO anketa(user_id, data, created, active) VALUES(?,?,?,1)",
-                      (uid, json.dumps(d, ensure_ascii=False), int(time.time())))
-    aid = cur.lastrowid
+    pending=con.execute("SELECT * FROM anketa_attempt WHERE user_id=?",(uid,)).fetchone()
+    if pending:
+        B.send(chat_id,"⚠️ Не удалось подтвердить отправку предыдущей анкеты. Данные сохранены, администратор проверит публикацию.")
+        return False
+    # The draft remains available if publication is rejected.
+    d = {k:v for k,v in d.items() if k!="wait"}
+    st_set(con,f"an:{uid}",d)
+    cur=con.execute("INSERT INTO anketa(user_id,data,created,active) VALUES(?,?,?,0)",
+                    (uid,json.dumps(d,ensure_ascii=False),int(time.time())))
+    aid=cur.lastrowid
+    targets=list(B.ADMIN_IDS) if test_mode() else [CHAT]
+    con.execute("INSERT INTO anketa_attempt VALUES(?,?,?,'sending',?)",
+                (uid,aid,str(targets[0]) if targets else None,int(time.time())))
     con.commit()
-    targets = list(B.ADMIN_IDS) if test_mode() else [CHAT]
-    first = None
+    first=None
+    uncertain=False
     for t in targets:
-        try:
-            m = post(t, d, aid, test_mode())
-            first = first or (t, m["message_id"])
-        except B.TgError as e:
-            B.log.warning("anketa publish to %s: %s", t, e)
-    if first:
-        con.execute("UPDATE anketa SET chat_id=?, message_id=? WHERE id=?", (str(first[0]), first[1], aid))
+        # Keep the destination known in case of a process crash.
+        con.execute("UPDATE anketa_attempt SET target=? WHERE user_id=?",(str(t),uid))
         con.commit()
-    st_set(con, f"an:{uid}", None)
-    B.event(con, uid, "anketa_pub", str(aid))
+        try:
+            m=post(t,d,aid,test_mode())
+            if not isinstance(m,dict) or not m.get("message_id"):
+                raise B.TgUncertain("anketa publication: missing message id")
+            first=first or (t,m["message_id"])
+        except B.TgUncertain as e:
+            uncertain=True
+            B.log.warning("anketa publication uncertain id=%s: %s",aid,e)
+            if not first:
+                break
+        except B.TgError as e:
+            B.log.warning("anketa publish to %s: %s",t,e)
+    if not first:
+        if uncertain:
+            con.execute("UPDATE anketa_attempt SET status='uncertain' WHERE user_id=?",(uid,))
+            con.commit()
+            for admin in B.ADMIN_IDS:
+                try:
+                    B.send(admin,f"⚠️ Не подтверждена публикация анкеты №{aid}. Проверь чат: если пост есть, /anketa_recover {aid} НОМЕР_ПОСТА; если его нет, /anketa_recover {aid} not_sent.")
+                except B.TgError:
+                    pass
+            B.send(chat_id,"⚠️ Не удалось подтвердить публикацию. Анкета сохранена; прежняя анкета остаётся активной. Администратор проверит, чтобы не создать дубль.")
+        else:
+            con.execute("DELETE FROM anketa_attempt WHERE user_id=?",(uid,))
+            con.execute("DELETE FROM anketa WHERE id=? AND active=0",(aid,))
+            con.commit()
+            B.send(chat_id,"⚠️ Анкету пока не удалось опубликовать. Данные сохранены — попробуй ещё раз.",kb_preview())
+        return False
+    activate_publication(con,uid,aid,first[0],first[1])
     try:
-        emp_notify(con, aid)
+        notify_published(con,aid)
     except Exception:
         B.log.exception("emp_notify %s", aid)
     where = "тебе в личку (тестовый режим)" if test_mode() else "в чате @delaijobchat"
@@ -445,11 +535,14 @@ def publish(con, uid, chat_id, d):
         in_channel = True
     ch_txt = "" if in_channel else "📢 Пока ждёшь ответа — смотри свежие вакансии в канале, новые каждый день.\n\n"
     ch_btn = [] if in_channel else [[("📢 Вакансии в канале", B.CHANNEL_INVITE)]]
-    B.send(chat_id, f"✅ <b>Анкета опубликована</b> {where}.\n\n"
+    try:
+        B.send(chat_id, f"✅ <b>Анкета опубликована</b> {where}.\n\n"
                     "Когда заведение нажмёт «Связаться», я сразу сообщу, кто интересуется.\n\n"
                     f"{ch_txt}"
                     "Изменить или удалить — кнопка «📝 Моя анкета» ниже или команда /anketa",
-           B.kb(ch_btn + [[("📝 Моя анкета", "an:start")]] + ([[ANKETA_PODBOR_BTN()]] if B.podbor_allowed(uid) else [])))
+               B.kb(ch_btn + [[("📝 Моя анкета", "an:start")]] + ([[ANKETA_PODBOR_BTN()]] if B.podbor_allowed(uid) else [])))
+    except B.TgError as e:
+        B.log.warning("anketa confirmation %s: %s",aid,e)
     try:
         fresh_after_publish(con, uid, chat_id, d, aid)
     except Exception:
@@ -461,6 +554,47 @@ def publish(con, uid, chat_id, d):
                           f"{html.escape(place_name(d))} · {html.escape(d.get('name', ''))} {contact_str(d)}")
             except B.TgError:
                 pass
+
+
+def recover_admin(con,chat,args):
+    if len(args)!=2 or not args[0].isdigit() or not ((args[1].isdigit() and int(args[1])>0) or args[1]=="not_sent"):
+        rows=con.execute("SELECT anketa_id,target FROM anketa_attempt WHERE status='uncertain' UNION SELECT anketa_id,target FROM anketa_unknown_cleanup").fetchall()
+        B.send(chat,"Анкеты с неподтверждённой публикацией: "+(", ".join(str(r["anketa_id"]) for r in rows) or "нет")+
+               "\nПосле проверки чата: /anketa_recover НОМЕР_АНКЕТЫ НОМЕР_ПОСТА или /anketa_recover НОМЕР_АНКЕТЫ not_sent")
+        return
+    aid=int(args[0])
+    r=con.execute("SELECT ap.*,a.data FROM anketa_attempt ap JOIN anketa a ON a.id=ap.anketa_id WHERE ap.anketa_id=? AND ap.status='uncertain'",(aid,)).fetchone()
+    if not r:
+        orphan=con.execute("SELECT * FROM anketa_unknown_cleanup WHERE anketa_id=?",(aid,)).fetchone()
+        if orphan:
+            if args[1]!="not_sent":
+                queue_cleanup(con,{"chat_id":orphan["target"],"message_id":int(args[1])})
+            con.execute("DELETE FROM anketa_unknown_cleanup WHERE anketa_id=?",(aid,))
+            con.commit()
+            cleanup_tick(con)
+            B.send(chat,"Данные анкеты уже удалены; опубликованный пост поставлен на удаление, если он был.")
+            return
+        B.send(chat,"Нет такой неподтверждённой анкеты.")
+        return
+    uid=r["user_id"]
+    if args[1]=="not_sent":
+        st_set(con,f"an:{uid}",json.loads(r["data"]))
+        con.execute("DELETE FROM anketa_attempt WHERE user_id=?",(uid,))
+        con.execute("DELETE FROM anketa WHERE id=? AND active=0",(aid,))
+        con.commit()
+        B.send(chat,"Анкета сохранена как черновик, повторная публикация разрешена.")
+        try:
+            B.send(uid,"Публикацию проверили: анкета сохранена. Можешь попробовать ещё раз.",kb_preview())
+        except B.TgError:
+            pass
+    else:
+        activate_publication(con,uid,aid,r["target"],int(args[1]))
+        try: notify_published(con,aid)
+        except Exception: B.log.exception("anketa recover notify %s",aid)
+        B.send(chat,"Анкета подтверждена, предыдущая снята.")
+        try: B.send(uid,"✅ Анкета опубликована.",B.kb([[("📝 Моя анкета","an:start")]]))
+        except B.TgError: pass
+
 
 
 # ---------- удержание: вакансии сразу после анкеты и письмо на следующий день ----------
@@ -528,13 +662,20 @@ def followup_tick(con, force_uid=None):
             continue
         if force_uid is None and now - f["ts"] < FOLLOWUP_AFTER:
             continue
-        st_set(con, r["key"], None)                     # пишем один раз, что бы ни случилось дальше
+        if force_uid is None and now<f.get("next_try",0):
+            continue
         if force_uid is None and now - f["ts"] > FOLLOWUP_DROP:
+            st_set(con,r["key"],None)
+            continue
+        if B.DL.seen(con,"followup",uid,f["aid"]):
+            st_set(con,r["key"],None)
             continue
         if not con.execute("SELECT 1 FROM anketa WHERE id=? AND active=1", (f["aid"],)).fetchone():
+            st_set(con,r["key"],None)
             continue                                    # анкету удалили — не пишем
         rows = fresh_vacs(con, f["q"], since=None if force_uid is not None else f["ts"])
         if not rows:
+            st_set(con,r["key"],None)
             continue                                    # нечего показать — молчим
         p = B.T.PROFESSIONS[f["q"]["prof"]]
         n = len(rows)
@@ -547,12 +688,30 @@ def followup_tick(con, force_uid=None):
         if B.podbor_allowed(uid) and not has_sub:
             kb.append([("🔔 Присылать такие сразу", "an:fs")])
         kb.append([("📢 Все вакансии", B.CHANNEL_INVITE)])
+        body,markup="\n".join(lines),B.kb(kb)
+        ids=B.DL.claim(con,"followup",uid,[f["aid"]])
+        if not ids:
+            st_set(con,r["key"],None)
+            continue
         try:
-            B.send(uid, "\n".join(lines), B.kb(kb))
-            B.event(con, uid, "anketa_followup", str(n))
-            sent += 1
+            B.send(uid,body,markup)
+        except B.TgUncertain:
+            B.DL.record_uncertain(con,"followup",uid,ids)
+            st_set(con,r["key"],None)
         except B.TgError as e:
+            B.DL.release(con,"followup",uid,ids)
             B.log.warning("anketa followup %s: %s", uid, e)
+            if B.DL.terminal(e):
+                st_set(con,r["key"],None)
+            else:
+                f["next_try"]=now+300
+                st_set(con,r["key"],f)
+        else:
+            B.DL.finish(con,"followup",uid,ids,"sent")
+            con.execute("DELETE FROM state WHERE key=?",(r["key"],))
+            con.execute("INSERT INTO events VALUES(?,?,?,?)",(now,uid,"anketa_followup",str(n)))
+            con.commit()
+            sent+=1
     return sent
 
 
@@ -592,14 +751,21 @@ def PODBOR_BTN():
     return ("🔎 Подобрать вакансии под меня", "pb:start")
 
 
-def delete_all(con, uid):
-    for r in con.execute("SELECT * FROM anketa WHERE user_id=? AND active=1", (uid,)).fetchall():
-        unpublish(con, r)
-    con.execute("DELETE FROM anketa WHERE user_id=?", (uid,))
+def delete_all(con,uid):
+    old=con.execute("SELECT * FROM anketa WHERE user_id=? AND active=1",(uid,)).fetchall()
+    pending=con.execute("SELECT 1 FROM anketa_attempt WHERE user_id=?",(uid,)).fetchone()
+    for r in old:
+        queue_cleanup(con,r)
+    # Wipe applicant information even if the public post cannot be removed yet.
+    con.execute("INSERT OR IGNORE INTO anketa_unknown_cleanup SELECT anketa_id,target FROM anketa_attempt WHERE user_id=?",(uid,))
+    con.execute("DELETE FROM anketa_attempt WHERE user_id=?",(uid,))
+    con.execute("DELETE FROM anketa_notify_pending WHERE anketa_id IN (SELECT id FROM anketa WHERE user_id=?)",(uid,))
+    con.execute("DELETE FROM anketa WHERE user_id=?",(uid,))
+    con.execute("DELETE FROM state WHERE key IN (?,?)",(f"an:{uid}",f"anf:{uid}"))
+    con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"anketa_deleted",""))
     con.commit()
-    st_set(con, f"an:{uid}", None)
-    st_set(con, f"anf:{uid}", None)     # и письмо «на завтра» не шлём
-    B.event(con, uid, "anketa_deleted")
+    cleanup_tick(con)
+    return not pending and not any(con.execute("SELECT 1 FROM anketa_cleanup WHERE chat_id=? AND message_id=?",(str(r["chat_id"]),r["message_id"])).fetchone() for r in old)
 
 
 # ---------- работодатель: «Связаться» ----------
@@ -898,6 +1064,11 @@ def emp_card_kb(aid):
 
 
 def emp_deliver(con, sub, row, d, force=False):
+    uid, aid = sub["user_id"],row["id"]
+    if B.DL.seen(con,"emp",uid,aid):
+        return "duplicate"
+    con.execute("INSERT OR IGNORE INTO emp_queue VALUES(?,?,?)",(uid,aid,int(time.time())))
+    con.commit()
     now = B.msk_now()
     today = time.strftime("%Y-%m-%d", now)
     sent = sub["sent_today"] if sub["day"] == today else 0
@@ -908,80 +1079,123 @@ def emp_deliver(con, sub, row, d, force=False):
         return "queued"
     q = json.loads(sub["query"])
     text = f"🆕 <b>Новая анкета</b> · <i>{html.escape(emp_q_title(q))}</i>\n\n" + public_text(d)
+    ids=B.DL.claim(con,"emp",uid,[aid])
+    if not ids:
+        return "duplicate"
     try:
         if d.get("photo"):
             B.tg("sendPhoto", chat_id=sub["user_id"], photo=d["photo"], caption=text, parse_mode="HTML",
                  reply_markup=emp_card_kb(row["id"]))
         else:
             B.send(sub["user_id"], text, emp_card_kb(row["id"]))
+    except B.TgUncertain:
+        B.DL.record_uncertain(con,"emp",uid,ids)
+        return "uncertain"
     except B.TgError as e:
-        B.log.warning("emp_deliver %s: %s", sub["user_id"], e)
-        if "blocked" in str(e) or "deactivated" in str(e):
-            con.execute("UPDATE emp_subs SET active=0 WHERE user_id=?", (sub["user_id"],))
+        B.DL.release(con,"emp",uid,ids)
+        B.log.warning("emp_deliver %s: %s",uid,e)
+        if B.DL.terminal(e):
+            con.execute("UPDATE emp_subs SET active=0 WHERE user_id=?",(uid,))
             con.commit()
         return "error"
-    con.execute("UPDATE emp_subs SET day=?, sent_today=? WHERE user_id=?", (today, sent + 1, sub["user_id"]))
+    B.DL.finish(con,"emp",uid,ids,"sent")
+    con.execute("DELETE FROM emp_queue WHERE user_id=? AND anketa_id=?",(uid,aid))
+    con.execute("UPDATE emp_subs SET day=?, sent_today=? WHERE user_id=?",(today,sent+1,uid))
+    con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"emp_sent",str(aid)))
     con.commit()
-    B.event(con, sub["user_id"], "emp_sent", str(row["id"]))
     return "sent"
 
 
 def emp_notify(con, aid):
-    if EMP_MODE not in ("test", "on"):
+    if EMP_MODE not in ("test","on"):
         return
-    row = con.execute("SELECT * FROM anketa WHERE id=? AND active=1", (aid,)).fetchone()
+    row=con.execute("SELECT * FROM anketa WHERE id=? AND active=1",(aid,)).fetchone()
     if not row:
         return
-    d = json.loads(row["data"])
+    d=json.loads(row["data"])
+    targets=[]
     for sub in con.execute("SELECT * FROM emp_subs WHERE active=1").fetchall():
-        if sub["user_id"] == row["user_id"] or not emp_allowed(sub["user_id"]):
+        uid=sub["user_id"]
+        if uid==row["user_id"] or not emp_allowed(uid) or B.DL.seen(con,"emp",uid,aid):
             continue
-        if emp_matches(d, json.loads(sub["query"])):
-            emp_deliver(con, sub, row, d)
+        try:
+            matches=emp_matches(d,json.loads(sub["query"]))
+        except (ValueError,TypeError):
+            B.log.warning("invalid employer subscription user=%s",uid)
+            continue
+        if matches:
+            targets.append(sub)
+            con.execute("INSERT OR IGNORE INTO emp_queue VALUES(?,?,?)",(uid,aid,int(time.time())))
+    con.commit()
+    for sub in targets:
+        try:
+            emp_deliver(con,sub,row,d)
+        except Exception:
+            B.log.exception("employer delivery %s to %s; queued",aid,sub["user_id"])
 
 
 def emp_digest(con, uid, force=False):
-    rows = con.execute("SELECT a.* FROM emp_queue q JOIN anketa a ON a.id=q.anketa_id "
-                       "WHERE q.user_id=? AND a.active=1 ORDER BY a.id DESC", (uid,)).fetchall()
-    sub = con.execute("SELECT * FROM emp_subs WHERE user_id=?", (uid,)).fetchone()
-    con.execute("DELETE FROM emp_queue WHERE user_id=?", (uid,))
-    con.commit()
-    if not rows or not sub or not (sub["active"] or force):
-        return
-    q = json.loads(sub["query"])
-    n = len(rows)
+    sub=con.execute("SELECT * FROM emp_subs WHERE user_id=?",(uid,)).fetchone()
+    if not sub or not (sub["active"] or force):
+        return 0
+    rows=con.execute("SELECT a.* FROM emp_queue q JOIN anketa a ON a.id=q.anketa_id "
+                     "WHERE q.user_id=? AND a.active=1 ORDER BY a.id DESC",(uid,)).fetchall()
+    q=json.loads(sub["query"])
+    rows=[r for r in rows if not B.DL.seen(con,"emp",uid,r["id"]) and emp_matches(json.loads(r["data"]),q)]
+    if not rows:
+        con.execute("DELETE FROM emp_queue WHERE user_id=?",(uid,))
+        con.commit()
+        return 0
+    shown,remaining=rows[:10],rows[10:]
+    n=len(shown)
     lines = [f"🆕 <b>{n} {B.plural(n, 'новая анкета', 'новые анкеты', 'новых анкет')}</b> · "
              f"<i>{html.escape(emp_q_title(q))}</i>", ""]
-    shown = rows[:10]
     lines += [emp_line(r, json.loads(r["data"])) + "\n" for r in shown]
+    if remaining:
+        lines.append(f"<i>Ещё {len(remaining)} — в следующей сводке.</i>")
     btns = [(f"📩 Связаться №{r['id']}", f"ae:c:{r['id']}") for r in shown]
     kbrows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [[("⚙️ Изменить запрос", "ae:new"), ("🔕 Выключить", "ae:off")]]
-    B.send(uid, "\n".join(lines), B.kb(kbrows))
-    B.event(con, uid, "emp_digest", str(n))
+    text,markup="\n".join(lines),B.kb(kbrows)
+    ids=B.DL.claim(con,"emp",uid,[r["id"] for r in shown])
+    if not ids: return 0
+    try:
+        B.send(uid,text,markup)
+    except B.TgUncertain:
+        B.DL.record_uncertain(con,"emp",uid,ids)
+        return 0
+    except B.TgError as e:
+        B.DL.release(con,"emp",uid,ids)
+        if B.DL.terminal(e):
+            con.execute("UPDATE emp_subs SET active=0 WHERE user_id=?",(uid,))
+            con.commit()
+            return 0
+        raise
+    B.DL.finish(con,"emp",uid,ids,"sent")
+    retain=[r["id"] for r in remaining]
+    if retain:
+        con.execute("DELETE FROM emp_queue WHERE user_id=? AND anketa_id NOT IN ("+",".join("?" for _ in retain)+")",(uid,*retain))
+    else:
+        con.execute("DELETE FROM emp_queue WHERE user_id=?",(uid,))
+    con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"emp_digest",str(n)))
+    con.commit()
+    return n
 
 
 def emp_tick(con):
     try:
+        cleanup_tick(con)
+        for row in con.execute("SELECT anketa_id FROM anketa_notify_pending LIMIT 10").fetchall():
+            try: notify_published(con,row["anketa_id"])
+            except Exception: B.log.exception("anketa pending notify %s",row["anketa_id"])
         followup_tick(con)
     except Exception:
         B.log.exception("anketa followup_tick")
     if EMP_MODE not in ("test", "on"):
         return
-    now = B.msk_now()
-    if now.tm_hour not in EMP_DIGEST_HOURS:
-        return
-    slot = time.strftime("%Y-%m-%d ", now) + str(now.tm_hour)
-    done = con.execute("SELECT value FROM state WHERE key='emp_digest_slot'").fetchone()
-    if done and done["value"] == slot:
-        return
-    con.execute("INSERT INTO state(key, value) VALUES('emp_digest_slot', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (slot,))
-    con.commit()
-    for r in con.execute("SELECT DISTINCT user_id FROM emp_queue").fetchall():
-        try:
-            emp_digest(con, r["user_id"])
-        except Exception:
-            B.log.exception("emp_digest %s", r["user_id"])
+    now=B.msk_now()
+    if now.tm_hour in EMP_DIGEST_HOURS:
+        slot=time.strftime("%Y-%m-%d ",now)+str(now.tm_hour)
+        B.DL.run_slot(con,"emp",slot,"emp_digest_slot","emp_queue","emp_subs",emp_digest)
 
 
 def admin_empsubs(con, chat_id):

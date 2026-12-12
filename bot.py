@@ -25,6 +25,8 @@ import remind as RM
 import zp as ZP
 import texts as T
 import ymconv as YM
+import membership as MB
+import delivery as DL
 
 log = logging.getLogger("ddbot")
 
@@ -46,11 +48,22 @@ SOURCE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # С сайта /zarplata/: к метке источника дописаны профессия и опыт — «ya_123-kalyan-1to3», «vk_ads_bot-bar-none».
 # Бот не спрашивает их заново: остаётся выбрать район, и сразу результат.
 PRESET_RE = re.compile(r"^(.*)-([a-z]+)-(none|lt1|1to3|gt3)$")
+SITE_ENTRY_RE = re.compile(r"^(site_(?:geo|salary)_[a-z0-9_]{1,39})(?:-(podbor|salary))?$")
 
 
 # ---------- Telegram API ----------
 
 class TgError(Exception):
+    pass
+
+
+class TgBlocked(TgError):
+    """Telegram explicitly reports that the recipient blocked the bot."""
+    pass
+
+
+class TgUncertain(TgError):
+    """Telegram may have accepted a non-idempotent request, but no reply was confirmed."""
     pass
 
 
@@ -107,9 +120,15 @@ def tg(method, **params):
     timeout = params.get("timeout", 0) + 15
     path = f"/bot{TOKEN}/{method}"
     attempts = 4
+    non_idempotent = method.startswith(("send", "forward", "copy")) or method == "createChatInviteLink"
     for attempt in range(1, attempts + 1):
         c = _conn(kind, timeout)
+        started = False
         try:
+            # Connection failure before a request is sent is safe to retry.
+            if c.sock is None:
+                c.connect()
+            started = True
             c.request("POST", path, body=body, headers={"Content-Type": "application/json"})
             r = c.getresponse()
             raw = r.read()
@@ -117,16 +136,28 @@ def tg(method, **params):
         except (OSError, http.client.HTTPException) as e:
             c.close()
             _conns.pop(kind, None)
+            # Sending another request after a lost response can make a duplicate.
+            if non_idempotent and started:
+                raise TgUncertain(f"{method}: confirmation lost ({e.__class__.__name__})") from e
             if attempt == attempts:
-                raise TgError(f"{method}: {e.__class__.__name__}: {e}")
+                raise TgError(f"{method}: {e.__class__.__name__}: {e}") from e
             log.warning("%s: %s, повтор %s", method, e.__class__.__name__, attempt)
             time.sleep(min(attempt, 3))
     try:
         res = json.loads(raw.decode())
-    except ValueError:
-        raise TgError(f"{method}: bad response")
+        if not isinstance(res,dict) or "ok" not in res:
+            raise ValueError("unexpected response")
+    except (ValueError, UnicodeError) as e:
+        cls = TgUncertain if non_idempotent else TgError
+        raise cls(f"{method}: bad response") from e
     if not res.get("ok"):
-        raise TgError(f"{method}: {res.get('description')}")
+        description = res.get("description") or ""
+        cls = TgBlocked if (res.get("error_code") == 403 and method.startswith("send")
+                            and "bot was blocked by the user" in description.lower()) else TgError
+        raise cls(f"{method}: {description}")
+    if "result" not in res:
+        cls = TgUncertain if non_idempotent else TgError
+        raise cls(f"{method}: missing result")
     return res["result"]
 
 
@@ -194,6 +225,13 @@ def db_connect(path=None):
     con.executescript(RM.SCHEMA)
     con.executescript(PO.SCHEMA)
     con.executescript(IV.SCHEMA)
+    con.executescript(MB.SCHEMA)
+    con.executescript(DL.SCHEMA)
+    MB.migrate(con)
+    DL.recover(con)
+    AN.recover_publications(con)
+    PO.recover_publications(con)
+    RM.recover(con)
     con.commit()
     return con
 
@@ -206,7 +244,7 @@ def touch_user(con, uid, source=None):
                     (uid, source or "direct", now, now))
     else:
         # источник запоминаем по первому заходу, чтобы не перебивать статистику
-        if source and row["source"] == "direct":
+        if source and row["source"] == "direct" and not con.execute("SELECT 1 FROM membership WHERE user_id=? AND baseline_at IS NOT NULL", (uid,)).fetchone():
             con.execute("UPDATE users SET source=? WHERE id=?", (source, uid))
         con.execute("UPDATE users SET last_seen=? WHERE id=?", (now, uid))
     con.commit()
@@ -319,24 +357,135 @@ def first_line(text, limit=70):
 
 def is_subscribed(uid):
     try:
-        m = tg("getChatMember", chat_id=CHANNEL, user_id=uid)
+        return MB.status(tg("getChatMember", chat_id=CHANNEL, user_id=uid))
     except TgError as e:
         log.warning("getChatMember failed: %s", e)
-        return False
-    st = m.get("status")
-    return st in ("creator", "administrator", "member") or (st == "restricted" and m.get("is_member"))
+        return None
 
 
-def member(con, uid, max_age=1800):
-    """Подписан ли на канал — с кешем в users, чтобы не дёргать Telegram на каждую вакансию."""
-    r = con.execute("SELECT member, member_at FROM users WHERE id=?", (uid,)).fetchone()
+def member(con, uid, max_age=1800, initial=False):
+    r = con.execute("SELECT current, observed_at, attempted_at FROM membership WHERE user_id=?", (uid,)).fetchone()
     now = int(time.time())
-    if r and r["member_at"] and now - r["member_at"] < max_age and r["member"] is not None:
-        return bool(r["member"])
+    if not initial and r and r["observed_at"] and now - r["observed_at"] < max_age and (r["attempted_at"] or 0) <= r["observed_at"]:
+        return bool(r["current"])
     ok = is_subscribed(uid)
-    con.execute("UPDATE users SET member=?, member_at=? WHERE id=?", (int(ok), now, uid))
+    con.execute("INSERT INTO membership(user_id,attempted_at) SELECT id,? FROM users WHERE id=? ON CONFLICT(user_id) DO UPDATE SET attempted_at=excluded.attempted_at", (now, uid))
     con.commit()
+    if MB.observe(con, uid, ok, initial=initial):
+        YM.on_subscribed(con, uid)
     return ok
+
+
+def pending_blocked(con, uid):
+    return con.execute("SELECT 1 FROM state WHERE key=?", (f"pending_blocked:{uid}",)).fetchone() is not None
+
+
+def set_pending_blocked(con, uid, blocked):
+    key = f"pending_blocked:{uid}"
+    if blocked:
+        con.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?, '1')", (key,))
+    else:
+        con.execute("DELETE FROM state WHERE key=?", (key,))
+    con.commit()
+
+
+def complete_pending(con, uid):
+    if pending_blocked(con, uid):
+        return
+    try:
+        _complete_pending(con, uid)
+    except TgBlocked:
+        set_pending_blocked(con, uid, True)
+        log.info("pending membership %s: paused until bot is unblocked", uid)
+
+
+def _complete_pending(con, uid):
+    pending = con.execute("SELECT * FROM pending_full WHERE user_id=?", (uid,)).fetchone()
+    failure = None
+    if pending:
+        key=f"full_sending:{uid}"
+        if con.execute("SELECT 1 FROM state WHERE key=?",(key,)).fetchone():
+            # The previous process stopped during the send; the user may already
+            # have received it. A deliberate request via the result button still works.
+            con.execute("DELETE FROM pending_full WHERE user_id=?",(uid,))
+            con.execute("DELETE FROM state WHERE key=?",(key,))
+            con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"full_uncertain",pending["profession"]))
+            con.commit()
+        else:
+            body=full_text(con,pending["profession"])
+            markup=final_kb(uid)
+            con.execute("INSERT INTO state(key,value) VALUES(?,?)",(key,pending["profession"]))
+            con.commit()
+            try:
+                send(pending["chat_id"],body,markup)
+            except TgUncertain:
+                con.execute("DELETE FROM pending_full WHERE user_id=?",(uid,))
+                con.execute("DELETE FROM state WHERE key=?",(key,))
+                con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"full_uncertain",pending["profession"]))
+                con.commit()
+                log.warning("full result confirmation lost for %s",uid)
+            except TgError as exc:
+                con.execute("DELETE FROM state WHERE key=?",(key,))
+                con.commit()
+                if isinstance(exc, TgBlocked):
+                    raise
+                failure=exc
+            else:
+                con.execute("DELETE FROM pending_full WHERE user_id=?",(uid,))
+                con.execute("DELETE FROM state WHERE key IN (?,?)",(key,f"rm_pending:{uid}"))
+                con.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (f"full_auto:{uid}",pending["profession"]))
+                con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"full",pending["profession"]))
+                con.commit()
+    sub = con.execute("SELECT * FROM subs WHERE user_id=? AND active=1 AND paused_at IS NOT NULL", (uid,)).fetchone()
+    if sub:
+        resume_sub(con, uid, confirm=True)
+    if failure is not None:
+        raise failure
+
+
+def membership_update(con, cm):
+    chat = cm.get("chat", {})
+    if not (str(chat.get("id")) == str(CHANNEL) or
+            channel_username() and (chat.get("username") or "").lower() == channel_username().lower()):
+        return
+    new = cm.get("new_chat_member", {})
+    user = new.get("user", {})
+    uid = user.get("id")
+    if not uid or user.get("is_bot") or not get_user(con, uid):
+        return
+    old, state = MB.status(cm.get("old_chat_member", {})), MB.status(new)
+    if old is None or state is None or old == state:
+        return
+    if MB.observe(con, uid, state, cm.get("date"), previous=old):
+        YM.on_subscribed(con, uid)
+    latest = con.execute("SELECT current, observed_at FROM membership WHERE user_id=?", (uid,)).fetchone()
+    if state and latest and latest["current"] == 1:
+        complete_pending(con, uid)
+
+
+_next_membership = 0
+
+def membership_tick(con):
+    global _next_membership
+    if time.time() < _next_membership:
+        return
+    _next_membership = time.time() + 60
+    pending = """((EXISTS(SELECT 1 FROM pending_full p WHERE p.user_id=u.id)
+                 OR EXISTS(SELECT 1 FROM subs s WHERE s.user_id=u.id AND s.active=1 AND s.paused_at IS NOT NULL))
+                 AND NOT EXISTS(SELECT 1 FROM state WHERE key='pending_blocked:' || u.id))"""
+    for condition, count in ((pending, 20), ("NOT " + pending, 10)):
+        rows = con.execute(f"""SELECT u.id FROM users u LEFT JOIN membership m ON m.user_id=u.id
+            WHERE {condition} ORDER BY COALESCE(m.attempted_at,0), u.id LIMIT ?""", (count,)).fetchall()
+        for r in rows:
+            uid = r["id"]
+            try:
+                if member(con, uid, 0) is True:
+                    complete_pending(con, uid)
+            except TgError as e:
+                log.warning("pending membership %s: %s", uid, e)
+
+
 
 
 # Вход в подборку для обычного пользователя — кнопкой, без команд.
@@ -353,21 +502,49 @@ def podbor_allowed(uid):
     return PODBOR_FOR_ALL or uid in ADMIN_IDS or uid in TESTER_IDS
 
 
-def professions_kb(uid=None):
+def anketa_menu_btn(con, uid):
+    if uid is None or not AN.allowed(uid):
+        return None
+    title = "📝 Моя анкета" if con is not None and AN.my_anketa(con, uid) else "📝 Создать анкету соискателя"
+    return (title, "an:start")
+
+
+def home_kb(con, uid):
+    rows = [[PODBOR_BTN]] if podbor_allowed(uid) else []
+    rows.append([("💰 Узнать свою зарплату", "salary:start")])
+    anketa = anketa_menu_btn(con, uid)
+    if anketa:
+        rows.append([anketa])
+    if IV.enabled() and IV.allowed(uid, con):
+        rows.append([IV.menu_btn()])
+    rows.append([("🏪 Я работодатель", "emp")])
+    return kb(rows)
+
+
+def professions_kb(uid=None, con=None, back=False):
     keys = list(T.PROFESSIONS)
     rows = []
     for i in range(0, len(keys), 2):
         rows.append([(f"{T.PROFESSIONS[k]['emoji']} {T.PROFESSIONS[k]['name']}", f"p:{k}")
                      for k in keys[i:i + 2]])
-    # подборка — под профессиями: кто пришёл с рекламы «узнай зарплату», сначала видит профессии
+    # Реклама зарплат ведёт сразу к выбору профессии; другие возможности остаются доступны.
     if uid is not None and podbor_allowed(uid):
         rows.append([PODBOR_BTN])
-    if uid is not None and AN.allowed(uid):
-        rows.append([("📝 Моя анкета", "an:start")])
-    if uid is not None and IV.enabled() and IV.allowed(uid):
+    anketa = anketa_menu_btn(con, uid)
+    if anketa:
+        rows.append([anketa])
+    if uid is not None and IV.enabled() and IV.allowed(uid, con):
         rows.append([IV.menu_btn()])
     rows.append([("🏪 Я работодатель", "emp")])
+    if back:
+        rows.append([("⬅️ Главное меню", "home:start")])
     return kb(rows)
+
+
+def salary_source(source):
+    """Only known salary campaigns bypass the general screen; ordinary channel links don't."""
+    return bool(source and (source.startswith(("tgton_", "vk_", "salary_", "zarplata_"))
+                            or source in {"ya_direct", "share", "salary", "zarplata"}))
 
 
 SHARE_TEXT = ("Узнай, сколько платят в HoReCa в Москве и МО за смену — "
@@ -428,22 +605,32 @@ def full_text(con, prof_key):
 
 
 def welcome(con, uid):
-    """Текст приветствия: с рекламы — про зарплату, как в объявлении; остальным — общий."""
     return T.WELCOME.format(privacy=T.PRIVACY_URL)
+
+
+def salary_welcome():
+    return T.SALARY_WELCOME.format(privacy=T.PRIVACY_URL)
 
 
 def on_start(con, msg):
     uid = msg["from"]["id"]
     parts = (msg.get("text") or "").split(maxsplit=1)
     payload = parts[1] if len(parts) > 1 else ""
+    site_entry = SITE_ENTRY_RE.fullmatch(payload)
+    if site_entry:
+        payload = site_entry[1]
     preset = None
     m = PRESET_RE.match(payload)
     if m and m.group(2) in T.PROFESSIONS:
         payload, preset = m.group(1), (m.group(2), m.group(3))
     src, ym_cid = YM.parse(payload)   # ya_<ClientID> / yc_<yclid> → ya_direct
     source = src if SOURCE_RE.match(src or "") else None
+    new_user = get_user(con, uid) is None
     touch_user(con, uid, source)
+    if new_user:
+        member(con, uid, 0, initial=True)
     event(con, uid, "start", source or "")
+    RM.record_flow(con, uid, "other")
     if ym_cid:
         try:
             YM.on_start(con, uid, ym_cid)
@@ -462,67 +649,150 @@ def on_start(con, msg):
             return
         AN.st_set(con, f"an:{uid}", None)   # /start посреди анкеты — начинаем с чистого листа
         AN.st_set(con, f"ac:{uid}", None)
+    if site_entry and site_entry[2] == "podbor":
+        if podbor_allowed(uid):
+            event(con, uid, "pb_start")
+            RM.record_flow(con, uid, "podbor")
+            pb_open(con, uid, chat)
+        else:
+            send(chat, "Свежие вакансии Москвы и МО доступны в канале.",
+                 kb([[("📢 Смотреть вакансии", CHANNEL_INVITE)]]))
+        return
     if preset:   # профессия и опыт уже выбраны на сайте — один вопрос про район
         prof, exp = preset
         p = T.PROFESSIONS[prof]
         set_user(con, uid, profession=prof, exp=exp)
         event(con, uid, "profession", prof)
+        event(con, uid, "salary_experience", exp)
         event(con, uid, "preset", f"{prof}:{exp}")
+        RM.record_flow(con, uid, "salary_preset", prof=prof, exp=exp)
         exp_txt = "" if prof == "staff" else f" · опыт: {T.EXPERIENCE[exp].lower()}"   # хозу опыт на сайте не спрашиваем
         send(chat, f"{p['emoji']} <b>{p['name']}</b>{exp_txt}\n\n"
                    f"Осталось одно — {T.ASK_REGION[2:].lower()}",
              kb([[(name, f"e:{prof}:{k}:{exp}") for k, name in T.REGIONS.items()]]))
         return
-    send(chat, welcome(con, uid), professions_kb(uid))
+    if salary_source(source) or (site_entry and site_entry[2] == "salary"):
+        RM.record_flow(con, uid, "salary_begin")
+        send(chat, salary_welcome(), professions_kb(uid, con, back=True))
+    else:
+        RM.record_flow(con, uid, "home")
+        send(chat, welcome(con, uid), home_kb(con, uid))
 
 
-def retention(con, days=3, limit=400):
-    """По меткам: сколько из подписавшихся через бота ≥3 дня назад сейчас в канале.
-    Статус берём из кеша (до 6 ч), проверяем не больше limit человек за раз."""
-    old = int(time.time()) - days * 86400
-    rows = con.execute("SELECT id, source FROM users WHERE subscribed=1 AND sub_at IS NOT NULL AND sub_at<=? "
-                       "ORDER BY sub_at DESC LIMIT ?", (old, limit)).fetchall()
-    out = {}
-    for r in rows:
-        k, n = out.get(r["source"], (0, 0))
-        out[r["source"]] = (k + member(con, r["id"], 6 * 3600), n + 1)
-    return out
+def pct(n, d):
+    return f"{100*n/d:.1f}%" if d else "—"
+
+
+def funnel(con, stages, since=0):
+    # Unique users at each recorded stage, in the selected reporting period.
+    return " → ".join(f"{label} {con.execute('SELECT COUNT(DISTINCT user_id) FROM events WHERE type=? AND ts>=?', (kind, since)).fetchone()[0]}"
+                      for kind, label in stages)
+
+
+def anketa_funnel(con, since=0):
+    # Count people who opened a new application in the reporting period.
+    # Subsequent stages must have actually been recorded in order.
+    row = con.execute("""WITH opened AS (
+        SELECT user_id, MIN(rowid) AS step FROM events
+        WHERE type='anketa_open' AND ts>=? GROUP BY user_id
+    ), begun AS (
+        SELECT o.user_id, MIN(e.rowid) AS step FROM opened o
+        JOIN events e ON e.user_id=o.user_id AND e.rowid>o.step
+        WHERE e.type='anketa_consent' GROUP BY o.user_id
+    ), filled AS (
+        SELECT b.user_id, MIN(e.rowid) AS step FROM begun b
+        JOIN events e ON e.user_id=b.user_id AND e.rowid>b.step
+        WHERE e.type='anketa_preview' GROUP BY b.user_id
+    ), published AS (
+        SELECT f.user_id FROM filled f
+        JOIN events e ON e.user_id=f.user_id AND e.rowid>f.step
+        WHERE e.type='anketa_created' GROUP BY f.user_id
+    ) SELECT (SELECT COUNT(*) FROM opened), (SELECT COUNT(*) FROM begun),
+             (SELECT COUNT(*) FROM filled), (SELECT COUNT(*) FROM published)""", (since,)).fetchone()
+    return " → ".join(f"{label} {count}" for label, count in zip(
+        ("Открыли", "начали", "заполнили", "опубликовали"), row))
+
+
+def stats_period(text, now=None):
+    now = int(time.time()) if now is None else now
+    args = set((text or "").lower().split()[1:])
+    if args & {"день", "day", "today", "сегодня"}:
+        return now - (now + 3 * 3600) % 86400, "за сегодня (МСК)", True
+    if args & {"неделя", "week", "7д"}:
+        return now - 7 * 86400, "за 7 дней", True
+    return 0, "за всё время", "все" in args or "all" in args
 
 
 def on_stats(con, msg):
     if msg["from"]["id"] not in ADMIN_IDS:
         return
     q = lambda sql, *a: con.execute(sql, a).fetchall()
-    week = int(time.time()) - 7 * 86400
-    total = q("SELECT COUNT(*) c FROM users")[0]["c"]
-    subs = q("SELECT COUNT(*) c FROM users WHERE subscribed=1")[0]["c"]
-    new7 = q("SELECT COUNT(*) c FROM users WHERE first_seen>=?", week)[0]["c"]
-    by_src = q("SELECT source, COUNT(*) c, SUM(subscribed) s, MAX(first_seen) last FROM users "
-               "GROUP BY source ORDER BY c DESC")
-    fresh = int(time.time()) - 14 * 86400          # метка без новых людей 14 дней — в архив одной строкой
-    full = "все" in (msg.get("text") or "")        # /stats все — показать всё списком
+    now = int(time.time())
+    since, title, full = stats_period(msg.get("text"), now)
+    by_src = q("""SELECT u.source, COUNT(*) c, COALESCE(SUM(u.subscribed),0) s, MAX(u.first_seen) last,
+                  SUM(CASE WHEN m.joined_at IS NOT NULL OR (m.baseline=0 AND u.subscribed=1 AND m.inferred=1) THEN 1 ELSE 0 END) joined,
+                  SUM(CASE WHEN m.baseline=1 THEN 1 ELSE 0 END) already,
+                  SUM(CASE WHEN m.current=1 AND COALESCE(m.attempted_at,0)<=m.observed_at THEN 1 ELSE 0 END) current,
+                  SUM(CASE WHEN m.current=0 AND COALESCE(m.attempted_at,0)<=m.observed_at AND
+                    (m.joined_at IS NOT NULL OR (m.baseline=0 AND m.inferred=1)) THEN 1 ELSE 0 END) departed,
+                  SUM(CASE WHEN m.current IS NULL OR COALESCE(m.attempted_at,0)>m.observed_at THEN 1 ELSE 0 END) unknown
+                  FROM users u LEFT JOIN membership m ON u.id=m.user_id
+                  WHERE u.first_seen>=? GROUP BY u.source ORDER BY c DESC""", since)
+    sums = lambda key: sum(r[key] or 0 for r in by_src)
+    total, subs, joined = sums("c"), sums("s"), sums("joined")
+    fresh = now - 14 * 86400
     live = [r for r in by_src if full or (r["last"] or 0) >= fresh]
     dead = [r for r in by_src if r not in live]
-    by_prof = q("SELECT profession, COUNT(*) c FROM users WHERE profession IS NOT NULL "
-                "GROUP BY profession ORDER BY c DESC")
-    lines = [f"📊 <b>Статистика бота</b>",
-             f"Всего: {total} · за 7 дней: {new7} · подписались через бота: {subs}", "",
-             "<b>Источники</b> (пришли / подписались):"]
-    ret = retention(con)
-    def ret_txt(src):
-        k, n = ret.get(src, (0, 0))
-        return f" · через 3 дн. в канале {k}/{n}" if n else ""
-    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['s'] or 0}{ret_txt(r['source'])}"
+    lines = [f"📊 <b>Статистика бота — {title}</b>",
+             f"Пришли: {total}" + (f" · за 7 дней: {q('SELECT COUNT(*) FROM users WHERE first_seen>=?', now-7*86400)[0][0]}" if not since else ""),
+             "", "<b>👥 Подписки</b>",
+             f"Вступили{' из пришедших' if since else ''}: {joined} · конверсия: {pct(joined,total)}",
+             f"Всего учтено подписок: {subs}",
+             f"Уже были в канале: {sums('already')}",
+             f"Сейчас в канале: {sums('current')} · отписались: {sums('departed')} · не проверены: {sums('unknown')}"]
+    if since:
+        changes = q("""SELECT COUNT(DISTINCT CASE WHEN member=1 THEN user_id END),
+            COUNT(DISTINCT CASE WHEN member=0 THEN user_id END)
+            FROM membership_events WHERE ts>=?""", since)[0]
+        lines.insert(4, f"За период: вступили {changes[0]} · вышли {changes[1]}")
+    for d in (3, 7):
+        k, n, uncertain = MB.retention(con, d, now=now, since=since)
+        lines.append(f"Остались через {d} дн.: {pct(k,n)}" + (f" ({k}/{n})" if n else "") + (f" · не проверены {uncertain}" if uncertain else ""))
+    lines += ["", "<b>Источники</b> (пришли / вступили / конверсия)"]
+    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['joined']} / {pct(r['joined'],r['c'])}"
+              + (f" · учтено {r['s']}" if r['s'] != r['joined'] else "")
               for r in live] or ["—"]
     if dead:
-        lines.append(f"• архив ({html.escape(', '.join(r['source'] or '—' for r in dead))}): "
-                     f"{sum(r['c'] for r in dead)} / {sum(r['s'] or 0 for r in dead)} · /stats все")
+        c, j, s = sum(r["c"] for r in dead), sum(r["joined"] for r in dead), sum(r["s"] for r in dead)
+        lines.append(f"• архив ({html.escape(', '.join(r['source'] or '—' for r in dead))}): {c} / {j} / {pct(j,c)}" + (f" · учтено {s}" if s != j else "") + " · /stats все")
+    lines += ["", "<b>💰 Воронка зарплаты</b>",
+              funnel(con, [("profession","профессия"),("salary_region","район"),("salary_experience","опыт"),
+                           ("result","результат"),("salary_open","открыть"),("need_sub","нужна подписка"),("full","полный разбор")], since),
+              "", "<b>🔎 Воронка подбора вакансий</b>",
+              funnel(con, [("pb_start","старт"),("pb_p","профессия"),("pb_w","место"),("pb_e","опыт"),
+                           ("pb_s","ставка"),("pb_g","график"),("podbor","подборка"),("sub_on","запрос рассылки"),("sub_ready","рассылка включена")], since),
+              "", "<b>📝 Воронка анкет</b>", anketa_funnel(con, since)]
     lines += ["", "<b>Профессии</b>:"]
+    by_prof = q("SELECT profession, COUNT(*) c FROM users WHERE profession IS NOT NULL AND first_seen>=? "
+                "GROUP BY profession ORDER BY c DESC", since)
     lines += [f"• {T.PROFESSIONS.get(r['profession'], {}).get('name', r['profession'])}: {r['c']}"
               for r in by_prof] or ["—"]
-    posts = q("SELECT COUNT(*) c FROM posts WHERE closed=0")[0]["c"]
-    lines += ["", f"Вакансий в базе бота: {posts}", YM.stats_line(con), RM.stats_line(con), IV.stats_line(con)]
-    send(msg["chat"]["id"], "\n".join(lines))
+    posts = q("SELECT COUNT(*) FROM posts WHERE closed=0")[0][0]
+    if since:
+        period_posts = q("SELECT COUNT(*) FROM posts WHERE date>=?", since)[0][0]
+        lines += ["", f"Вакансий опубликовано: {period_posts} · в базе: {posts}"]
+    else:
+        lines += ["", f"Вакансий в базе бота: {posts}"]
+    lines += [YM.stats_line(con, since), RM.stats_line(con, since), IV.stats_line(con, since)]
+    lines += ["", "/stats · /stats день · /stats неделя"]
+    chunk = ""
+    for line in lines:
+        if chunk and len(chunk) + len(line) + 1 > 3900:
+            send(msg["chat"]["id"], chunk)
+            chunk = ""
+        chunk += ("\n" if chunk else "") + line
+    if chunk:
+        send(msg["chat"]["id"], chunk)
 
 
 def on_callback(con, cq):
@@ -531,7 +801,14 @@ def on_callback(con, cq):
     msg = cq.get("message") or {}
     chat_id = msg.get("chat", {}).get("id", uid)
     mid = msg.get("message_id")
+    new_user = get_user(con, uid) is None
     touch_user(con, uid)
+    if new_user:
+        member(con, uid, 0, initial=True)
+    RM.record_action(con, uid, data)
+    if data.startswith("f:") and data[2:] in T.PROFESSIONS:
+        con.execute("DELETE FROM state WHERE key IN (?,?)", (f"rm_pending:{uid}",f"full_sending:{uid}"))
+        con.commit()
     answer_text = None
     answered = False
     if not data.startswith("f:"):
@@ -558,14 +835,8 @@ def on_callback(con, cq):
     elif data.startswith("sb:") and podbor_allowed(uid):
         sub_callback(con, uid, chat_id, mid, data)
     elif data == "pb:start" and podbor_allowed(uid):
-        st = pb_get(con, uid)
-        if st.get("done") and st.get("prof") in T.PROFESSIONS:
-            m = send(chat_id, "…")
-            pb_show(con, uid, chat_id, m["message_id"], st)
-        else:
-            pb_set(con, uid, {})
-            send(chat_id, "🔎 <b>Подборка вакансий</b>\n\nОтветь на 5 коротких вопросов — покажу все вакансии "
-                          "из канала за неделю, которые тебе подходят.\n\nКем хочешь работать?", pb_prof_kb())
+        event(con, uid, "pb_start")
+        pb_open(con, uid, chat_id)
     elif data.startswith("pb:") and podbor_allowed(uid):
         pb_callback(con, uid, chat_id, mid, data)
     elif data.startswith("pm:") and uid in ADMIN_IDS:
@@ -577,8 +848,10 @@ def on_callback(con, cq):
             else:
                 PB.set_field(con, int(n), manual=True, city=PB.MOSCOW)
                 edit(chat_id, mid, vac_card(con, int(n)))
-    elif data == "restart":
-        edit(chat_id, mid, welcome(con, uid), professions_kb(uid))
+    elif data in ("restart", "salary:start"):
+        edit(chat_id, mid, salary_welcome(), professions_kb(uid, con, back=True))
+    elif data == "home:start":
+        edit(chat_id, mid, welcome(con, uid), home_kb(con, uid))
     elif data == "emp":
         event(con, uid, "employer")
         rows = [[("📋 Анкеты кандидатов", "ae:start")]] if AN.emp_allowed(uid) else []
@@ -593,34 +866,41 @@ def on_callback(con, cq):
         _, prof, reg = (data.split(":") + ["", "", ""])[:3]
         if prof in T.PROFESSIONS and reg in T.REGIONS:
             set_user(con, uid, region=reg)
+            event(con, uid, "salary_region", reg)
             rows = [[(name, f"e:{prof}:{reg}:{k}")] for k, name in T.EXPERIENCE.items()]
             edit(chat_id, mid, T.ASK_EXP, kb(rows))
     elif data.startswith("e:"):
         _, prof, reg, exp = (data.split(":") + ["", "", "", ""])[:4]
         if prof in T.PROFESSIONS and reg in T.REGIONS and exp in T.EXPERIENCE:
             set_user(con, uid, exp=exp, region=reg)
+            event(con, uid, "salary_region", reg)
+            event(con, uid, "salary_experience", exp)
             event(con, uid, "result", f"{prof}:{reg}:{exp}")
             edit(chat_id, mid, result_text(prof, reg, exp, con, uid),
                  kb([[("🔓 Открыть полный разбор", f"f:{prof}")],
                      [("🔁 Другая профессия", "restart")]]))
     elif data.startswith("f:") and data[2:] in T.PROFESSIONS:
         prof = data[2:]
-        if is_subscribed(uid):
-            u = get_user(con, uid)
-            if u and not u["subscribed"]:
-                set_user(con, uid, subscribed=1, sub_at=int(time.time()))
-                event(con, uid, "subscribed")
-            YM.on_subscribed(con, uid)
-            event(con, uid, "full", prof)
-            send(chat_id, full_text(con, prof), final_kb(uid))
+        event(con, uid, "salary_open", prof)
+        if member(con, uid, 0) is True:
+            pending = con.execute("SELECT * FROM pending_full WHERE user_id=?", (uid,)).fetchone()
+            if pending and pending["profession"] == prof:
+                complete_pending(con, uid)
+            elif not ((msg.get("text") or "").startswith(("🔒", "👋")) and
+                      con.execute("SELECT 1 FROM state WHERE key=? AND value=?", (f"full_auto:{uid}", prof)).fetchone()):
+                send(chat_id, full_text(con, prof), final_kb(uid))
+                con.execute("DELETE FROM pending_full WHERE user_id=?", (uid,))
+                con.commit()
+                event(con, uid, "full", prof)
         else:
+            con.execute("INSERT INTO pending_full VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET chat_id=excluded.chat_id, profession=excluded.profession", (uid, chat_id, prof))
+            con.commit()
             event(con, uid, "need_sub", prof)
             if mid and (msg.get("text") or "").startswith(("🔒", "👋")):
                 answer_text = T.NOT_SUBSCRIBED_YET
             else:
                 send(chat_id, T.NEED_SUB,
-                     kb([[("📢 Подписаться на канал", CHANNEL_INVITE)],
-                         [("✅ Я подписался", f"f:{prof}")]]))
+                     kb([[("📢 Подписаться на канал", CHANNEL_INVITE)]]))
     if not answered:
         _answer(cq["id"], answer_text)
 
@@ -652,11 +932,17 @@ def analyze_post(con, message_id, notify=False, use_gpt=True, force=False):
 
 
 def vac_card(con, n):
-    r = PB.get_vac(con, n)
+    r = con.execute("SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
+                    "WHERE v.message_id=?", (n,)).fetchone()
     if not r:
         return f"Пост №{n} в базе подборки не найден."
+    rows = [PB.for_query(r, {"prof":prof}) for prof in PB.row_profs(r)] if PB.structured_offers(r["text"]) else [r]
+    if not rows:
+        rows = [r]
+    # Admin inspection uses the same role-specific fields as selection.
+    descriptions = list(dict.fromkeys(PB.describe(offer, PROF_NAMES) for offer in rows))
     return (f"Пост <a href=\"{post_link(n)}\">№{n}</a> (разобрал: {r['parsed_by']}):\n"
-            f"{html.escape(PB.describe(r, PROF_NAMES))}")
+            + "\n".join(html.escape(x) for x in descriptions))
 
 
 def ask_admins(con, n, missing):
@@ -703,7 +989,7 @@ ADMIN_HELP = (
     "/stavka N сумма ед — поправить ставку (<code>/stavka 65 4000-6000 смена</code>)\n"
     "/reparse [дни] — переразобрать посты за 14 дней (или за указанные)\n\n"
     "🔔 <b>Подборка и рассылка</b>\n"
-    "/podbor — подборка вакансий (тест)\n"
+    "/podbor — подборка вакансий\n"
     "/rass — подписки на новые вакансии и очередь\n"
     "/testrass — показать себе рассылку, как её видит соискатель\n\n"
     "📰 <b>Дайджест</b>\n"
@@ -712,13 +998,14 @@ ADMIN_HELP = (
     "📋 <b>Анкеты</b>\n"
     "/anketa — пройти анкету соискателя\n"
     "/anketas — последние анкеты\n"
+    "/anketa_recover — проверка неподтверждённых публикаций\n"
     "/anketa_pin — сообщение с кнопкой для закрепа в чате\n"
     "/anketa_zavtra — прислать себе сейчас письмо «за сутки вышли новые вакансии» (тест)\n"
     "/kandidaty — анкеты глазами работодателя\n"
     "/empsubs — подписки работодателей\n\n"
     "🤝 <b>Позови друзей</b> (тест)\n"
     "/priglas_help — команды приглашений: экран, анонс, демо, выплата, /ref\n\n"
-    "📊 /stats — статистика бота (старые метки — в архиве; /stats все — полный список)\n"
+    "📊 /stats — статистика · /stats день · /stats неделя · /stats все\n"
     "❓ /help — этот список"
 )
 
@@ -771,18 +1058,13 @@ def on_admin(con, msg, text):
         return
     if cmd == "/podbor":
         uid = msg["from"]["id"]
-        st = pb_get(con, uid)
-        st.pop("wait", None)
-        if st.get("done") and st.get("prof") in T.PROFESSIONS:
-            r = send(chat, "…")
-            pb_show(con, uid, chat, r["message_id"], st)
-        else:
-            pb_set(con, uid, {})
-            send(chat, "🔎 <b>Подборка вакансий</b> (тест)\n\nКем хочешь работать?", pb_prof_kb())
+        pb_open(con, uid, chat)
     elif cmd == "/anketa_pin":
         AN.admin_pin(con, chat)
     elif cmd == "/anketas":
         AN.admin_list(con, chat)
+    elif cmd == "/anketa_recover":
+        AN.recover_admin(con,chat,args)
     elif cmd == "/anketa_zavtra":
         if not AN.followup_tick(con, force_uid=msg["from"]["id"]):
             send(chat, "Письма «на завтра» нет: опубликуй свою анкету (/anketa) — или под неё нет вакансий за 7 дней. "
@@ -898,34 +1180,69 @@ PB_SCHED = [("Сменный 2/2, 3/3", "shift"), ("Пятидневка 5/2", "
 PB_SCHED_NAMES = {k: n for n, k in PB_SCHED}
 
 
+def pb_q_prof(chat_id, mid):
+    edit(chat_id, mid, "🔎 <b>Подборка вакансий</b>\n\nОтветь на 5 коротких вопросов — покажу вакансии "
+         "из канала за неделю, которые тебе подходят.\n\n1/5 · Кем хочешь работать?", pb_prof_kb())
+
+
 def pb_q_place(chat_id, mid):
-    edit(chat_id, mid, "📍 Где удобно работать?",
-         kb([[("Москва", "pb:w:msk"), ("Подмосковье", "pb:w:mo")], [("Не важно", "pb:w:any")]]))
+    edit(chat_id, mid, "2/5 · 📍 Где удобно работать?",
+         kb([[("Москва", "pb:w:msk"), ("Подмосковье", "pb:w:mo")], [("Не важно", "pb:w:any")],
+             [("⬅️ Назад", "pb:b:p")]]))
 
 
 def pb_q_exp(chat_id, mid, prefix=""):
-    edit(chat_id, mid, prefix + "🧑‍🍳 Какой у тебя опыт?",
-         kb([[(name, f"pb:e:{k}")] for k, name in T.EXPERIENCE.items()]))
+    edit(chat_id, mid, prefix + "3/5 · 🧑‍🍳 Какой у тебя опыт?",
+         kb([[(name, f"pb:e:{k}")] for k, name in T.EXPERIENCE.items()] + [[("⬅️ Назад", "pb:b:w")]]))
 
 
 def pb_q_salary(chat_id, mid):
-    edit(chat_id, mid, "💰 Сколько хочешь за смену (минимум)?",
+    edit(chat_id, mid, "4/5 · 💰 Сколько хочешь за смену (минимум)?",
          kb([[(f"от {PB.money(v)} ₽" if v else "Не важно", f"pb:s:{v}") for v in PB_SALARY[i:i + 2]]
-             for i in range(0, len(PB_SALARY), 2)]))
+             for i in range(0, len(PB_SALARY), 2)] + [[("⬅️ Назад", "pb:b:e")]]))
 
 
 def pb_q_sched(chat_id, mid):
-    edit(chat_id, mid, "🕒 Какой график нужен?",
-         kb([[(n, f"pb:g:{k}")] for n, k in PB_SCHED]))
+    edit(chat_id, mid, "5/5 · 🕒 Какой график нужен?",
+         kb([[(n, f"pb:g:{k}")] for n, k in PB_SCHED] + [[("⬅️ Назад", "pb:b:s")]]))
 
 
-def pb_result_kb(sub_state="none", uid=None):
+def pb_q_city(chat_id, mid):
+    edit(chat_id, mid, "2/5 · 🏙 Напиши город, например: <b>Химки</b>",
+         kb([[("⬅️ Назад", "pb:b:w")]]))
+
+
+PB_ASK = {"p": pb_q_prof, "w": pb_q_place, "city": pb_q_city,
+          "e": pb_q_exp, "s": pb_q_salary, "g": pb_q_sched}
+PB_STEPS = (("p", "prof"), ("w", "place"), ("e", "exp"), ("s", "salary"), ("g", "schedule"))
+
+
+def pb_open(con, uid, chat_id):
+    m = send(chat_id, "…")
+    pb_continue(con, uid, chat_id, m["message_id"])
+
+
+def pb_continue(con, uid, chat_id, mid):
+    st = pb_get(con, uid)
+    if st.get("done") or st.get("prof") == "courier":
+        if st.get("prof") in T.PROFESSIONS and not st.get("step"):
+            pb_show(con, uid, chat_id, mid, st)
+            return
+    step = st.get("step") or ("city" if st.get("wait") == "city" else
+                              next((step for step, key in PB_STEPS if key not in st), "g"))
+    PB_ASK.get(step, pb_q_prof)(chat_id, mid)
+
+
+def pb_result_kb(sub_state="none", uid=None, offer_anketa=False):
     """sub_state: none — не подписан; same — подписан на этот запрос; other — подписан на другой."""
-    bell = {"none": ("🔔 Сообщать о новых под запрос", "sb:on"),
+    bell = {"none": ("🔔 Получать новые подходящие вакансии", "sb:on"),
             "same": ("🔕 Отписаться", "sb:off"),
-            "other": ("🔔 Сообщать по этому", "sb:on")}[sub_state]
+            "pending": ("📢 Подписаться на канал", CHANNEL_INVITE),
+            "other": ("🔔 Получать вакансии по этому запросу", "sb:on")}[sub_state]
     return kb([
         [bell],
+        *([[("🔕 Отменить рассылку", "sb:off")]] if sub_state == "pending" else []),
+        *([[("📝 Создать анкету соискателя", "an:start")]] if offer_anketa else []),
         [("📍 Место", "pb:c:w"), ("💰 Ставка", "pb:c:s")],
         [("🕒 График", "pb:c:g"), ("🧑‍🍳 Опыт", "pb:c:e")],
         [("🆕 Новый поиск", "pb:new")],
@@ -934,10 +1251,12 @@ def pb_result_kb(sub_state="none", uid=None):
 
 
 def sub_state(con, uid, st):
-    r = con.execute("SELECT query, active FROM subs WHERE user_id=?", (uid,)).fetchone()
+    r = con.execute("SELECT query, active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
     if not r or not r["active"]:
         return "none"
-    return "same" if json.loads(r["query"]) == pb_query(st) else "other"
+    if json.loads(r["query"]) != pb_query(st):
+        return "other"
+    return "pending" if r["paused_at"] is not None else "same"
 
 
 COURIER_TEXT = (
@@ -963,49 +1282,71 @@ def pb_show(con, uid, chat_id, mid, st):
     state = sub_state(con, uid, st)
     if state == "same":
         text += "\n\n🔔 <i>Ты подписан: новые вакансии под этот запрос бот пришлёт сам.</i>"
-    edit(chat_id, mid, text, pb_result_kb(state, uid))
+    elif state == "pending":
+        text += "\n\n🔔 <i>Запрос сохранён. Рассылка включится автоматически после подтверждения подписки на канал.</i>"
+    else:
+        text += "\n\n🔔 Включи персональную рассылку, и я сообщу, когда появится подходящая вакансия."
+    offer_anketa = AN.allowed(uid) and not AN.my_anketa(con, uid)
+    if offer_anketa:
+        text += "\n\n📝 Создай анкету, чтобы работодатели сами могли с тобой связаться."
+    edit(chat_id, mid, text, pb_result_kb(state, uid, offer_anketa))
     event(con, uid, "podbor", json.dumps(st, ensure_ascii=False))
 
 
 # порядок вопросов; после первой выдачи (done) меняется только один параметр и сразу новая выдача
-PB_NEXT = {"p": pb_q_place, "w": pb_q_exp, "e": pb_q_salary, "s": pb_q_sched}
+PB_NEXT = {"p": "w", "w": "e", "e": "s", "s": "g"}
 
 
 def pb_after(con, uid, chat_id, mid, st, step):
+    event(con, uid, "pb_" + step)
     if st.get("done") or step == "g":
         st["done"] = True
         st.setdefault("place", "any")
+        st.pop("step", None)
+        st.pop("wait", None)
+        pb_set(con, uid, st)
         pb_show(con, uid, chat_id, mid, st)
     else:
-        PB_NEXT[step](chat_id, mid)
+        st["step"] = PB_NEXT[step]
+        pb_set(con, uid, st)
+        PB_ASK[st["step"]](chat_id, mid)
 
 
 def pb_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
     _, step, val = (data.split(":", 2) + ["", "", ""])[:3]
-    if step == "c":  # «изменить» с экрана результатов
+    if step in ("c", "b"):  # изменить фильтр либо вернуться к предыдущему вопросу
+        choosing_city = st.get("wait") == "city"
         st.pop("wait", None)
-        ask = {"p": None, "w": pb_q_place, "e": pb_q_exp, "s": pb_q_salary, "g": pb_q_sched}
-        if val == "p":
-            edit(chat_id, mid, "Кем хочешь работать?", pb_prof_kb())
-        elif val in ask:
-            ask[val](chat_id, mid)
+        if step == "b" and st.get("done") and not choosing_city:
+            st.pop("step", None)
+            pb_show(con, uid, chat_id, mid, st)
+        elif val in PB_ASK and val != "city":
+            st["step"] = val
+            pb_set(con, uid, st)
+            PB_ASK[val](chat_id, mid)
     elif step == "new":
-        st = {}
-        edit(chat_id, mid, "🔎 <b>Подборка вакансий</b> (тест)\n\nКем хочешь работать?", pb_prof_kb())
+        st = {"step": "p"}
+        event(con, uid, "pb_start")
+        pb_set(con, uid, st)
+        pb_q_prof(chat_id, mid)
     elif step == "p" and val == "courier":
         st = {"prof": "courier"}
         pb_courier(chat_id, mid)
     elif step == "p" and val in T.PROFESSIONS:
         st["prof"] = val
+        st.pop("wait", None)
         pb_after(con, uid, chat_id, mid, st, "p")
     elif "prof" not in st:
         edit(chat_id, mid, "Давай начнём заново 🙂", kb([[PODBOR_BTN]]))
-    elif step == "w":
+    elif step == "w" and val in ("msk", "mo", "any"):
         if val == "mo":
             st["wait"] = "city"
-            edit(chat_id, mid, "🏙 Напиши город, например: <b>Химки</b>")
+            st["step"] = "city"
+            pb_set(con, uid, st)
+            pb_q_city(chat_id, mid)
         else:
+            st.pop("wait", None)
             st["place"] = val
             pb_after(con, uid, chat_id, mid, st, "w")
     elif step == "e" and val in T.EXPERIENCE:
@@ -1015,6 +1356,12 @@ def pb_callback(con, uid, chat_id, mid, data):
         st["salary"] = int(val)
         pb_after(con, uid, chat_id, mid, st, "s")
     elif step == "g" and val in PB_SCHED_NAMES:
+        if not st.get("done") and any(key not in st for key in ("prof", "place", "exp", "salary")):
+            missing = next(step for step, key in PB_STEPS if key not in st)
+            st["step"] = missing
+            pb_set(con, uid, st)
+            PB_ASK[missing](chat_id, mid)
+            return
         st["schedule"] = val
         pb_after(con, uid, chat_id, mid, st, "g")
     pb_set(con, uid, st)
@@ -1023,6 +1370,8 @@ def pb_callback(con, uid, chat_id, mid, data):
 def pb_city_text(con, msg, text):
     uid = msg["from"]["id"]
     chat = msg["chat"]["id"]
+    touch_user(con, uid)
+    RM.record_flow(con, uid, "podbor")
     st = pb_get(con, uid)
     city = PB.canon_city(text)
     if not city:
@@ -1072,9 +1421,9 @@ def pb_result(con, st):
                      + (f", показаны первые {len(show_exact)}:" if len(exact) > len(show_exact) else ":"))
         lines += [item(r) for r, _ in show_exact]
     else:
-        lines.append("😕 За 7 дней вакансий точно под твой запрос нет.")
+        lines.append("Пока за 7 дней нет вакансий, полностью подходящих под твой запрос.")
     if show_near:
-        lines += ["", "🔸 <b>Похожие, но не всё совпадает:</b>"]
+        lines += ["", "🔸 <b>Похожие вакансии — условия отличаются или требуют уточнения:</b>"]
         lines += [item(r, d) for r, d in show_near]
         if len(near) > len(show_near):
             rest = len(near) - len(show_near)
@@ -1116,8 +1465,8 @@ def query_title(q):
 def vac_line(r):
     s = f"<a href=\"{post_link(r['message_id'])}\">{html.escape(vac_title(r['text'], title=r['title']))}</a>\n" \
         f"📍 {html.escape(PB.place_str(r))} · 💰 {html.escape(PB.salary_str(r))}"
-    if r["schedule"]:
-        s += f" · 🕒 {html.escape(PB.SCHEDULES.get(r['schedule'], r['schedule']))}"
+    if PB.schedule_str(r):
+        s += f" · 🕒 {html.escape(PB.schedule_str(r))}"
     if r["noexp"] == 1:
         s += " · без опыта"
     return s
@@ -1130,23 +1479,35 @@ def sub_kb():
 
 def sub_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
-    if data == "sb:on" and st.get("done"):
+    if data == "sb:on" and st.get("done") and not st.get("step") and st.get("prof") in T.PROFESSIONS and st["prof"] != "courier":
         q = pb_query(st)
-        con.execute("INSERT INTO subs(user_id, query, active, created, day, sent_today, ping_at) "
-                    "VALUES(?,?,1,?,?,0,NULL) ON CONFLICT(user_id) DO UPDATE SET query=excluded.query, "
-                    "active=1, ping_at=NULL, paused_at=NULL", (uid, json.dumps(q, ensure_ascii=False), int(time.time()), ""))
+        previous = con.execute("SELECT query, active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
+        same = bool(previous and previous["active"] and json.loads(previous["query"]) == q)
+        checked = True if uid in ADMIN_IDS else member(con, uid, 0)
+        paused = None if checked is True else (previous["paused_at"] if same and previous["paused_at"] is not None else int(time.time()))
+        con.execute("INSERT INTO subs(user_id, query, active, created, day, sent_today, ping_at, paused_at) "
+                    "VALUES(?,?,1,?,?,0,NULL,?) ON CONFLICT(user_id) DO UPDATE SET query=excluded.query, "
+                    "active=1, ping_at=NULL, paused_at=excluded.paused_at",
+                    (uid, json.dumps(q, ensure_ascii=False), int(time.time()), "", paused))
         con.commit()
-        event(con, uid, "sub_on", json.dumps(q, ensure_ascii=False))
+        if not same:
+            event(con, uid, "sub_on", json.dumps(q, ensure_ascii=False))
+        if checked is True and (not same or previous["paused_at"] is not None):
+            event(con, uid, "sub_ready")
         pb_show(con, uid, chat_id, mid, st)
-        send(chat_id, "🔔 <b>Готово!</b> Как только в канале выйдет вакансия под твой запрос — пришлю сюда.\n\n"
-                      f"<i>{html.escape(query_title(q))}</i>\n\n"
-                      "Не больше 3 сообщений в день, ночью не беспокою. "
-                      "Отписаться можно в один клик под любым сообщением рассылки.")
-        if uid not in ADMIN_IDS and not member(con, uid, 0):
-            con.execute("UPDATE subs SET paused_at=? WHERE user_id=?", (int(time.time()), uid))
-            con.commit()
-            send(chat_id, "☝️ Рассылка работает для подписчиков канала — подпишись, и она включится.",
-                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("✅ Я подписался", "sb:back")]]))
+        if checked is True:
+            send(chat_id, "✅ <b>Персональная рассылка подключена!</b>\n\n"
+                 "Как только появится подходящая вакансия, пришлю её сюда.\n\n"
+                 f"<i>{html.escape(query_title(q))}</i>\n\n"
+                 "Не больше 3 отдельных сообщений в день, ночью не беспокою. "
+                 "Отписаться можно в один клик под любым сообщением рассылки.", sub_kb())
+        else:
+            instruction = ("Подпишись на канал, и я автоматически начну присылать подходящие тебе вакансии."
+                           if checked is False else
+                           "Пока не удалось проверить подписку на канал. Если ты уже подписан, рассылка включится автоматически после проверки.")
+            send(chat_id, "🔔 <b>Твой запрос сохранён!</b>\n\n" + instruction +
+                 "\nВозвращаться в бот и нажимать дополнительные кнопки не нужно.",
+                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("🔕 Отменить рассылку", "sb:off")]]))
     elif data == "sb:off":
         con.execute("UPDATE subs SET active=0 WHERE user_id=?", (uid,))
         con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
@@ -1159,21 +1520,20 @@ def sub_callback(con, uid, chat_id, mid, data):
         if r:
             st.update(json.loads(r["query"]))
             st["done"] = True
+            st.pop("step", None)
+            st.pop("wait", None)
             pb_set(con, uid, st)
         if st.get("done"):
             m = send(chat_id, "…")
             pb_show(con, uid, chat_id, m["message_id"], st)
         else:
-            send(chat_id, "🔎 <b>Подборка вакансий</b>\n\nКем хочешь работать?", pb_prof_kb())
+            pb_open(con, uid, chat_id)
     elif data == "sb:back":
-        if member(con, uid, 0):
-            n = resume_sub(con, uid)
-            if not n:
-                edit(chat_id, mid, "✅ Рассылка снова работает. Пришлю, как выйдут вакансии под твой запрос.",
-                     sub_kb())
+        if member(con, uid, 0) is True:
+            complete_pending(con, uid)
         else:
-            send(chat_id, "Пока не вижу тебя в канале. Подпишись и нажми ещё раз 👇",
-                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("✅ Я вернулся", "sb:back")]]))
+            send(chat_id, "Пока не вижу тебя в канале. Подпишись — рассылка включится автоматически 👇",
+                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)]]))
     elif data == "sb:keep":
         con.execute("UPDATE subs SET ping_at=NULL WHERE user_id=?", (uid,))
         con.commit()
@@ -1184,25 +1544,49 @@ def sub_callback(con, uid, chat_id, mid, data):
 def notify_subscribers(con, message_id):
     r = con.execute("SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
                     "WHERE v.message_id=? AND p.closed=0", (message_id,)).fetchone()
-    if not r or not r["prof"] or (r["kind"] or "vacancy") != "vacancy":
+    if not r or (r["kind"] or "vacancy") != "vacancy":
         return
+    targets=[]
     for sub in con.execute("SELECT * FROM subs WHERE active=1").fetchall():
-        if not podbor_allowed(sub["user_id"]):  # тест: рассылка только админам
+        uid=sub["user_id"]
+        if not podbor_allowed(uid) or DL.seen(con,"vac",uid,message_id):
             continue
-        if PB.compare(r, json.loads(sub["query"])):
+        try:
+            q=json.loads(sub["query"])
+            offer=PB.for_query(r,q)
+            if PB.offer_expired(offer) or PB.compare(offer,q):
+                continue
+        except Exception:
+            log.exception("matching vacancy %s for subscriber %s",message_id,uid)
             continue
-        deliver(con, sub, r)
+        targets.append((sub,offer))
+        con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)",(uid,message_id,int(time.time())))
+    # All recipients' items are durable before the first network call.
+    con.commit()
+    for sub,offer in targets:
+        try:
+            deliver(con,sub,offer)
+        except Exception:
+            log.exception("vacancy delivery %s to %s; queued",message_id,sub["user_id"])
 
 
 def deliver(con, sub, r, force=False):
     """Сразу, если день и лимит не исчерпан; иначе — в очередь до сводки.
     Рассылка — только подписчикам канала: отписался → пауза, вакансии копятся до возвращения."""
     uid = sub["user_id"]
+    mid = r["message_id"]
+    if DL.seen(con,"vac",uid,mid):
+        return "duplicate"
+    # Persist the item before attempting any network send.
+    con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)",(uid,mid,int(time.time())))
+    con.commit()
     if not force and uid not in ADMIN_IDS:
-        if not member(con, uid):
+        state = member(con, uid)
+        if state is not True:
             con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)", (uid, r["message_id"], int(time.time())))
             con.commit()
-            pause_sub(con, sub)
+            if state is False:
+                pause_sub(con, sub)
             return "paused"
         if sub["paused_at"]:   # вернулся в канал — снимаем паузу и отдаём накопленное одной сводкой
             con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)", (uid, r["message_id"], int(time.time())))
@@ -1219,17 +1603,27 @@ def deliver(con, sub, r, force=False):
         return "queued"
     q = json.loads(sub["query"])
     text = (f"🔔 <b>Новая вакансия под твой запрос</b>\n<i>{html.escape(query_title(q))}</i>\n\n" + vac_line(r))
+    markup=sub_kb()
+    ids=DL.claim(con,"vac",uid,[mid])
+    if not ids:
+        return "duplicate"
     try:
-        send(sub["user_id"], text, sub_kb())
+        send(uid,text,markup)
+    except TgUncertain:
+        DL.record_uncertain(con,"vac",uid,ids)
+        return "uncertain"
     except TgError as e:
-        log.warning("deliver %s: %s", sub["user_id"], e)
-        if "blocked" in str(e) or "deactivated" in str(e):
-            con.execute("UPDATE subs SET active=0 WHERE user_id=?", (sub["user_id"],))
+        DL.release(con,"vac",uid,ids)
+        log.warning("deliver %s: %s", uid, e)
+        if DL.terminal(e):
+            con.execute("UPDATE subs SET active=0 WHERE user_id=?", (uid,))
             con.commit()
         return "error"
-    con.execute("UPDATE subs SET day=?, sent_today=? WHERE user_id=?", (today, sent + 1, sub["user_id"]))
+    DL.finish(con,"vac",uid,ids,"sent")
+    con.execute("DELETE FROM sub_queue WHERE user_id=? AND message_id=?",(uid,mid))
+    con.execute("UPDATE subs SET day=?, sent_today=? WHERE user_id=?", (today, sent + 1, uid))
+    con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"sub_sent",str(mid)))
     con.commit()
-    event(con, sub["user_id"], "sub_sent", str(r["message_id"]))
     return "sent"
 
 
@@ -1247,47 +1641,112 @@ def pause_sub(con, sub):
     event(con, uid, "sub_pause")
     try:
         send(uid, PAUSE_TEXT, kb([[("📢 Вернуться в канал", CHANNEL_INVITE)],
-                                  [("✅ Я вернулся", "sb:back"), ("🔕 Выключить", "sb:off")]]))
+                                  [("🔕 Выключить", "sb:off")]]))
     except TgError as e:
         log.warning("pause %s: %s", uid, e)
 
 
-def resume_sub(con, uid):
+def resume_sub(con, uid, confirm=False):
+    if pending_blocked(con, uid):
+        return 0
+    sub = con.execute("SELECT active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
+    if not sub or not sub["active"] or sub["paused_at"] is None:
+        return 0
+    try:
+        n = send_digest(con, uid, force=True)
+    except TgBlocked:
+        set_pending_blocked(con, uid, True)
+        return 0
+    if not n and confirm:
+        ids=DL.claim(con,"resume",uid,[sub["paused_at"]])
+        if ids:
+            try:
+                send(uid, "✅ <b>Персональная рассылка подключена!</b>\n\n"
+                     "Как только появится подходящая вакансия, пришлю её сюда.", sub_kb())
+            except TgUncertain:
+                DL.record_uncertain(con,"resume",uid,ids)
+            except TgBlocked:
+                DL.release(con,"resume",uid,ids)
+                set_pending_blocked(con, uid, True)
+                return 0
+            except TgError:
+                DL.release(con,"resume",uid,ids)
+                raise
+            else:
+                DL.finish(con,"resume",uid,ids,"sent")
     con.execute("UPDATE subs SET paused_at=NULL WHERE user_id=?", (uid,))
     con.commit()
     event(con, uid, "sub_resume")
-    return send_digest(con, uid, force=True)
+    event(con, uid, "sub_ready")
+    return n
 
 
 def send_digest(con, uid, force=False):
     sub0 = con.execute("SELECT * FROM subs WHERE user_id=?", (uid,)).fetchone()
-    if not force and sub0 and uid not in ADMIN_IDS:
-        if not member(con, uid):   # не в канале — очередь не трогаем, ждём возвращения
+    if not sub0 or not sub0["active"]:
+        return 0
+    if not force and uid not in ADMIN_IDS:
+        state = member(con, uid)
+        if state is None:
+            raise TgError("membership check unavailable; digest retained")
+        if state is False:
             pause_sub(con, sub0)
-            return
+            return 0
         if sub0["paused_at"]:
-            con.execute("UPDATE subs SET paused_at=NULL WHERE user_id=?", (uid,))
-            con.commit()
-            event(con, uid, "sub_resume")
+            return resume_sub(con, uid)
     rows = con.execute(
         "SELECT v.*, p.text FROM sub_queue q JOIN vac v ON v.message_id=q.message_id "
-        "JOIN posts p ON p.message_id=q.message_id WHERE q.user_id=? AND p.closed=0 ORDER BY v.date DESC",
+        "JOIN posts p ON p.message_id=q.message_id WHERE q.user_id=? AND p.closed=0 ORDER BY v.date DESC, v.message_id DESC",
         (uid,)).fetchall()
-    sub = con.execute("SELECT * FROM subs WHERE user_id=?", (uid,)).fetchone()
-    con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
-    con.commit()
-    if not rows or not sub or not (sub["active"] or force):
+    # Re-evaluate queued posts against the current query: filters could have changed
+    # or the post could have been edited/closed since it entered the queue.
+    q = json.loads(sub0["query"])
+    rows = PB.matching_unique([r for r in rows if not DL.seen(con,"vac",uid,r["message_id"])], q)
+    if not rows:
+        con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
+        con.commit()
         return 0
-    q = json.loads(sub["query"])
-    n = len(rows)
+    shown,remaining=rows[:10],rows[10:]
+    text=digest_text(q,shown)
+    if remaining:
+        text+=f"\n<i>Ещё {len(remaining)} — в следующей сводке.</i>"
+    markup=sub_kb()
+    ids=DL.claim(con,"vac",uid,[r["message_id"] for r in shown])
+    if not ids: return 0
+    n=len(ids)
+    try:
+        send(uid,text,markup)
+    except TgUncertain:
+        DL.record_uncertain(con,"vac",uid,ids)
+        return 0
+    except TgError as e:
+        DL.release(con,"vac",uid,ids)
+        if force and isinstance(e, TgBlocked):
+            raise
+        if DL.terminal(e):
+            con.execute("UPDATE subs SET active=0 WHERE user_id=?",(uid,))
+            con.commit()
+            return 0
+        raise
+    DL.finish(con,"vac",uid,ids,"sent")
+    retain=[r["message_id"] for r in remaining]
+    if retain:
+        con.execute("DELETE FROM sub_queue WHERE user_id=? AND message_id NOT IN ("+",".join("?" for _ in retain)+")",(uid,*retain))
+    else:
+        con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
+    con.execute("INSERT INTO events VALUES(?,?,?,?)",(int(time.time()),uid,"sub_digest",str(n)))
+    con.commit()
+    return n
+
+
+def digest_text(q,rows):
+    n=len(rows)
     lines = [f"🔔 <b>{n} {plural(n, 'новая вакансия', 'новые вакансии', 'новых вакансий')} под твой запрос</b>",
              f"<i>{html.escape(query_title(q))}</i>", ""]
     lines += [vac_line(r) + "\n" for r in rows[:10]]
     if n > 10:
         lines.append(f"<i>…и ещё {n - 10} — все в подборке.</i>")
-    send(uid, "\n".join(lines), sub_kb())
-    event(con, uid, "sub_digest", str(n))
-    return n
+    return "\n".join(lines)
 
 
 def ping_inactive(con, uid):
@@ -1303,16 +1762,7 @@ def subs_tick(con):
     now = msk_now()
     slot = time.strftime("%Y-%m-%d ", now) + str(now.tm_hour)
     if now.tm_hour in DIGEST_HOURS:
-        done = con.execute("SELECT value FROM state WHERE key='digest_slot'").fetchone()
-        if not done or done["value"] != slot:
-            con.execute("INSERT INTO state(key, value) VALUES('digest_slot', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (slot,))
-            con.commit()
-            for r in con.execute("SELECT DISTINCT user_id FROM sub_queue").fetchall():
-                try:
-                    send_digest(con, r["user_id"])
-                except Exception:
-                    log.exception("digest %s", r["user_id"])
+        DL.run_slot(con,"vac",slot,"digest_slot","sub_queue","subs",send_digest)
     if now.tm_hour == 12:
         old = int(time.time()) - INACTIVE_DAYS * 86400
         for r in con.execute("SELECT s.user_id, s.ping_at FROM subs s JOIN users u ON u.id=s.user_id "
@@ -1342,17 +1792,14 @@ def on_testrass(con, msg):
     note = "" if exact else " (точных нет — для показа беру похожие)"
     send(chat, f"🧪 <b>Тест рассылки</b>{note}. Ниже 3 сообщения — ровно как их увидит соискатель.")
     send(chat, "<b>1. Новая вакансия</b> — приходит сразу после выхода поста (днём, до 3 в день):")
-    deliver(con, sub, rows[0], force=True)
+    send(chat, f"🔔 <b>Новая вакансия под твой запрос</b>\n<i>{html.escape(query_title(q))}</i>\n\n" + vac_line(rows[0]), sub_kb())
     send(chat, "<b>2. Сводка</b> — если вакансий больше 3 в день или они вышли ночью, "
                "приходят одним сообщением в 10:00 и 20:00:")
-    for r in rows[:4]:
-        con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)", (uid, r["message_id"], int(time.time())))
-    con.commit()
-    send_digest(con, uid, force=True)
+    send(chat,digest_text(q,rows[:4]),sub_kb())
     send(chat, "<b>3. Проверка активности</b> — если человек месяц не открывал бота:")
-    ping_inactive(con, uid)
-    con.execute("UPDATE subs SET ping_at=NULL WHERE user_id=?", (uid,))
-    con.commit()
+    send(chat, "👋 Ты давно не заглядывал. <b>Рассылка вакансий ещё нужна?</b>\n\n"
+               "Если не ответишь за 3 дня — выключу, чтобы не беспокоить.",
+         kb([[("✅ Да, оставить","sb:keep"),("🔕 Выключить","sb:off")]]))
 
 
 def _answer(cq_id, text=None):
@@ -1385,23 +1832,45 @@ def handle(con, upd):
             except Exception:
                 log.exception("analyze_post %s failed", post.get("message_id"))
         return
+    if "my_chat_member" in upd:
+        change = upd["my_chat_member"]
+        chat = change.get("chat", {})
+        if chat.get("type") == "private" and get_user(con, chat["id"]):
+            state = change.get("new_chat_member", {}).get("status")
+            if state == "kicked":
+                set_pending_blocked(con, chat["id"], True)
+            elif state == "member":
+                set_pending_blocked(con, chat["id"], False)
+        return
     if "chat_member" in upd:
         IV.on_chat_member(con, upd["chat_member"])
+        membership_update(con, upd["chat_member"])
         return
     if "callback_query" in upd:
-        on_callback(con, upd["callback_query"])
+        cq = upd["callback_query"]
+        if (cq.get("message") or {}).get("chat", {}).get("type") == "private":
+            if pending_blocked(con, cq["from"]["id"]):
+                set_pending_blocked(con, cq["from"]["id"], False)
+        on_callback(con, cq)
         return
     msg = upd.get("message")
     if not msg or msg.get("chat", {}).get("type") != "private":
         return
     text = msg.get("text") or ""
     uid = msg["from"]["id"]
+    if pending_blocked(con, uid):
+        set_pending_blocked(con, uid, False)
     if text.startswith("/start"):
         on_start(con, msg)
     elif text.split()[:1] == ["/anketa"] and AN.enabled():
+        if get_user(con, uid):
+            touch_user(con, uid)
+            RM.record_flow(con, uid, "other")
         AN.start(con, uid, msg["chat"]["id"])
     elif AN.enabled() and AN.waiting(con, uid) and not text.startswith("/") and AN.on_message(con, msg):
-        pass
+        if get_user(con, uid):
+            touch_user(con, uid)
+            RM.record_flow(con, uid, "other")
     elif IV.waiting(con, uid) and not text.startswith("/") and IV.on_message(con, msg):
         pass
     elif PO.allowed(uid) and PO.on_message(con, msg):
@@ -1413,8 +1882,12 @@ def handle(con, upd):
     elif podbor_allowed(msg["from"]["id"]) and pb_get(con, msg["from"]["id"]).get("wait") == "city":
         pb_city_text(con, msg, text)
     else:
-        touch_user(con, msg["from"]["id"])
-        send(msg["chat"]["id"], welcome(con, msg["from"]["id"]), professions_kb(msg["from"]["id"]))
+        new_user = get_user(con, uid) is None
+        touch_user(con, uid)
+        if new_user:
+            member(con, uid, 0, initial=True)
+        RM.record_flow(con, uid, "home")
+        send(msg["chat"]["id"], welcome(con, uid), home_kb(con, uid))
 
 
 def main():
@@ -1443,7 +1916,7 @@ def main():
              AN.EMP_MODE or "выкл", DG.MODE)
     row = con.execute("SELECT value FROM state WHERE key='offset'").fetchone()
     offset = int(row["value"]) if row else None
-    allowed = ["message", "callback_query", "channel_post", "edited_channel_post", "chat_member"]
+    allowed = ["message", "callback_query", "channel_post", "edited_channel_post", "chat_member", "my_chat_member"]
     while True:
         try:
             # 25 с: запланированные посты выходят не позже чем через ~25 с после своей минуты
@@ -1452,6 +1925,15 @@ def main():
             log.warning("getUpdates: %s", e)
             time.sleep(5)
             continue
+        for upd in updates:
+            offset = upd["update_id"] + 1
+            try:
+                handle(con, upd)
+            except Exception:
+                log.exception("update %s failed", upd.get("update_id"))
+            con.execute("INSERT INTO state(key, value) VALUES('offset', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(offset),))
+            con.commit()
         try:
             subs_tick(con)
         except Exception:
@@ -1488,15 +1970,10 @@ def main():
             ZP.gh_tick(con)
         except Exception:
             log.exception("zp github push failed")
-        for upd in updates:
-            offset = upd["update_id"] + 1
-            try:
-                handle(con, upd)
-            except Exception:
-                log.exception("update %s failed", upd.get("update_id"))
-            con.execute("INSERT INTO state(key, value) VALUES('offset', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(offset),))
-            con.commit()
+        try:
+            membership_tick(con)
+        except Exception:
+            log.exception("membership tick failed")
 
 
 if __name__ == "__main__":

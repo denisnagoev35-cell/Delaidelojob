@@ -62,7 +62,8 @@ def _queue(con, cid, target):
 
 def on_start(con, uid, cid):
     """Запуск бота по ссылке с ClientID. Кто уже был в канале — подпиской не считаем."""
-    already = 1 if B.is_subscribed(uid) else 0
+    state = B.member(con, uid, 0)
+    already = 1 if state is True else 0
     con.execute("INSERT INTO ym_users(user_id, cid, started, subscribed) VALUES(?,?,?,?) "
                 "ON CONFLICT(user_id) DO UPDATE SET cid=excluded.cid, started=excluded.started, "
                 "subscribed=MAX(subscribed, excluded.subscribed)", (uid, cid, int(time.time()), already))
@@ -75,8 +76,8 @@ def on_subscribed(con, uid):
     if not row:
         return
     con.execute("UPDATE ym_users SET subscribed=1 WHERE user_id=?", (uid,))
+    con.execute("INSERT OR IGNORE INTO ym_queue(cid, target, ts) VALUES(?,?,?)", (row["cid"], T_SUB, int(time.time())))
     con.commit()
-    _queue(con, row["cid"], T_SUB)
 
 
 def _check(con):
@@ -85,12 +86,7 @@ def _check(con):
     rows = con.execute("SELECT user_id FROM ym_users WHERE subscribed=0 AND started>=? LIMIT 50", (since,)).fetchall()
     for r in rows:
         uid = r["user_id"]
-        if B.is_subscribed(uid):
-            u = B.get_user(con, uid)
-            if u and not u["subscribed"]:
-                B.set_user(con, uid, subscribed=1, sub_at=int(time.time()))
-                B.event(con, uid, "subscribed", "ym_check")
-            on_subscribed(con, uid)
+        B.member(con, uid, 0)
 
 
 def _upload(rows, kind="CLIENT_ID"):
@@ -182,8 +178,8 @@ def tick(con):
             _recovered(con)
 
 
-def stats_line(con):
-    n = lambda where, *a: con.execute("SELECT COUNT(*) FROM ym_queue WHERE " + where, a).fetchone()[0]
+def stats_line(con, since=0):
+    n = lambda where, *a: con.execute("SELECT COUNT(*) FROM ym_queue WHERE ts>=? AND " + where, (since, *a)).fetchone()[0]
     starts, subs, wait = n("target=?", T_START), n("target=?", T_SUB), n("sent=0")
     yc = n("target=? AND cid LIKE 'y:%'", T_START)
     return (f"Метрика (Директ): запуски {starts} (по yclid {yc}), подписки {subs}, ждут отправки {wait}"

@@ -376,7 +376,7 @@ def on_chat_member(con, cm):
                          (il["name"],)).fetchone()
     if not ln:
         return
-    register_join(con, ln, uid, bool(user.get("username")))
+    register_join(con, ln, uid, bool(user.get("username")), ts=cm.get("date"))
 
 
 def register_join(con, ln, uid, has_un, demo=0, ts=None):
@@ -385,7 +385,7 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
     u = B.get_user(con, uid) if uid > 0 else None
     if ln["owner"] == uid:
         status = "self"
-    elif u and u["sub_at"]:
+    elif u and (u["sub_at"] or con.execute("SELECT 1 FROM membership WHERE user_id=? AND (baseline=1 OR joined_at IS NOT NULL OR EXISTS(SELECT 1 FROM membership_events me WHERE me.user_id=membership.user_id AND me.member=0))", (uid,)).fetchone()):
         status = "repeat"                 # уже подписывался раньше через бота
     elif counts(con, ln["id"])["counted"] >= ln["cap"]:
         status = "over"
@@ -684,7 +684,7 @@ def ann_due(con, now=None):
     day0 = now - (now + 3 * 3600) % 86400            # полночь МСК
     return con.execute(
         "SELECT u.id FROM users u LEFT JOIN inv_ann a ON a.user_id=u.id LEFT JOIN remind r ON r.user_id=u.id "
-        "WHERE (a.status='old' OR ((a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND u.subscribed=1 "
+        "WHERE (a.status='old' OR ((a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND (u.subscribed=1 OR u.member=1) "
         "AND u.first_seen<=? AND u.first_seen>=?)) "
         "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
         "AND u.id NOT IN (SELECT user_id FROM events WHERE ts>=? AND type IN ('remind','invite_ann')) "
@@ -706,7 +706,10 @@ def ann_tick(con):
         if banned(con, uid):
             _ann_mark(con, uid, "ban")
             continue
-        if not B.member(con, uid):
+        state = B.member(con, uid)
+        if state is None:
+            continue
+        if state is False:
             _ann_mark(con, uid, "nm")      # не в канале — попробуем через неделю
             continue
         if con.execute("SELECT 1 FROM sub_queue WHERE user_id=?", (uid,)).fetchone():
@@ -868,20 +871,20 @@ def on_admin(con, chat, uid, cmd, args):
         B.send(chat, "\n".join(out))
 
 
-def stats_line(con):
+def stats_line(con, since=0):
     r = con.execute("SELECT SUM(status NOT IN ('self','repeat')) n, SUM(status IN ('wait','ok')) c, SUM(status='ok') ok FROM inv_joins "
-                    "WHERE demo=0").fetchone()
-    links = con.execute("SELECT COUNT(*) c FROM inv_links").fetchone()["c"]
-    paid = con.execute("SELECT COALESCE(SUM(amount),0) s FROM inv_pay WHERE status='paid' AND id NOT IN "
-                       "(SELECT pay_id FROM inv_joins WHERE demo=1 AND pay_id IS NOT NULL)").fetchone()["s"]
-    a = {row["status"]: row["c"] for row in con.execute("SELECT status, COUNT(*) c FROM inv_ann GROUP BY status")}
+                    "WHERE demo=0 AND joined_at>=?", (since,)).fetchone()
+    links = con.execute("SELECT COUNT(*) c FROM inv_links WHERE created>=?", (since,)).fetchone()["c"]
+    paid = con.execute("SELECT COALESCE(SUM(amount),0) s FROM inv_pay WHERE status='paid' AND COALESCE(done_at,0)>=? AND id NOT IN "
+                       "(SELECT pay_id FROM inv_joins WHERE demo=1 AND pay_id IS NOT NULL)", (since,)).fetchone()["s"]
+    a = {row["status"]: row["c"] for row in con.execute("SELECT status, COUNT(*) c FROM inv_ann WHERE ts>=? GROUP BY status", (since,))}
     ev = {row["type"]: row["c"] for row in con.execute(
-        "SELECT type, COUNT(DISTINCT user_id) c FROM events WHERE type LIKE 'invite_%' "
-        f"AND user_id NOT IN ({','.join(str(int(x)) for x in B.ADMIN_IDS) or '0'}) GROUP BY type")}   # свои проверки не считаем
-    bans = con.execute("SELECT COUNT(*) c, COALESCE(SUM(removed),0) r FROM inv_ban").fetchone()
+        "SELECT type, COUNT(DISTINCT user_id) c FROM events WHERE type LIKE 'invite_%' AND ts>=? "
+        f"AND user_id NOT IN ({','.join(str(int(x)) for x in B.ADMIN_IDS) or '0'}) GROUP BY type", (since,))}   # свои проверки не считаем
+    bans = con.execute("SELECT COUNT(*) c, COALESCE(SUM(removed),0) r FROM inv_ban WHERE ts>=?", (since,)).fetchone()
     line = (f"Приглашения ({MODE}): месяц {month_used(con)}/{MONTH_CAP} · ссылок {links} · вступили {r['n'] or 0} · засчитано {r['c'] or 0} · "
             f"через {HOLD_DAYS} дн. в канале {r['ok'] or 0} · выплачено {_rub(paid)}")
-    if r["ok"] and paid:
+    if not since and r["ok"] and paid:
         line += f" · ≈{_rub(round(paid / r['ok']))} за живого"
     if a or ev:
         line += (f"\nВоронка (людей): анонс {ev.get('invite_ann', 0)} → подробнее {ev.get('invite_ann_more', 0)} · "

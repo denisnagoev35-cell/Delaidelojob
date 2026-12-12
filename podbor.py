@@ -6,12 +6,16 @@
 # 2) Результат пишем в таблицу vac. Если не нашли город или ставку — спрашиваем админа.
 # 3) /podbor: опрос → вакансии за 7 дней, подходящие по профессии, месту, ставке и графику.
 import hashlib
+import datetime
+from functools import lru_cache
 import http.client
 import json
 import logging
 import os
 import re
 import time
+
+import station_places as SP
 
 log = logging.getLogger("ddbot.podbor")
 
@@ -70,6 +74,7 @@ def _city_re(name):
 
 CITY_RES = [(c, _city_re(c)) for c in CITIES]
 CITY_BY_NORM = {_norm(c): c for c in CITIES}
+CITY_BY_NORM.update({_norm(c):c for c in SP.SUBURBAN_LOCALITIES})
 
 
 # районы и бывшие города, которые входят в другие
@@ -125,7 +130,7 @@ def canon_city(name):
     return find_city(n)
 
 
-METRO_RE = re.compile(r"(?:\bм\.|\bметро|\bмцк|\bмцд|\bст\.\s*м\.)\s*[«\"]?([А-ЯЁ][А-Яа-яё\-]+"
+METRO_RE = re.compile(r"(?:(?i:\bм\.|\bметро|\bмцк|\bмцд|\bст\.\s*м\.))\s*[«\"]?([А-Яа-яЁё][А-Яа-яЁё\-]+"
                       r"(?: (?:[А-ЯЁ][а-яё\-]+|пруды|бульвар|проспект|парк|поле|ворота|площадь|шоссе|"
                       r"переулок|улица|сокол|горы|холмы|мост|вал|стадион|бульвар|набережная|пруд|роща|сад))?)")
 MOSCOW_RE = re.compile(r"\bмоскв|\bмск\b|\b(?:цао|сао|свао|вао|ювао|юао|юзао|зао|сзао|зелао|нао|тао)\b", re.I)
@@ -278,42 +283,71 @@ def shift_equiv(sal_min, sal_max, unit):
 
 # ---------- график и опыт ----------
 
-def parse_schedule(text):
+SCHEDULES = {"2/2":"2/2","3/3":"3/3","4/4":"4/4","3/2":"3/2","3/1":"3/1","4/3":"4/3",
+             "1/2":"1/2","1/3":"1/3","5/2":"5/2","6/1":"6/1",
+             "shifts":"сменный","flexible":"гибкий график","parttime":"подработка"}
+WANT_SCHEDULE = {
+    "shift": {"2/2","3/3","4/4","3/2","3/1","4/3","1/2","1/3","shifts","flexible"},
+    "52": {"5/2"}, "part": {"parttime","flexible"},
+}
+
+
+def parse_schedule_options(text):
     t = _norm(text)
-    if re.search(r"\b2\s*/\s*2\b|\b2\s*через\s*2\b", t):
-        return "2/2"
-    if re.search(r"\b3\s*/\s*3\b|\b3\s*через\s*3\b|\b4\s*/\s*4\b", t):
-        return "3/3"
-    if re.search(r"\b5\s*/\s*2\b", t):
-        return "5/2"
-    # «трёхразовое питание», «частичная оплата такси» — не про график
-    if re.search(r"подработ|\bразов(?:ая|ые|ую|ой)\s+(?:работ|смен|выход|подработ)|на выходные|"
-                 r"частичн\w*\s+занят", t):
-        return "parttime"
-    if re.search(r"гибкий|свободный график|выбираешь смены|сам выбираешь|удобный график", t):
-        return "flexible"
-    if re.search(r"сменн|посменн|сменами|гибкий график|свободный график", t):
-        return "shifts"
-    return None
+    options = []
+    for m in re.finditer(r"(?<![\d/])([1-6])\s*(?:/|через)\s*([1-6])(?![\d/])", t):
+        code = f"{m.group(1)}/{m.group(2)}"
+        if code in SCHEDULES and code not in options:
+            # Avoid treating an address such as 37/6 or date as a schedule.
+            line = t[t.rfind("\n",0,m.start())+1:t.find("\n",m.end()) if "\n" in t[m.end():] else len(t)]
+            if re.search(r"📍|(?:ул\.|пр-т|дом|корпус)\s*|(?:^|\s)д\.\s*\d",line):
+                continue
+            options.append(code)
+    if re.search(r"сутки через двое", t) and "1/2" not in options:
+        options.append("1/2")
+    if re.search(r"сутки через трое", t) and "1/3" not in options:
+        options.append("1/3")
+    if re.search(r"подработк|\bразов(?:ая|ые|ую|ой)\s+(?:работ|смен|выход|подработ)|\bподмен[ауы]\b|частичн\w*\s+занят", t):
+        options.append("parttime")
+    if re.search(r"гибкий|свободный график|выбираешь смены|сам выбираешь", t):
+        options.append("flexible")
+    if not options and re.search(r"сменный|сменного|посменн|сменами", t):
+        options.append("shifts")
+    return list(dict.fromkeys(options))
+
+
+def parse_schedule(text):
+    options = parse_schedule_options(text)
+    return options[0] if options else None
+
+
+def parse_experience(text):
+    """Only explicit acceptance/requirement; don't confuse routine training with no experience."""
+    t = _norm(text)
+    if re.search(r"(?:не\s*(?:берем|рассматриваем|принимаем)\s+без опыта|без опыта\s+не\s*(?:берем|рассматриваем|принимаем))", t):
+        return 0, None
+    if re.search(r"без опыта|#безопыта|научим\s+с нуля|с нуля|опыт(?: работы)?\s+(?:любой|не обязател\w*|не требу\w*|не важен)|опыт не важен", t):
+        return 1, 0
+    # "опыт приветствуется/будет преимуществом" is not a mandatory requirement.
+    required = re.sub(r"опыт(?: работы)?[^\n.;]{0,80}(?:приветствуется|желател\w*|будет (?:плюсом|преимуществом)|будет вашим преимуществом)", "", t)
+    months = None
+    m = re.search(r"опыт[^\n.;]{0,65}?(?:от|не менее|минимум)\s*(\d+(?:[.,]\d+)?)\s*(месяц\w*|мес\b|год\w*|лет|г\b)", required)
+    if m:
+        val = float(m.group(1).replace(",","."))
+        months = max(1,int(val * (12 if m.group(2) in ("лет","г") or m.group(2).startswith("год") else 1)))
+    elif re.search(r"опыт[^\n.;]{0,50}?от\s+(?:полугода|полу года)", required):
+        months = 6
+    elif re.search(r"опыт[^\n.;]{0,40}?от\s+года", required):
+        months = 12
+    if months is not None:
+        return 0, months
+    if re.search(r"опыт(?: работы)?[^\n.;]{0,65}?(?:обязател\w*|требуется)|только с опытом|требуется опыт|нужен опыт|👤[^\n]*\bопыт\s+работы\b", required):
+        return 0, None
+    return None, None
 
 
 def parse_noexp(text):
-    t = _norm(re.sub(r"(?i)опыт\w*\s+(?:работы\s+)?(?:приветствуется|будет плюсом|желател\w*)", "", text))
-    if re.search(r"без опыта|#безопыта|обуча|обучим|научим|с нуля|стажир", t):
-        return 1
-    if re.search(r"опыт (?:работы )?от|опыт обязател|только с опытом|требуется опыт|опыт работы (?:не менее|от)", t):
-        return 0
-    return None
-
-
-SCHEDULES = {"2/2": "2/2", "3/3": "3/3", "5/2": "5/2", "shifts": "сменный", "flexible": "гибкий график",
-             "parttime": "подработка"}
-# что выбирает соискатель → какие графики вакансий ему подходят
-WANT_SCHEDULE = {
-    "shift": {"2/2", "3/3", "shifts", "flexible"},   # сменный, полная занятость
-    "52": {"5/2"},                                   # пятидневка
-    "part": {"parttime", "flexible"},                # подработка, пара смен в неделю
-}
+    return parse_experience(text)[0]
 
 
 BONUS_RE = re.compile(r"%|процент|чаев|\bчай\b|\bчай\s*\d|бонус|премии|премия", re.I)
@@ -366,22 +400,269 @@ def parse_kind(text, tags, prof_keys):
     return "vacancy"
 
 
+# Formatted channel posts can contain separate profession/pay/location headings.
+# A role header is recognized only at the beginning of a line, not from a venue name
+# or a hashtag. A dash immediately before a pay number is the explicit pay delimiter.
+ROLE_HEAD = (
+    ("hostess", r"хостес\w*|администратор\w*|админ\b"),
+    ("waiter", r"официант\w*|раннер\w*"),
+    ("barista", r"бариста"),
+    ("bar", r"бармен\w*"),
+    ("kalyan", r"кальянщик\w*|кальянн\w*\s+мастер\w*"),
+    ("cook", r"повар\w*|шеф-повар\w*|пицца[йи]ол\w*|сушист\w*"),
+    ("staff", r"посудомо\w*|уборщ\w*|хозперсонал|мойщик\w*"),
+    ("courier", r"курьер\w*"),
+)
+ROLE_HEAD_RE = [(p, re.compile(r"^[^\w#]*(?:" + pattern + r")\b", re.I)) for p,pattern in ROLE_HEAD]
+PAY_DELIM = re.compile(r"\s+[—–-]\s*(?=(?:от\s+|до\s+)?\d)", re.I)
+
+
+def heading_roles(line):
+    roles, rest = [], line
+    while True:
+        match = next(((p,rx.match(rest)) for p,rx in ROLE_HEAD_RE if rx.match(rest)), None)
+        if not match:
+            break
+        p,m = match
+        roles.append(p)
+        sep = re.match(r"\s*(?:[-/, +]|и\b)\s*", rest[m.end():], re.I)
+        if not sep or not sep.group().strip():
+            break
+        rest = rest[m.end()+sep.end():]
+    return list(dict.fromkeys(roles))
+
+
+def heading_role(line):
+    roles = heading_roles(line)
+    return roles[0] if roles else None
+
+
+def explicit_offer_pay(pay):
+    # The title delimiter makes a bare number such as "4 500 +%" a salary.
+    if not re.match(r"^\s*(?:от\s+|до\s+)?\d", pay, re.I):
+        return None
+    if re.match(r"^\s*(?:от\s+|до\s+)?\d[\d .,!]*%", pay, re.I):
+        return None
+    if re.match(r"^\s*\d{1,2}[:/]\d", pay):
+        return None
+    parsed = parse_salary("ставка: " + pay)
+    if parsed and parsed["sal_min"] and parsed["sal_max"] is None and not re.match(r"^\s*от\b", pay, re.I):
+        parsed["sal_max"] = parsed["sal_min"]
+    return parsed
+
+
+def _head_key(title):
+    return re.sub(r"[^а-яa-z0-9]+"," ",_norm(title)).strip()
+
+
+def _location(lines):
+    raw = "\n".join(lines)
+    address = "\n".join(re.sub(r"«[^»]*»", "", line.split("·",1)[1] if "·" in line and "«" in line.split("·",1)[0] else line) for line in lines)
+    names, inferred, explicit, station_found = SP.scan(address)
+    # Explicit city/address wins over a nearby station; station names cannot
+    # themselves be mistaken for city mentions by the old loose city matcher.
+    cities = find_cities(explicit)
+    if MOSCOW_RE.search(explicit) and not re.search(r"москва\s+и\s+(?:мо|московская область)",explicit,re.I):
+        if MOSCOW not in cities: cities.insert(0,MOSCOW)
+    # Exact settlement names are also accepted, not just the large-city list.
+    for locality in SP.SUBURBAN_LOCALITIES:
+        if locality in cities: continue
+        if re.search(r"(?:^|[📍,;·]\s*|\b(?:г\.|пос\.|село|деревня|пгт)\s*)"+re.escape(locality)+r"(?=\W|$)",explicit,re.I|re.M):
+            cities.append(locality)
+    used_station=not cities and bool(inferred)
+    if used_station:
+        cities=[inferred]
+    label = " · ".join(re.sub(r"^\s*📍\s*","",line).strip() for line in lines if line.strip())
+    if not cities and not names and not re.search(r"\b(?:ул\.|улиц\w*|пр-т|проспект|шоссе|дом|д\.)\s",address,re.I):
+        label=None
+    if label and used_station:
+        if inferred==MOSCOW:
+            label+=" · Москва"
+        elif inferred==SP.SUBURB_UNKNOWN:
+            label+=" · Московская область"
+        elif SP.normalize(inferred) in SP.normalize(label):
+            label+=" · МО"
+        else:
+            label+=f" · {inferred}, МО"
+    return cities, ", ".join(names[:3]) or None, label
+
+
+def location_lines(text):
+    """Use explicit location fields first; legacy posts may only have a station reference."""
+    lines=[x for x in (text or "").splitlines() if not x.lstrip().startswith(("📩","📝","💼","#"))]
+    area=[x for x in lines if x.lstrip().startswith("📍")]
+    if area:
+        return area
+    return [x for x in lines if SP.scan(x)[3]]
+
+
+def shift_hours(text):
+    """Only explicit duration or working-time interval; never an address/date."""
+    hours=[]
+    for line in text.splitlines():
+        if not ("⏰" in line or re.search(r"продолжительност|по\s+\d+\s*час|смен[аы]\s+по",line,re.I)):
+            continue
+        for m in re.finditer(r"(?:по|продолжительность(?: работы)?\s*[—–:-]?)\s*(\d{1,2})\s*час",line,re.I):
+            if 1<=int(m.group(1))<=24: hours.append(int(m.group(1)))
+        for m in re.finditer(r"(?<!\d)(\d{1,2}):(\d{2})\s*[–—-]\s*(\d{1,2}):(\d{2})(?!\d)",line):
+            a,b,c,d=map(int,m.groups())
+            if a<24 and c<=24 and b<60 and d<60:
+                duration=((c*60+d)-(a*60+b))%1440
+                if duration: hours.append(duration/60)
+    return min(hours) if hours else None
+
+
+def detailed_pay(head, text):
+    """An explicit lower fixed-rate clause takes precedence over a headline estimate."""
+    amount=dict(head)
+    conflict=False
+    for line in text.splitlines():
+        if not re.search(r"\b(?:ставк\w*|фикс\w*|оклад)\s[:(]*\s*(?:от\s+)?\d",line,re.I):
+            continue
+        p=parse_salary(line)
+        if not p or not p["sal_min"]:
+            continue
+        if p["unit"]!=amount["unit"]:
+            conflict=True
+        elif amount["sal_min"] and p["sal_min"]<amount["sal_min"]:
+            # Don't represent the headline as guaranteed income when the body states a lower fix.
+            amount.update(sal_min=p["sal_min"],sal_max=p["sal_max"] or p["sal_min"])
+    return amount,conflict
+
+
+@lru_cache(maxsize=512)
+def structured_offers(text):
+    """Recognize contiguous role headers, shared addresses and explicitly labeled role details."""
+    lines = (text or "").splitlines()
+    heads = []
+    for i,line in enumerate(lines):
+        sep = PAY_DELIM.search(line)
+        if not sep:
+            continue
+        roles = heading_roles(line)
+        # An unsupported job heading can delimit a shared group, but must never
+        # create a vacancy in an unrelated supported profession.
+        if not roles and not re.match(r"^[^\w#]*[А-ЯЁ][а-яё\w -]{2,45}\s+[—–-]",line):
+            continue
+        pay = line[sep.end():]
+        amount = explicit_offer_pay(pay)
+        if amount:
+            heads.append({"i":i,"roles":roles,"title":line[:sep.start()].strip(),"pay":pay,"amount":amount})
+    if not heads or not any(h["roles"] for h in heads):
+        return []
+    # A block of adjacent headings shares the one address immediately below it.
+    # A heading followed by its own address ends that block.
+    groups=[]
+    for h in heads:
+        if groups and not any(line.strip() for line in lines[groups[-1][-1]["i"]+1:h["i"]]):
+            groups[-1].append(h)
+        else:
+            groups.append([h])
+    detail_by_title, active = {}, None
+    known_titles = {_head_key(h["title"]) for h in heads}
+    header_indices = {h["i"] for h in heads}
+    first_detail = len(lines)
+    for i,line in enumerate(lines):
+        if i in header_indices:
+            active = None
+            continue
+        m = re.match(r"^\s*(.{2,70}?)\s*[·:]\s*(.+)",line,re.I)
+        if m and (_head_key(m.group(1)) in known_titles or heading_roles(m.group(1))):
+            active = _head_key(m.group(1))
+            detail_by_title.setdefault(active,[]).append(line)
+            first_detail=min(first_detail,i)
+        elif active:
+            if line.lstrip().startswith(("📩","📝","💼","#")) or re.match(r"^[^\w]*(?:контакт|отклик|писать|звонить)",line,re.I):
+                active=None
+            elif re.match(r"^\s*[^·]{2,70}\s+·\s*⏰",line):
+                # Unknown separate role details end the previous role block.
+                active=None
+            else:
+                detail_by_title[active].append(line)
+    out=[]
+    for group_i,group in enumerate(groups):
+        start=group[-1]["i"]+1
+        stop=groups[group_i+1][0]["i"] if group_i+1<len(groups) else len(lines)
+        # The first location marker after the headings belongs to this group.
+        area=[]
+        for line in lines[start:stop]:
+            if not line.strip():
+                if area: break
+                continue
+            if line.lstrip().startswith("📍") or (not area and (SP.PREFIX.match(line.strip()) or METRO_RE.match(line.strip()) or MOSCOW_RE.match(line.strip()) or find_cities(line.strip()) and re.match(r"^(?:г\.\s*)?[А-ЯЁ]",line.strip()))):
+                area.append(line)
+                continue
+            if area: break
+            # Don't scan arbitrary description/contacts for plausible city names.
+            break
+        cities,metro,label=_location(area)
+        common=[]
+        if group_i==len(groups)-1:
+            for line in lines[start:min(stop,first_detail)]:
+                if line.lstrip().startswith(("📩","📝","💼","#")): break
+                if line not in area and (line.lstrip().startswith(("⏰","👤","⭐")) or re.match(r"^\s*(?:график|опыт|требования|без опыта)",line,re.I)):
+                    common.append(line)
+        for h in group:
+            own_cities,own_metro,own_label=cities,metro,label
+            own_location=bool(area)
+            if not area and SP.scan(h["title"])[3]:
+                own_cities,own_metro,own_label=_location([h["title"]])
+                own_location=True
+            key=_head_key(h["title"])
+            detail=detail_by_title.get(key, [])
+            if not detail and len(h["roles"])==1:
+                prof=h["roles"][0]
+                # A generic role label is safe only for one heading of that profession.
+                if sum(prof in x["roles"] for x in heads)==1:
+                    detail=next((v for k,v in detail_by_title.items() if heading_role(k)==prof),[])
+            if len(heads)==1:
+                # Single-role post: read body excluding address and contact/footer.
+                detail=[]
+                for line in lines[start:stop]:
+                    if line.lstrip().startswith(("📩","📝","💼","#")): break
+                    if line not in area: detail.append(line)
+            terms="\n".join([*common,*detail])
+            own_terms="\n".join(detail)
+            sch=parse_schedule_options(own_terms) or parse_schedule_options(terms)
+            noexp,months=parse_experience(own_terms)
+            if noexp is None:
+                noexp,months=parse_experience(terms)
+            bonus=parse_bonus_kind(h["pay"]+"\n"+terms)
+            amount,conflict=detailed_pay(h["amount"],terms)
+            for prof in h["roles"]:
+                out.append({"prof":prof,"title":clean_title(h["title"]),**amount,
+                            "cities":own_cities,"metro":own_metro,"location_label":own_label,"location_explicit":own_location,
+                            "schedule":sch[0] if sch else None,"schedule_options":sch,
+                            "noexp":noexp,"min_exp_months":months,"bonus_kind":bonus,"bonus":int(bool(bonus)),
+                            "offer_text":terms,"shift_hours":shift_hours(terms),"salary_conflict":conflict})
+    return out
+
+
 def parse_rules(text, tags, prof_keys):
     profs = find_profs(text, tags, prof_keys)
     out = {"profs": profs, "prof": profs[0] if profs else None}
-    cities = find_cities(text)
-    metro = METRO_RE.search(text)
-    if (metro or MOSCOW_RE.search(text)) and MOSCOW not in cities:
-        cities.insert(0, MOSCOW) if metro else cities.append(MOSCOW)
+    area = location_lines(text)
+    if area:
+        cities, metro_name, _ = _location(area)
+    else:
+        cities = find_cities(text)
+        if MOSCOW_RE.search(text) and MOSCOW not in cities:
+            cities.append(MOSCOW)
+        metro_name=None
     out["cities"] = cities
     out["city"] = cities[0] if cities else None
+    out["location_checked"] = bool(area)
     out["bonus_kind"] = parse_bonus_kind(text)
     out["bonus"] = 1 if out["bonus_kind"] else 0
     out["kind"] = parse_kind(text, tags, prof_keys)
-    out["metro"] = clean_metro(metro.group(1)) if metro else None
+    out["metro"] = metro_name
     out.update(parse_salary(text) or {"sal_min": None, "sal_max": None, "unit": None})
     out["schedule"] = parse_schedule(text)
     out["noexp"] = parse_noexp(text)
+    offers = structured_offers(text)
+    if len(offers) == 1 and profs == [offers[0]["prof"]]:
+        o = offers[0]
+        out.update({k:o[k] for k in ("sal_min","sal_max","unit")})
     return out
 
 
@@ -528,8 +809,10 @@ def from_gpt(g, prof_keys):
     if g.get("metro"):
         m = g["metro"]
         out["metro"] = clean_metro(", ".join(map(str, m)) if isinstance(m, list) else str(m))
-        if MOSCOW not in cities:
-            cities.insert(0, MOSCOW)
+        if not cities:
+            guesses=[SP.city_for_station(n.strip()) for n in (out["metro"] or "").split(",")]
+            if guesses and guesses[0] and all(c==guesses[0] for c in guesses):
+                cities.append(guesses[0])
     if cities:
         out["cities"], out["city"] = cities, cities[0]
     if isinstance(g.get("bonus"), bool):
@@ -582,6 +865,8 @@ def parse_post(text, tags, prof_keys, use_gpt=True):
     out = {}
     for f in FIELDS:
         out[f] = g.get(f) if g.get(f) not in (None, []) else rules.get(f)
+    if rules.get("location_checked"):
+        out.update(cities=rules["cities"], city=rules["city"], metro=rules["metro"])
     tag_profs = find_profs("", tags, prof_keys, use_words=False)
     if tag_profs:
         out["profs"] = tag_profs          # хэштеги надёжнее нейросети
@@ -592,6 +877,9 @@ def parse_post(text, tags, prof_keys, use_gpt=True):
     if out.get("kind") == "other" and tag_profs and rules.get("sal_min") or \
             out.get("kind") == "other" and tag_profs and rules.get("sal_max"):
         out["kind"] = "vacancy"           # хэштег профессии + ставка в тексте — это вакансия, нейросеть ошиблась
+    if out.get("kind") == "vacancy":
+        explicit = [o["prof"] for o in structured_offers(text) if o["prof"] in prof_keys]
+        out["profs"] = list(dict.fromkeys([*(out.get("profs") or []),*explicit]))
     if out.get("kind") in ("digest", "other"):
         out["profs"] = []                 # подборки и промо в поиск не берём
     out["prof"] = out["profs"][0] if out.get("profs") else None
@@ -694,6 +982,8 @@ def salary_str(r):
 
 
 def place_str(r):
+    if "location_label" in r.keys() and r["location_label"]:
+        return r["location_label"] + (" · уточнить город" if not row_cities(r) else "")
     parts = []
     for c in row_cities(r):
         if c == MOSCOW and r["metro"]:
@@ -703,14 +993,19 @@ def place_str(r):
     return ", ".join(parts[:3]) or "место не указано"
 
 
+def schedule_str(r):
+    options = r["schedule_options"] if "schedule_options" in r.keys() else ([r["schedule"]] if r["schedule"] else [])
+    return " / ".join(SCHEDULES.get(x,x) for x in options)
+
+
 def describe(r, prof_names):
     profs = row_profs(r)
     kind = r["kind"] if "kind" in r.keys() else None
     if kind in ("digest", "other"):
         return {"digest": "подборка вакансий — в поиск не идёт", "other": "не вакансия — в поиск не идёт"}[kind]
     parts = [" + ".join(prof_names.get(p, p) for p in profs) or "профессия ?", place_str(r), salary_str(r)]
-    if r["schedule"]:
-        parts.append(SCHEDULES.get(r["schedule"], r["schedule"]))
+    if schedule_str(r):
+        parts.append(schedule_str(r))
     if r["noexp"] == 1:
         parts.append("без опыта")
     elif r["noexp"] == 0:
@@ -728,23 +1023,56 @@ def compare(r, q):
     place = q.get("place", "any")
     cities = row_cities(r)
     if place != "any" and not cities:
-        diffs.append("место не указано")
+        diffs.append("город нужно уточнить" if "location_label" in r.keys() and r["location_label"] else "место не указано")
     elif place == "msk" and MOSCOW not in cities:
         diffs.append("не Москва")
     elif place not in ("any", "msk") and place not in cities:
-        diffs.append("другое место")
+        diffs.append("город нужно уточнить" if SP.SUBURB_UNKNOWN in cities else "другое место")
     want = q.get("salary") or 0
     bonus = "bonus" in r.keys() and r["bonus"]
-    if want and r["shift_eq"] is None:
-        diffs.append("ставка не указана")
-    elif want and r["shift_eq"] < want and not (bonus and r["shift_eq"] >= want * 0.5):
-        # со ставкой + % и чаевыми фикс бывает вдвое ниже итога — такие не отсекаем
-        diffs.append("ставка ниже")
-    if q.get("exp") == "none" and r["noexp"] == 0:
-        diffs.append("нужен опыт")
-    sch = q.get("schedule", "any")
-    if sch in WANT_SCHEDULE and r["schedule"] and r["schedule"] not in WANT_SCHEDULE[sch]:
-        diffs.append(f"график {SCHEDULES.get(r['schedule'], r['schedule'])}")  # графика в строке нет
+    if want:
+        lo, hi, unit = r["sal_min"], r["sal_max"], r["unit"]
+        hours = r["shift_hours"] if "shift_hours" in r.keys() else None
+        opts = r["schedule_options"] if "schedule_options" in r.keys() else ([r["schedule"]] if r["schedule"] else [])
+        wanted = WANT_SCHEDULE.get(q.get("schedule"), set())
+        valid = [o for o in opts if not wanted or o in wanted] or opts
+        days = [int(o.split("/")[0])*30/(sum(map(int,o.split("/")))) for o in valid if "/" in o]
+        def equivalent(x):
+            if not x: return None
+            if unit=="hour" and hours: return int(x*hours)
+            if unit=="month" and days: return int(x/max(days))
+            return shift_equiv(x,None,unit)
+        lower,upper = equivalent(lo),equivalent(hi or lo)
+        if "salary_conflict" in r.keys() and r["salary_conflict"]:
+            diffs.append("условия оплаты нужно уточнить")
+        elif upper is None:
+            diffs.append("ставка не указана")
+        elif unit not in ("hour", "shift", "month"):
+            diffs.append("период оплаты нужно уточнить")
+        elif upper < want:
+            diffs.append("ставка ниже, с доплатами может подойти" if bonus else "ставка ниже")
+        elif lower is None:
+            diffs.append("минимальная ставка не указана")
+        elif lower < want:
+            diffs.append("минимальная ставка ниже запроса, с доплатами может подойти" if bonus else
+                         "минимальная ставка ниже запроса")
+    exp = q.get("exp")
+    if exp in ("none","lt1","1to3","gt3"):
+        months = r["min_exp_months"] if "min_exp_months" in r.keys() else None
+        lower = {"none":0,"lt1":1,"1to3":12,"gt3":37}[exp]
+        if exp=="none" and r["noexp"]==0:
+            diffs.append("нужен опыт")
+        elif months is not None and months > lower:
+            diffs.append(f"нужен опыт от {months} мес.")
+        elif r["noexp"] is None:
+            diffs.append("требования к опыту нужно уточнить")
+    sch = q.get("schedule","any")
+    options = r["schedule_options"] if "schedule_options" in r.keys() else ([r["schedule"]] if r["schedule"] else [])
+    if sch in WANT_SCHEDULE:
+        if not options:
+            diffs.append("график нужно уточнить")
+        elif not set(options)&WANT_SCHEDULE[sch]:
+            diffs.append("график " + " / ".join(SCHEDULES.get(o,o) for o in options))
     return diffs
 
 
@@ -759,26 +1087,183 @@ def dup_key(r):
     return (re.sub(r"[^а-яa-z0-9]", "", title), r["sal_min"], r["sal_max"], "|".join(row_cities(r)))
 
 
+def for_query(r, q):
+    """Project the stored post onto the requested role, including already stored posts.
+
+    Distinct role headings must never borrow another role's rate or metro.
+    Manual corrections on a single-role advertisement remain authoritative.
+    """
+    offers = structured_offers(r["text"] or "")
+    if not offers:
+        if q.get("prof") not in row_profs(r):
+            return r
+        v = dict(r)
+        text = r["text"] or ""
+        # A single explicit address can be shared by multiple roles, but never
+        # borrow their salary/schedule/experience.
+        area = location_lines(text)
+        if len(row_profs(r)) != 1 and len(area)!=1:
+            return r
+        try:
+            manual = json.loads(r["manual"] or "{}") if "manual" in r.keys() else {}
+        except (ValueError, TypeError):
+            manual = {}
+        if area and not ({"city","metro"} & manual.keys()):
+            cities, metro, label = _location(area)
+            v.update(city=(cities or [None])[0], cities=_join(cities,"|"), metro=metro, location_label=label)
+        if len(row_profs(r)) != 1:
+            return v
+        terms="\n".join(line for line in text.splitlines() if line not in area and not line.lstrip().startswith(("📩","📝","💼","#")))
+        v["shift_hours"]=shift_hours(terms)
+        opts=parse_schedule_options(terms)
+        if opts:
+            v.update(schedule=opts[0],schedule_options=opts)
+        noexp,months=parse_experience(terms)
+        if noexp is not None:
+            v.update(noexp=noexp,min_exp_months=months)
+        return v
+    roles = set(o["prof"] for o in offers)
+    selected = [o for o in offers if o["prof"] == q.get("prof")]
+    multi = len(roles) > 1 or len(offers) > 1 or len(row_profs(r)) > 1
+    if not selected:
+        if q.get("prof") not in row_profs(r):
+            return r
+        if any(q.get("prof") in heading_roles(line) for line in (r["text"] or "").splitlines()):
+            # The role is explicitly mentioned but has no own pay heading.
+            return dict(r, prof=q["prof"], profs=" " + q["prof"] + " ", title=None,
+                        sal_min=None, sal_max=None, unit=None, shift_eq=None,
+                        city=None, cities=None, metro=None, schedule=None, noexp=None,
+                        bonus=0, bonus_kind=None)
+        # A wrong tag alone must not turn a completely different role into a near match.
+        return dict(r, prof=offers[0]["prof"], profs=_join(sorted(roles)," "))
+    manual = {}
+    if not multi and "manual" in r.keys() and r["manual"]:
+        try:
+            manual = json.loads(r["manual"])
+        except (ValueError, TypeError):
+            pass
+    choices = []
+    for o in selected:
+        v = dict(r, prof=o["prof"], profs=" " + o["prof"] + " ")
+        if multi:
+            v.update(prof=o["prof"], profs=" " + o["prof"] + " ", title=o["title"],
+                     city=(o["cities"] or [None])[0],
+                     cities=_join(o["cities"],"|"), metro=o["metro"], schedule=o["schedule"],
+                     noexp=o["noexp"], bonus=o["bonus"], bonus_kind=o["bonus_kind"],
+                     location_label=o["location_label"], schedule_options=o["schedule_options"],
+                     min_exp_months=o["min_exp_months"])
+        else:
+            if not ({"city","metro"} & manual.keys()):
+                area=location_lines(r["text"])
+                if o["location_explicit"] or o["cities"]:
+                    v.update(city=(o["cities"] or [None])[0], cities=_join(o["cities"],"|"), metro=o["metro"],
+                             location_label=o["location_label"])
+                elif len(area)==1:
+                    cc,mm,ll=_location(area)
+                    v.update(city=(cc or [None])[0],cities=_join(cc,"|"),metro=mm,location_label=ll)
+            if o["schedule_options"]:
+                v.update(schedule=o["schedule"],schedule_options=o["schedule_options"])
+            if o["noexp"] is not None:
+                v.update(noexp=o["noexp"],min_exp_months=o["min_exp_months"])
+            if o["bonus_kind"]:
+                v["bonus"],v["bonus_kind"]=o["bonus"],o["bonus_kind"]
+        v.update(offer_text=o["offer_text"],shift_hours=o["shift_hours"])
+        if not ({"sal_min","sal_max","unit"} & manual.keys()):
+            v["salary_conflict"]=o["salary_conflict"]
+            v.update({k:o[k] for k in ("sal_min","sal_max","unit")})
+            v["shift_eq"] = shift_equiv(v["sal_min"],v["sal_max"],v["unit"])
+        choices.append(v)
+    def rank(v):
+        d=compare(v,q)
+        return (bool(d),any(x in ("не Москва","другое место","место не указано","город нужно уточнить") for x in d),
+                len(d),-int(v.get("shift_eq") or 0))
+    return min(choices,key=rank)
+
+
+def search_dup_key(r):
+    """Conservative duplicate identity for search/mailing, not title+city+salary.
+
+    The full advertisement retains venue, street/metro, role, terms and contact.
+    Only repeated equivalent bodies are collapsed; punctuation/spacing/case aren't material.
+    """
+    body = " ".join(re.findall(r"[а-яa-z0-9]+|[%₽$€/@+]", _norm(r["text"] or "")))
+    if not body:
+        return ("id", r["message_id"])
+    return ("text", hashlib.sha256(body.encode("utf-8")).hexdigest())
+
+
+MONTHS = {"января":1,"февраля":2,"марта":3,"апреля":4,"мая":5,"июня":6,"июля":7,
+          "августа":8,"сентября":9,"октября":10,"ноября":11,"декабря":12}
+SHIFT_DATE = re.compile(r"(?<!\d)(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\s+("+"|".join(MONTHS)+r")(?:\s+(20\d{2}))?\b",re.I)
+
+
+def offer_expired(r, now=None):
+    text = (r["offer_text"] if "offer_text" in r.keys() else r["text"]) or ""
+    if not re.search(r"разов\w*\s+(?:смен|выход|работ)|\bподмена\b",text,re.I):
+        return False
+    anchor=datetime.datetime.fromtimestamp(r["date"]+3*3600,datetime.timezone.utc).date()
+    today=datetime.datetime.fromtimestamp((time.time() if now is None else now)+3*3600,datetime.timezone.utc).date()
+    dates=[]
+    for line in text.splitlines():
+        if not (re.search(r"разов\w*\s+(?:смен|выход|работ)|\bподмена\b",line,re.I) or "⏰" in line):
+            continue
+        for m in SHIFT_DATE.finditer(line):
+            for day in re.findall(r"\d+",m.group(1)):
+                choices=[]
+                for year in ([int(m.group(3))] if m.group(3) else [anchor.year-1,anchor.year,anchor.year+1]):
+                    try: choices.append(datetime.date(year,MONTHS[m.group(2).lower()],int(day)))
+                    except ValueError: pass
+                if choices:
+                    dates.append(min(choices,key=lambda d:abs((d-anchor).days)))
+    return bool(dates and max(dates)<today)
+
+
+def matching_unique(rows, q):
+    """Latest matching version of each actual posting; used by the mailing queue."""
+    out, seen = [], set()
+    for r in rows:
+        if (r["kind"] or "vacancy") != "vacancy":
+            continue
+        key = search_dup_key(r)
+        if key in seen:
+            continue
+        seen.add(key)
+        r = for_query(r, q)
+        if not offer_expired(r) and not compare(r, q):
+            out.append(r)
+    return out
+
+
 def match(con, q, days=7):
     """q: prof, place ('msk' | 'any' | имя города), exp, salary (за смену или 0), schedule ('any' или код).
     Возвращает (точные, ближайшие с пометкой «чем отличается»)."""
     since = int(time.time()) - days * 86400
     rows = con.execute(
         "SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
-        "WHERE p.closed=0 AND v.date>=? AND (v.prof=? OR v.profs LIKE ?) "
-        "AND COALESCE(v.kind, 'vacancy')='vacancy' ORDER BY v.date DESC",
-        (since, q["prof"], f"% {q['prof']} %")).fetchall()
+        "WHERE p.closed=0 AND v.date>=? "
+        "AND COALESCE(v.kind, 'vacancy')='vacancy' ORDER BY v.date DESC, v.message_id DESC",
+        (since,)).fetchall()
     exact, near, seen = [], [], set()
     for r in rows:
-        key = dup_key(r)
+        if q["prof"] not in row_profs(r) and not any(o["prof"]==q["prof"] for o in structured_offers(r["text"] or "")):
+            continue
+        key = search_dup_key(r)
         if key in seen:
             continue  # повтор той же вакансии — оставляем самый свежий пост
         seen.add(key)
+        r = for_query(r, q)
+        if offer_expired(r):
+            continue
         diffs = compare(r, q)
+        if "другая профессия" in diffs:
+            continue
         (exact if not diffs else near).append((r, diffs))
     # новичкам первыми — те, где явно берут без опыта
     if q.get("exp") == "none":
         exact.sort(key=lambda x: 0 if x[0]["noexp"] == 1 else 1)
     # среди «близких» первыми — те, что в нужном месте
-    near.sort(key=lambda x: (any(d in ("не Москва", "другое место", "место не указано") for d in x[1]), len(x[1])))
+    near.sort(key=lambda x: (any(d in ("не Москва", "другое место", "место не указано","город нужно уточнить") for d in x[1]),
+                             sum(d in ("не Москва", "другое место", "нужен опыт", "ставка ниже")
+                                 or (d.startswith("график ") and "уточнить" not in d) for d in x[1]),
+                             len(x[1])))
     return exact, near

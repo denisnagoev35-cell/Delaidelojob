@@ -941,15 +941,22 @@ def seed(con):
     if id(con) in _seeded:
         return
     cols = {r[1] for r in con.execute("PRAGMA table_info(post_covers)")}
-    for c, typ in (("path", "TEXT"), ("kw", "TEXT"), ("hidden", "INTEGER DEFAULT 0")):
+    for c, typ in (("path", "TEXT"), ("kw", "TEXT"), ("hidden", "INTEGER DEFAULT 0"),
+                   ("asset_sha256", "TEXT")):
         if c not in cols:
             con.execute(f"ALTER TABLE post_covers ADD COLUMN {c} {typ}")
     for f, name, prof, kw in BUILTIN:
-        if not os.path.exists(os.path.join(COVER_DIR, f)):
+        path = os.path.join(COVER_DIR, f)
+        if not os.path.exists(path):
             continue
+        with open(path, "rb") as asset:
+            fingerprint = hashlib.sha256(asset.read()).hexdigest()
         if not con.execute("SELECT 1 FROM post_covers WHERE path=?", (f,)).fetchone():
-            con.execute("INSERT INTO post_covers(name, prof, path, kw, added) VALUES(?,?,?,?,?)",
-                        (name, prof, f, kw, int(time.time())))
+            con.execute("INSERT INTO post_covers(name, prof, path, kw, added, asset_sha256) VALUES(?,?,?,?,?,?)",
+                        (name, prof, f, kw, int(time.time()), fingerprint))
+        else:
+            con.execute("""UPDATE post_covers SET asset_sha256=?, file_id=NULL
+                           WHERE path=? AND asset_sha256 IS NOT ?""", (fingerprint, f, fingerprint))
     con.commit()
     _seeded.add(id(con))
 
@@ -1016,6 +1023,8 @@ def _upload_bytes(chat, data, caption, markup, tries=3):
     for i in range(tries):
         try:
             return _upload_once(chat, data, caption, markup)
+        except B.TgUncertain:
+            raise
         except B.TgError as e:
             if i == tries - 1 or not re.search(r"Timeout|timed out|Connection|Reset|Broken|RemoteDisconnected|OSError",
                                                str(e)):
@@ -1035,12 +1044,18 @@ def _upload_once(chat, data, caption, markup):
     body += (f"--{bd}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"cover.jpg\"\r\n"
              f"Content-Type: image/jpeg\r\n\r\n").encode() + data + f"\r\n--{bd}--\r\n".encode()
     c = B.FastHTTPS("api.telegram.org", timeout=60)
+    started=False
     try:
+        c.connect()
+        started=True
         c.request("POST", f"/bot{B.TOKEN}/sendPhoto", body=body,
                   headers={"Content-Type": f"multipart/form-data; boundary={bd}"})
         res = json.loads(c.getresponse().read().decode())
+        if not isinstance(res,dict) or "ok" not in res:
+            raise ValueError("unexpected response")
     except Exception as e:
-        raise B.TgError(f"sendPhoto(upload): {e.__class__.__name__}: {e}")
+        cls=B.TgUncertain if started else B.TgError
+        raise cls(f"sendPhoto(upload): {e.__class__.__name__}") from e
     finally:
         c.close()
     if not res.get("ok"):
@@ -1052,6 +1067,7 @@ def send_photo(con, chat, ref, caption, markup=None):
     """Фото по ссылке _cover_file(): встроенная обложка грузится с диска один раз, дальше — по file_id."""
     if not str(ref).startswith("cover:"):
         return B.tg("sendPhoto", chat_id=chat, photo=ref, caption=caption, parse_mode="HTML", reply_markup=markup)
+    seed(con)
     r = con.execute("SELECT * FROM post_covers WHERE id=?", (int(ref[6:]),)).fetchone()
     if not r:
         raise B.TgError("обложка удалена")
@@ -1059,6 +1075,8 @@ def send_photo(con, chat, ref, caption, markup=None):
         try:
             return B.tg("sendPhoto", chat_id=chat, photo=r["file_id"], caption=caption, parse_mode="HTML",
                         reply_markup=markup)
+        except B.TgUncertain:
+            raise
         except B.TgError:
             if not r["path"]:
                 raise
@@ -2069,6 +2087,9 @@ def publish(con, uid, chat, mid, d):
         return
     try:
         m = _to_channel(con, d.get("text", ""), _cover_file(con, d))
+    except B.TgUncertain:
+        B.send(chat,"⚠️ Подтверждение публикации не получено. Проверь канал перед повторной отправкой — пост мог уже выйти.")
+        return
     except B.TgError as e:
         B.send(chat, f"❌ Не опубликовал: {html.escape(str(e))}")
         return
@@ -2243,10 +2264,13 @@ def set_time(con, uid, chat, target, ts):
 
 def queue_list(con, chat):
     rows = con.execute("SELECT * FROM post_queue WHERE status='wait' ORDER BY at").fetchall()
-    if not rows:
+    uncertain=con.execute("SELECT id,at FROM post_queue WHERE status='uncertain' ORDER BY at DESC LIMIT 10").fetchall()
+    if not rows and not uncertain:
         B.send(chat, "🕒 Очередь пуста.")
         return
     lines = [f"🕒 <b>Запланировано: {len(rows)}</b>"]
+    if uncertain:
+        lines.append("⚠️ Проверь в канале неподтверждённые посты: "+", ".join(f"№{r['id']} ({fmt_at(r['at'])})" for r in uncertain))
     btns = []
     for r in rows[:30]:
         plain = html.unescape(re.sub(r"<[^>]+>", "", r["text"]))
@@ -2361,15 +2385,25 @@ def queue_edit_text(con, msg, qid):
     queue_one(con, chat, qid)
 
 
+def recover_publications(con):
+    con.execute("UPDATE post_queue SET status='uncertain',err='Перезапуск во время публикации; проверь канал' WHERE status='sending'")
+    con.commit()
+
+
 def _publish_q(con, r):
+    if not con.execute("UPDATE post_queue SET status='sending' WHERE id=? AND status='wait'",(r["id"],)).rowcount:
+        return None
+    con.commit()
     try:
         m = _to_channel(con, r["text"], r["file_id"])
     except B.TgError as e:
-        con.execute("UPDATE post_queue SET status='error', err=? WHERE id=?", (str(e)[:300], r["id"]))
+        uncertain=isinstance(e,B.TgUncertain)
+        con.execute("UPDATE post_queue SET status=?, err=? WHERE id=?", ("uncertain" if uncertain else "error",str(e)[:300],r["id"]))
         con.commit()
         for aid in {r["uid"]} | B.ADMIN_IDS:
             try:
-                B.send(aid, f"❌ Запланированный пост ({fmt_at(r['at'])}) не вышел: {html.escape(str(e))}\n"
+                heading=f"⚠️ Запланированный пост ({fmt_at(r['at'])}): подтверждение потеряно, проверь канал перед повтором." if uncertain else f"❌ Запланированный пост ({fmt_at(r['at'])}) не вышел: {html.escape(str(e))}"
+                B.send(aid, heading+"\n"
                             f"Текст:\n{html.escape(html.unescape(re.sub(r'<[^>]+>', '', r['text']))[:1500])}")
             except B.TgError:
                 pass

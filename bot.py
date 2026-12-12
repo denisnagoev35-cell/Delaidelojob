@@ -48,6 +48,7 @@ SOURCE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # С сайта /zarplata/: к метке источника дописаны профессия и опыт — «ya_123-kalyan-1to3», «vk_ads_bot-bar-none».
 # Бот не спрашивает их заново: остаётся выбрать район, и сразу результат.
 PRESET_RE = re.compile(r"^(.*)-([a-z]+)-(none|lt1|1to3|gt3)$")
+SITE_ENTRY_RE = re.compile(r"^(site_(?:geo|salary)_[a-z0-9_]{1,39})(?:-(podbor|salary))?$")
 
 
 # ---------- Telegram API ----------
@@ -615,6 +616,9 @@ def on_start(con, msg):
     uid = msg["from"]["id"]
     parts = (msg.get("text") or "").split(maxsplit=1)
     payload = parts[1] if len(parts) > 1 else ""
+    site_entry = SITE_ENTRY_RE.fullmatch(payload)
+    if site_entry:
+        payload = site_entry[1]
     preset = None
     m = PRESET_RE.match(payload)
     if m and m.group(2) in T.PROFESSIONS:
@@ -645,6 +649,15 @@ def on_start(con, msg):
             return
         AN.st_set(con, f"an:{uid}", None)   # /start посреди анкеты — начинаем с чистого листа
         AN.st_set(con, f"ac:{uid}", None)
+    if site_entry and site_entry[2] == "podbor":
+        if podbor_allowed(uid):
+            event(con, uid, "pb_start")
+            RM.record_flow(con, uid, "podbor")
+            pb_open(con, uid, chat)
+        else:
+            send(chat, "Свежие вакансии Москвы и МО доступны в канале.",
+                 kb([[("📢 Смотреть вакансии", CHANNEL_INVITE)]]))
+        return
     if preset:   # профессия и опыт уже выбраны на сайте — один вопрос про район
         prof, exp = preset
         p = T.PROFESSIONS[prof]
@@ -658,7 +671,7 @@ def on_start(con, msg):
                    f"Осталось одно — {T.ASK_REGION[2:].lower()}",
              kb([[(name, f"e:{prof}:{k}:{exp}") for k, name in T.REGIONS.items()]]))
         return
-    if salary_source(source):
+    if salary_source(source) or (site_entry and site_entry[2] == "salary"):
         RM.record_flow(con, uid, "salary_begin")
         send(chat, salary_welcome(), professions_kb(uid, con, back=True))
     else:

@@ -941,15 +941,22 @@ def seed(con):
     if id(con) in _seeded:
         return
     cols = {r[1] for r in con.execute("PRAGMA table_info(post_covers)")}
-    for c, typ in (("path", "TEXT"), ("kw", "TEXT"), ("hidden", "INTEGER DEFAULT 0")):
+    for c, typ in (("path", "TEXT"), ("kw", "TEXT"), ("hidden", "INTEGER DEFAULT 0"),
+                   ("asset_sha256", "TEXT")):
         if c not in cols:
             con.execute(f"ALTER TABLE post_covers ADD COLUMN {c} {typ}")
     for f, name, prof, kw in BUILTIN:
-        if not os.path.exists(os.path.join(COVER_DIR, f)):
+        path = os.path.join(COVER_DIR, f)
+        if not os.path.exists(path):
             continue
+        with open(path, "rb") as asset:
+            fingerprint = hashlib.sha256(asset.read()).hexdigest()
         if not con.execute("SELECT 1 FROM post_covers WHERE path=?", (f,)).fetchone():
-            con.execute("INSERT INTO post_covers(name, prof, path, kw, added) VALUES(?,?,?,?,?)",
-                        (name, prof, f, kw, int(time.time())))
+            con.execute("INSERT INTO post_covers(name, prof, path, kw, added, asset_sha256) VALUES(?,?,?,?,?,?)",
+                        (name, prof, f, kw, int(time.time()), fingerprint))
+        else:
+            con.execute("""UPDATE post_covers SET asset_sha256=?, file_id=NULL
+                           WHERE path=? AND asset_sha256 IS NOT ?""", (fingerprint, f, fingerprint))
     con.commit()
     _seeded.add(id(con))
 
@@ -1060,6 +1067,7 @@ def send_photo(con, chat, ref, caption, markup=None):
     """Фото по ссылке _cover_file(): встроенная обложка грузится с диска один раз, дальше — по file_id."""
     if not str(ref).startswith("cover:"):
         return B.tg("sendPhoto", chat_id=chat, photo=ref, caption=caption, parse_mode="HTML", reply_markup=markup)
+    seed(con)
     r = con.execute("SELECT * FROM post_covers WHERE id=?", (int(ref[6:]),)).fetchone()
     if not r:
         raise B.TgError("обложка удалена")

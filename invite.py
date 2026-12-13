@@ -150,6 +150,7 @@ def old_candidates(con):
         "SELECT u.id FROM users u LEFT JOIN inv_ann a ON a.user_id=u.id LEFT JOIN remind r ON r.user_id=u.id "
         "WHERE u.first_seen<? AND (u.subscribed=1 OR u.member=1) AND a.user_id IS NULL "
         "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
+        "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.user_id=u.id AND e.type='invite_ann') "
         "AND u.id NOT IN (SELECT user_id FROM inv_ban)", (launch_ts(con),)).fetchall()
 
 
@@ -194,6 +195,54 @@ ANN_TEXT = ("💸 <b>Пока ищешь работу — зарабатывай
 
 SHARE_TEXT = ("Канал с вакансиями в ресторанах, барах и кофейнях Москвы и МО — ставка сразу в посте, "
               "есть без опыта и подработки 👇")
+
+PILOT_SHARE_TEXT = ("Смотри, тут собирают ставки за смену в общепите Москвы и области. "
+                    "Раз в месяц публикуют индексацию зарплат, а каждую неделю — дайджест вакансий. "
+                    "Можно сравнить свою ставку с рынком, даже если пока не ищешь работу.")
+
+
+def pilot_allowed(uid, chat_id):
+    if uid != chat_id or uid not in B.ADMIN_IDS:
+        return False
+    configured = os.environ.get("INVITE_PILOT_ID", "").strip()
+    return configured == str(uid) if configured else len(B.ADMIN_IDS) == 1
+
+
+def pilot_screen(con, uid, chat_id, mid=None, create=False):
+    ln = get_link(con, uid)
+    closed = month_closed(con)
+    if create and not ln and not closed:
+        try:
+            ln = create_link(con, uid, str(uid))
+        except B.TgError as exc:
+            log.warning("invite pilot link %s: %s", uid, exc)
+            B.send(chat_id, "Не получилось создать ссылку. Попробуй чуть позже.")
+            return
+        B.event(con, uid, "invite_link")
+    price = ln["price"] if ln else PRICE
+    text = (f"🤝 <b>Позови друга</b>\n\nПолучишь {price} ₽ за каждого друга, который вступит "
+            f"по твоей ссылке и останется в канале {HOLD_DAYS} дней.\n\n")
+    text += ("Выплата от трёх засчитанных приглашений." if price * 3 == MIN_PAY
+             else f"Выплата от {_rub(MIN_PAY)}.")
+    rows = []
+    if ln:
+        c = counts(con, ln["id"])
+        text += (f"\n\nВступили: {c['joined']}\nНа проверке: {c['wait']}\n"
+                 f"Засчитано: {c['ok']}\nК выплате: {_rub(c['to_pay'] * price)}\n"
+                 f"Выплачено: {_rub(c['paid'])}")
+        if c["left"]:
+            text += f"\nВышли до проверки: {c['left']}"
+        if not closed:
+            rows.append([("Отправить приглашение", share_url(ln["link"], PILOT_SHARE_TEXT))])
+        rows.append([("Условия программы", "iv:terms")])
+    elif not closed:
+        rows.append([("Получить личную ссылку", "iv:pilot_get")])
+    if closed:
+        text += "\n\n" + CLOSED_TEXT
+    if mid:
+        B.edit(chat_id, mid, text, B.kb(rows) if rows else None)
+    else:
+        B.send(chat_id, text, B.kb(rows) if rows else None)
 
 
 def share_url(link, text=SHARE_TEXT):
@@ -280,6 +329,10 @@ def open_screen(con, uid, chat_id, mid=None):
 
 
 def callback(con, uid, chat_id, mid, data):
+    if data == "iv:pilot_get":
+        if pilot_allowed(uid, chat_id):
+            pilot_screen(con, uid, chat_id, mid, create=True)
+        return
     if data in ("iv:reset", "iv:reset_no"):
         if uid in B.ADMIN_IDS:
             if data == "iv:reset_no":
@@ -743,6 +796,7 @@ def tick(con):
 # ---------- админ ----------
 
 ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
+              "/priglas_test — новый экран приглашения для тестового аккаунта\n"
               "/priglas — экран человека: условия, ссылка, счётчики\n"
               "/priglas_anons — прислать себе анонс кнопки\n"
               "/priglas_starye [N] — анонс N случайным старым подписчикам (без числа — сколько их)\n"
@@ -757,13 +811,18 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "В карточке выплаты: ✅ выплачено · ❌ отклонить · 🚫 спамер — отозвать ссылку, удалить из канала "
               "приведённых и самого человека, закрыть ему кнопку. Воронка — в /stats.")
 
-CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
+CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_test", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
         "/ref", "/ref_limit", "/ref_list", "/priglas_help")
 
 
 def on_admin(con, chat, uid, cmd, args):
     if cmd == "/priglas_help":
         B.send(chat, ADMIN_HELP.format(mode=MODE))
+    elif cmd == "/priglas_test":
+        if pilot_allowed(uid, chat):
+            pilot_screen(con, uid, chat)
+        elif uid == chat and uid in B.ADMIN_IDS:
+            B.send(chat, "Тест закрыт для этого аккаунта. При нескольких администраторах укажи INVITE_PILOT_ID.")
     elif cmd == "/priglas":
         open_screen(con, uid, chat)
     elif cmd == "/priglas_obnulit":
@@ -882,8 +941,9 @@ def stats_line(con, since=0):
         "SELECT type, COUNT(DISTINCT user_id) c FROM events WHERE type LIKE 'invite_%' AND ts>=? "
         f"AND user_id NOT IN ({','.join(str(int(x)) for x in B.ADMIN_IDS) or '0'}) GROUP BY type", (since,))}   # свои проверки не считаем
     bans = con.execute("SELECT COUNT(*) c, COALESCE(SUM(removed),0) r FROM inv_ban WHERE ts>=?", (since,)).fetchone()
-    line = (f"Приглашения ({MODE}): месяц {month_used(con)}/{MONTH_CAP} · ссылок {links} · вступили {r['n'] or 0} · засчитано {r['c'] or 0} · "
-            f"через {HOLD_DAYS} дн. в канале {r['ok'] or 0} · выплачено {_rub(paid)}")
+    line = (f"Приглашения ({MODE}): месяц {month_used(con)}/{MONTH_CAP} · ссылок {links} · вступили {r['n'] or 0} · "
+            f"на проверке {(r['c'] or 0) - (r['ok'] or 0)} · через {HOLD_DAYS} дн. в канале {r['ok'] or 0} · "
+            f"выплачено {_rub(paid)}")
     if not since and r["ok"] and paid:
         line += f" · ≈{_rub(round(paid / r['ok']))} за живого"
     if a or ev:

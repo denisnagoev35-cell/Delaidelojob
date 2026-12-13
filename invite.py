@@ -220,23 +220,25 @@ def pilot_screen(con, uid, chat_id, mid=None, create=False):
             return
         B.event(con, uid, "invite_link")
     price = ln["price"] if ln else PRICE
-    text = (f"🤝 <b>Позови друга</b>\n\nПолучишь {price} ₽ за каждого друга, который вступит "
+    text = (f"🤝 <b>Позови друга</b>\n\nПолучи {price} ₽ за каждого друга, который вступит "
             f"по твоей ссылке и останется в канале {HOLD_DAYS} дней.\n\n")
     text += ("Выплата от трёх засчитанных приглашений." if price * 3 == MIN_PAY
              else f"Выплата от {_rub(MIN_PAY)}.")
     rows = []
     if ln:
         c = counts(con, ln["id"])
-        text += (f"\n\nВступили: {c['joined']}\nНа проверке: {c['wait']}\n"
+        text += (f"\n\nТвоя личная ссылка:\n<code>{html.escape(ln['link'])}</code>"
+                 f"\n\nВступили: {c['joined']}\nНа проверке: {c['wait']}\n"
                  f"Засчитано: {c['ok']}\nК выплате: {_rub(c['to_pay'] * price)}\n"
                  f"Выплачено: {_rub(c['paid'])}")
         if c["left"]:
             text += f"\nВышли до проверки: {c['left']}"
         if not closed:
             rows.append([("Отправить приглашение", share_url(ln["link"], PILOT_SHARE_TEXT))])
-        rows.append([("Условия программы", "iv:terms")])
+            rows.append([("Только ссылка", share_url(ln["link"], None))])
     elif not closed:
         rows.append([("Получить личную ссылку", "iv:pilot_get")])
+    rows.append([("Условия программы", "iv:pilot_terms")])
     if closed:
         text += "\n\n" + CLOSED_TEXT
     if mid:
@@ -329,9 +331,17 @@ def open_screen(con, uid, chat_id, mid=None):
 
 
 def callback(con, uid, chat_id, mid, data):
-    if data == "iv:pilot_get":
+    if data in ("iv:pilot_get", "iv:pilot_terms", "iv:pilot_back"):
         if pilot_allowed(uid, chat_id):
-            pilot_screen(con, uid, chat_id, mid, create=True)
+            if data == "iv:pilot_terms":
+                ln = get_link(con, uid)
+                terms = terms_text(ln["price"], ln["cap"]) if ln else terms_text()
+                if (ln["price"] if ln else PRICE) * 3 == MIN_PAY:
+                    terms = terms.replace(f"на СБП, от {_rub(MIN_PAY)}",
+                                          "на СБП, от трёх засчитанных приглашений")
+                B.edit(chat_id, mid, terms, B.kb([[("← Назад", "iv:pilot_back")]]))
+            else:
+                pilot_screen(con, uid, chat_id, mid, create=data == "iv:pilot_get")
         return
     if data in ("iv:reset", "iv:reset_no"):
         if uid in B.ADMIN_IDS:

@@ -13,40 +13,43 @@ class InvitePilotTest(unittest.TestCase):
         self.addCleanup(self.db.close)
         invite.init(bot)
 
-    def test_only_selected_admin_in_private_chat_can_create_link(self):
+    def test_index_preview_is_private_and_opens_the_program(self):
         with patch.object(bot, "ADMIN_IDS", {1, 2}), patch.dict(os.environ, {"INVITE_PILOT_ID": "1"}), \
-                patch.object(bot, "tg", return_value={"invite_link": "https://t.me/+pilot"}) as tg, \
-                patch.object(bot, "send") as send, patch.object(bot, "edit") as edit:
-            invite.on_admin(self.db, 1, 1, "/priglas_test", [])
-            self.assertIn("Выплата от трёх засчитанных приглашений.", send.call_args.args[1])
-            self.assertIn("Зови друзей — получи 50 ₽ за каждого, кто останется в канале",
-                          send.call_args.args[1])
-            self.assertEqual(send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"],
-                             "iv:pilot_open")
-            invite.callback(self.db, 1, 1, 10, "iv:pilot_open")
-            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"],
-                             "iv:pilot_get")
-            invite.callback(self.db, 2, 2, 10, "iv:pilot_get")
-            invite.callback(self.db, 1, -100, 10, "iv:pilot_get")
+                patch.object(bot, "tg") as tg, patch.object(bot, "send") as send, \
+                patch.object(bot, "edit") as edit, patch.object(invite, "allowed", return_value=True):
+            invite.on_admin(self.db, 2, 2, "/priglas_index", ["123"])
+            invite.on_admin(self.db, -100, 1, "/priglas_index", ["123"])
+            invite.callback(self.db, 2, 2, 10, "iv:index")
             tg.assert_not_called()
-            invite.callback(self.db, 1, 1, 10, "iv:pilot_get")
-            invite.callback(self.db, 1, 1, 10, "iv:pilot_get")
-            tg.assert_called_once()
-            text, keyboard = edit.call_args.args[2:]
-            self.assertIn("На проверке: 0", text)
-            url = keyboard["inline_keyboard"][0][0]["url"]
-            query = parse_qs(urlsplit(url).query)
-            self.assertEqual(query["url"], ["https://t.me/+pilot"])
-            self.assertIn("индексацию зарплат", query["text"][0])
-            self.assertIn("Только ссылка", keyboard["inline_keyboard"][1][0]["text"])
-            self.assertIn("Только ссылка", text)
-            public_url = invite.screen_kb(invite.get_link(self.db, 1))["inline_keyboard"][0][0]["url"]
-            self.assertEqual(parse_qs(urlsplit(public_url).query)["text"], [invite.SHARE_TEXT])
-            invite.callback(self.db, 1, 1, 10, "iv:pilot_terms")
-            invite.callback(self.db, 1, 1, 10, "iv:pilot_back")
-            self.assertEqual(edit.call_args.args[3], keyboard)
-            invite.callback(self.db, 1, 1, 10, "iv:pilot_no")
+            send.assert_not_called()
+            invite.on_admin(self.db, 1, 1, "/priglas_index", ["123"])
+            tg.assert_called_once_with(
+                "copyMessage", chat_id=1, from_chat_id=bot.CHANNEL, message_id=123,
+                reply_markup=bot.kb([[("Поделиться с коллегой", "iv:index")]]),
+            )
+            invite.callback(self.db, 1, 1, 10, "iv:index")
+            self.assertIn("Выплата от трёх засчитанных приглашений.", send.call_args.args[1])
+            invite.callback(self.db, 1, 1, 11, "iv:index_more")
+            self.assertEqual(edit.call_args.args[:2], (1, 11))
+            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"], "iv:get")
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_ann").fetchone()[0], 0)
+
+    def test_public_announcement_and_sharing_use_the_approved_copy(self):
+        with patch.object(bot, "send") as send:
+            invite.send_ann(self.db, 1)
+        self.assertIn("Зови друзей — получи 50 ₽ за каждого, кто останется в канале",
+                      send.call_args.args[1])
+        self.assertIn("останется в канале через 7 дней", send.call_args.args[1])
+        keyboard = invite.screen_kb({"link": "https://t.me/+pilot"})["inline_keyboard"]
+        share, link_only = [parse_qs(urlsplit(row[0]["url"]).query) for row in keyboard[:2]]
+        self.assertIn("индексацию зарплат", share["text"][0])
+        self.assertEqual(link_only, {"url": ["https://t.me/+pilot"]})
+
+    def test_queued_old_announcement_stays_paused(self):
+        self.db.execute("INSERT INTO users(id,first_seen,last_seen,member) VALUES(1,1,1,1)")
+        invite._ann_mark(self.db, 1, "old")
+        with patch.dict(os.environ, {"INVITE_OLD_ANNOUNCEMENTS": ""}):
+            self.assertFalse(invite.ann_due(self.db))
 
     def test_regular_announcement_opens_in_the_same_message(self):
         with patch.object(invite, "allowed", return_value=True), \

@@ -189,26 +189,19 @@ def terms_text(price=PRICE, cap=CAP):
             "• твою ссылку можно пересылать дальше — все, кто вступит по ней, засчитываются тебе")
 
 
-ANN_TEXT = ("💸 <b>Пока ищешь работу — зарабатывай!</b>\n\n"
-            f"{PRICE} ₽ за каждого друга, который подпишется на канал по твоей ссылке и останется в нём через неделю. "
-            "Выплата на карту по СБП.")
-
-SHARE_TEXT = ("Канал с вакансиями в ресторанах, барах и кофейнях Москвы и МО — ставка сразу в посте, "
-              "есть без опыта и подработки 👇")
-
-PILOT_SHARE_TEXT = ("Смотри, тут собирают ставки за смену в общепите Москвы и области. "
-                    "Раз в месяц публикуют индексацию зарплат, а каждую неделю — дайджест вакансий. "
-                    "Можно сравнить свою ставку с рынком, даже если пока не ищешь работу.")
+SHARE_TEXT = ("Смотри, тут собирают ставки за смену в общепите Москвы и области. "
+              "Раз в месяц публикуют индексацию зарплат, а каждую неделю — дайджест вакансий. "
+              "Можно сравнить свою ставку с рынком, даже если пока не ищешь работу.")
 
 
-def pilot_allowed(uid, chat_id):
+def index_preview_allowed(uid, chat_id):
     if uid != chat_id or uid not in B.ADMIN_IDS:
         return False
     configured = os.environ.get("INVITE_PILOT_ID", "").strip()
     return configured == str(uid) if configured else len(B.ADMIN_IDS) == 1
 
 
-def pilot_announcement(price):
+def announcement(price=PRICE):
     payout = ("Выплата от трёх засчитанных приглашений." if price * 3 == MIN_PAY
               else f"Выплата от {_rub(MIN_PAY)}.")
     return (f"💸 <b>Зови друзей — получи {price} ₽ за каждого, кто останется в канале</b>\n\n"
@@ -276,16 +269,15 @@ def screen(con, ln):
     return "\n".join(lines)
 
 
-def screen_kb(ln, pilot=False):
-    text = PILOT_SHARE_TEXT if pilot else SHARE_TEXT
-    return B.kb([[("📤 С готовым текстом", share_url(ln["link"], text))],
+def screen_kb(ln):
+    return B.kb([[("📤 С готовым текстом", share_url(ln["link"]))],
                  [("✍️ Только ссылка", share_url(ln["link"], None))],
-                 [("ℹ️ Условия", "iv:pilot_terms" if pilot else "iv:terms")]])
+                 [("ℹ️ Условия", "iv:terms")]])
 
 
 # ---------- экраны для человека ----------
 
-def open_screen(con, uid, chat_id, mid=None, pilot=False):
+def open_screen(con, uid, chat_id, mid=None):
     ln = get_link(con, uid)
     if month_closed(con):
         t = CLOSED_TEXT
@@ -294,24 +286,21 @@ def open_screen(con, uid, chat_id, mid=None, pilot=False):
         B.edit(chat_id, mid, t) if mid else B.send(chat_id, t)
         return
     if ln:
-        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln, pilot)) if mid else B.send(chat_id, screen(con, ln), screen_kb(ln, pilot))
+        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln)) if mid else B.send(chat_id, screen(con, ln), screen_kb(ln))
         return
-    get_action = "iv:pilot_get" if pilot else "iv:get"
-    t, m = terms_text(), B.kb([[("Получить ссылку", get_action)]])
+    t, m = terms_text(), B.kb([[("Получить ссылку", "iv:get")]])
     B.edit(chat_id, mid, t, m) if mid else B.send(chat_id, t, m)
 
 
 def callback(con, uid, chat_id, mid, data):
-    pilot = data.startswith("iv:pilot_")
-    if pilot:
-        if data not in ("iv:pilot_open", "iv:pilot_get", "iv:pilot_terms", "iv:pilot_back", "iv:pilot_no"):
-            return
-        if not pilot_allowed(uid, chat_id):
-            return
-        data = "iv:" + data.removeprefix("iv:pilot_")
-        if data == "iv:open":
-            open_screen(con, uid, chat_id, mid, pilot=True)
-            return
+    if data == "iv:index":
+        if index_preview_allowed(uid, chat_id):
+            B.send(chat_id, announcement(), B.kb([[("🤝 Подробнее", "iv:index_more")]]))
+        return
+    if data == "iv:index_more":
+        if index_preview_allowed(uid, chat_id):
+            open_screen(con, uid, chat_id, mid)
+        return
     if data in ("iv:reset", "iv:reset_no"):
         if uid in B.ADMIN_IDS:
             if data == "iv:reset_no":
@@ -324,16 +313,13 @@ def callback(con, uid, chat_id, mid, data):
             admin_pay_cb(con, chat_id, mid, data)
         return
     if data == "iv:no":
-        if pilot:
-            B.edit(chat_id, mid, "Тестовое предложение закрыто.")
-            return
         _ann_mark(con, uid, "no")
         B.event(con, uid, "invite_ann_no")
         B.edit(chat_id, mid, "Понял, больше не напомню 👍")
         return
-    if not pilot and not allowed(uid, con) and data in ("iv:more", "iv:open", "iv:get", "iv:terms"):
+    if not allowed(uid, con) and data in ("iv:more", "iv:open", "iv:get", "iv:terms"):
         B.member(con, uid, 0)                    # мог только что подписаться — проверяем без кеша
-    if not pilot and not allowed(uid, con):
+    if not allowed(uid, con):
         if data in ("iv:more", "iv:open", "iv:get", "iv:terms"):     # не молчим: обычно человек вышел из канала
             B.send(chat_id, "🤝 Позвать друзей могут подписчики канала. Подпишись и нажми ещё раз 👇",
                    B.kb([[("📢 Подписаться на канал", B.CHANNEL_INVITE)], [("🤝 Подробнее", "iv:more")]]))
@@ -362,14 +348,13 @@ def callback(con, uid, chat_id, mid, data):
                 B.send(chat_id, msg)
                 return
             B.event(con, uid, "invite_link")
-        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln, pilot))
+        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln))
     elif data == "iv:terms":
         ln = get_link(con, uid)
-        prefix = "iv:pilot_" if pilot else "iv:"
-        buttons = [[("← Назад", prefix + "back")]] if ln else [[("Получить ссылку", prefix + "get")]]
+        buttons = [[("← Назад", "iv:back")]] if ln else [[("Получить ссылку", "iv:get")]]
         B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(), B.kb(buttons))
     elif data == "iv:back":
-        open_screen(con, uid, chat_id, mid, pilot=pilot)
+        open_screen(con, uid, chat_id, mid)
 
 
 # ---------- вступления (chat_member) ----------
@@ -709,7 +694,7 @@ def ann_kb():
 
 
 def send_ann(con, uid):
-    B.send(uid, ANN_TEXT, ann_kb())
+    B.send(uid, announcement(), ann_kb())
     _ann_mark(con, uid, "sent")
     B.event(con, uid, "invite_ann")
 
@@ -718,13 +703,15 @@ def ann_due(con, now=None):
     """Кому пора анонс: знает бота 3+ дня, подписан, не отказывался от напоминаний, сегодня ему не писали."""
     now = now or _now()
     day0 = now - (now + 3 * 3600) % 86400            # полночь МСК
+    old_enabled = os.environ.get("INVITE_OLD_ANNOUNCEMENTS") == "on"
     return con.execute(
         "SELECT u.id FROM users u LEFT JOIN inv_ann a ON a.user_id=u.id LEFT JOIN remind r ON r.user_id=u.id "
-        "WHERE (a.status='old' OR ((a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND (u.subscribed=1 OR u.member=1) "
+        "WHERE ((? AND a.status='old' AND NOT EXISTS (SELECT 1 FROM events e WHERE e.user_id=u.id AND e.type='invite_ann')) "
+        "OR ((a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND (u.subscribed=1 OR u.member=1) "
         "AND u.first_seen<=? AND u.first_seen>=?)) "
         "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
         "AND u.id NOT IN (SELECT user_id FROM events WHERE ts>=? AND type IN ('remind','invite_ann')) "
-        "ORDER BY u.first_seen LIMIT ?", (now - 7 * 86400, now - ELIGIBLE_DAYS * 86400, launch_ts(con), day0,
+        "ORDER BY u.first_seen LIMIT ?", (old_enabled, now - 7 * 86400, now - ELIGIBLE_DAYS * 86400, launch_ts(con), day0,
                                            ANN_PER_TICK * 3)).fetchall()
 
 
@@ -779,7 +766,7 @@ def tick(con):
 # ---------- админ ----------
 
 ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
-              "/priglas_test — новый экран приглашения для тестового аккаунта\n"
+              "/priglas_index ID — прислать себе копию поста с кнопкой приглашения\n"
               "/priglas — экран человека: условия, ссылка, счётчики\n"
               "/priglas_anons — прислать себе анонс кнопки\n"
               "/priglas_starye [N] — анонс N случайным старым подписчикам (без числа — сколько их)\n"
@@ -794,20 +781,25 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "В карточке выплаты: ✅ выплачено · ❌ отклонить · 🚫 спамер — отозвать ссылку, удалить из канала "
               "приведённых и самого человека, закрыть ему кнопку. Воронка — в /stats.")
 
-CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_test", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
+CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_index", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
         "/ref", "/ref_limit", "/ref_list", "/priglas_help")
 
 
 def on_admin(con, chat, uid, cmd, args):
     if cmd == "/priglas_help":
         B.send(chat, ADMIN_HELP.format(mode=MODE))
-    elif cmd == "/priglas_test":
-        if pilot_allowed(uid, chat):
-            ln = get_link(con, uid)
-            B.send(chat, pilot_announcement(ln["price"] if ln else PRICE),
-                   B.kb([[("🤝 Подробнее", "iv:pilot_open"), ("Не интересно", "iv:pilot_no")]]))
-        elif uid == chat and uid in B.ADMIN_IDS:
-            B.send(chat, "Тест закрыт для этого аккаунта. При нескольких администраторах укажи INVITE_PILOT_ID.")
+    elif cmd == "/priglas_index":
+        if not index_preview_allowed(uid, chat):
+            return
+        if len(args) != 1 or not re.fullmatch(r"[1-9][0-9]{0,9}", args[0]):
+            B.send(chat, "Укажи номер поста из ссылки. Например: /priglas_index 123")
+            return
+        try:
+            B.tg("copyMessage", chat_id=uid, from_chat_id=B.CHANNEL, message_id=int(args[0]),
+                 reply_markup=B.kb([[("Поделиться с коллегой", "iv:index")]]))
+        except B.TgError as exc:
+            log.warning("index preview for post %s: %s", args[0], exc)
+            B.send(chat, "Не удалось скопировать пост. Проверь номер сообщения в канале.")
     elif cmd == "/priglas":
         open_screen(con, uid, chat)
     elif cmd == "/priglas_obnulit":
@@ -833,11 +825,14 @@ def on_admin(con, chat, uid, cmd, args):
         B.send(chat, f"🔄 Ссылок удалено: {n}. Теперь ты как новый человек — вот анонс:")
         send_ann(con, uid)
     elif cmd == "/priglas_anons":
-        B.send(chat, ANN_TEXT, ann_kb())
+        B.send(chat, announcement(), ann_kb())
     elif cmd == "/priglas_starye":
         cand = old_candidates(con)
         queued = con.execute("SELECT COUNT(*) c FROM inv_ann WHERE status='old'").fetchone()["c"]
         n = int(args[0]) if args and args[0].isdigit() else 0
+        if n > 0 and os.environ.get("INVITE_OLD_ANNOUNCEMENTS") != "on":
+            B.send(chat, "Рассылка давним подписчикам пока выключена.")
+            return
         if n <= 0:
             B.send(chat, f"👴 Старые (пришли до запуска, в канале, анонса не было): {len(cand)}. В очереди: {queued}.\n"
                          "Отправить части: <code>/priglas_starye 30</code> — выберу случайных, анонс уйдёт днём 12–20, "

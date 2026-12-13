@@ -20,6 +20,7 @@ import os
 import re
 import time
 import urllib.parse
+from datetime import date, datetime
 
 log = logging.getLogger("invite")
 MODE = os.environ.get("INVITE_MODE", "test").strip().lower()
@@ -772,14 +773,22 @@ def ann_due(con, now=None):
     now = now or _now()
     day0 = now - (now + 3 * 3600) % 86400            # полночь МСК
     old_enabled = os.environ.get("INVITE_OLD_ANNOUNCEMENTS") == "on"
+    launch = launch_ts(con)
+    msk = time.gmtime(now + 3 * 3600)
+    scheduled_old = (WINDOW_MSK[0] <= msk.tm_hour < WINDOW_MSK[1]
+                     and _st_get(con, "iv:old_day") == time.strftime("%Y-%m-%d", msk))
     return con.execute(
-        "SELECT u.id FROM users u LEFT JOIN inv_ann a ON a.user_id=u.id LEFT JOIN remind r ON r.user_id=u.id "
+        "SELECT u.id, u.first_seen < ? AS old_user "
+        "FROM users u LEFT JOIN inv_ann a ON a.user_id=u.id LEFT JOIN remind r ON r.user_id=u.id "
         "WHERE ((? AND a.status='old' AND NOT EXISTS (SELECT 1 FROM events e WHERE e.user_id=u.id AND e.type='invite_ann')) "
+        "OR (? AND a.user_id IS NULL AND u.first_seen<? AND (u.subscribed=1 OR u.member=1) "
+        "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.user_id=u.id AND e.type='invite_ann')) "
         "OR ((a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND (u.subscribed=1 OR u.member=1) "
         "AND u.first_seen<=? AND u.first_seen>=?)) "
         "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
         "AND u.id NOT IN (SELECT user_id FROM events WHERE ts>=? AND type IN ('remind','invite_ann')) "
-        "ORDER BY u.first_seen LIMIT ?", (old_enabled, now - 7 * 86400, now - ELIGIBLE_DAYS * 86400, launch_ts(con), day0,
+        "ORDER BY u.first_seen LIMIT ?", (launch, old_enabled or scheduled_old, scheduled_old, launch,
+                                           now - 7 * 86400, now - ELIGIBLE_DAYS * 86400, launch, day0,
                                            ANN_PER_TICK * 3)).fetchall()
 
 
@@ -797,7 +806,7 @@ def ann_tick(con):
         if banned(con, uid):
             _ann_mark(con, uid, "ban")
             continue
-        state = B.member(con, uid)
+        state = B.member(con, uid, 0) if r["old_user"] else B.member(con, uid)
         if state is None:
             continue
         if state is False:
@@ -807,6 +816,8 @@ def ann_tick(con):
             continue                              # ждёт сводку вакансий — не перебиваем
         try:
             send_ann(con, uid)
+            if r["old_user"] and not old_picked(con, uid):
+                B.event(con, uid, "invite_old")
             sent += 1
         except B.TgError as e:
             e = str(e)
@@ -839,6 +850,7 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "/priglas — экран человека: условия, ссылка, счётчики\n"
               "/priglas_anons — прислать себе анонс кнопки\n"
               "/priglas_starye [N] — анонс N случайным старым подписчикам (без числа — сколько их)\n"
+              "/priglas_rassylka ГГГГ-ММ-ДД — запланировать анонс давним подписчикам с 12:00 МСК\n"
               "/priglas_demo — добавить себе 4 проверенных и 1 свежего «демо-вступившего»\n"
               "/priglas_vyplata — запустить выплату сейчас (себе, без понедельника и минимума)\n"
               "/priglas_sbros — убрать демо-данные\n"
@@ -850,7 +862,7 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "В карточке выплаты: ✅ выплачено · ❌ отклонить · 🚫 спамер — отозвать ссылку, удалить из канала "
               "приведённых и самого человека, закрыть ему кнопку. Воронка — в /stats.")
 
-CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_index", "/priglas_digest", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
+CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_index", "/priglas_digest", "/priglas_anons", "/priglas_starye", "/priglas_rassylka", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
         "/ref", "/ref_limit", "/ref_list", "/priglas_help")
 
 
@@ -897,6 +909,27 @@ def on_admin(con, chat, uid, cmd, args):
         send_ann(con, uid)
     elif cmd == "/priglas_anons":
         B.send(chat, announcement(), ann_kb())
+    elif cmd == "/priglas_rassylka":
+        if uid != chat or uid not in B.ADMIN_IDS:
+            return
+        if args == ["off"]:
+            _st_set(con, "iv:old_day", None)
+            B.send(chat, "Запланированная рассылка отменена.")
+            return
+        if MODE != "on":
+            B.send(chat, "Рассылку можно запланировать только при включённой программе приглашений.")
+            return
+        try:
+            day = datetime.strptime(args[0], "%Y-%m-%d").date() if len(args) == 1 else None
+        except ValueError:
+            day = None
+        today = date(*B.msk_now()[:3])
+        if not day or day <= today:
+            B.send(chat, "Укажи будущую дату в формате ГГГГ-ММ-ДД. Для отмены — /priglas_rassylka off.")
+            return
+        _st_set(con, "iv:old_day", day.isoformat())
+        B.send(chat, f"Рассылка запланирована на {day:%d.%m.%Y}, с 12:00 МСК. "
+                     f"Подходящих подписчиков сейчас: {len(old_candidates(con))}.")
     elif cmd == "/priglas_starye":
         cand = old_candidates(con)
         queued = con.execute("SELECT COUNT(*) c FROM inv_ann WHERE status='old'").fetchone()["c"]

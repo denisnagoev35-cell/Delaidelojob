@@ -1,4 +1,5 @@
 import os
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -131,6 +132,25 @@ class InvitePilotTest(unittest.TestCase):
         invite._ann_mark(self.db, 1, "old")
         with patch.dict(os.environ, {"INVITE_OLD_ANNOUNCEMENTS": ""}):
             self.assertFalse(invite.ann_due(self.db))
+
+    def test_scheduled_announcement_is_one_day_and_skips_previous_recipients(self):
+        import calendar
+
+        noon = calendar.timegm((2026, 12, 14, 9, 0, 0))
+        for uid in (1, 2):
+            self.db.execute("INSERT INTO users(id,first_seen,last_seen,member) VALUES(?,1,1,1)", (uid,))
+        bot.event(self.db, 1, "invite_ann")
+        with patch.object(invite, "launch_ts", return_value=2), patch.object(invite, "MODE", "on"), \
+                patch.object(bot, "ADMIN_IDS", {99}), patch.object(bot, "send") as send, \
+                patch.object(bot, "msk_now", return_value=time.gmtime(noon - 86400 + 10800)), \
+                patch.dict(os.environ, {"INVITE_OLD_ANNOUNCEMENTS": ""}):
+            invite.on_admin(self.db, 99, 99, "/priglas_rassylka", ["2026-12-14"])
+            self.assertIn("Подходящих подписчиков сейчас: 1", send.call_args.args[1])
+            self.assertFalse(invite.ann_due(self.db, noon - 1))
+            self.assertEqual([row["id"] for row in invite.ann_due(self.db, noon)], [2])
+            self.assertFalse(invite.ann_due(self.db, noon + 86400))
+            invite.on_admin(self.db, 99, 99, "/priglas_rassylka", ["off"])
+            self.assertFalse(invite.ann_due(self.db, noon))
 
     def test_regular_announcement_opens_in_the_same_message(self):
         with patch.object(invite, "allowed", return_value=True), \

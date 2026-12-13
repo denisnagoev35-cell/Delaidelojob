@@ -187,7 +187,7 @@ class MembershipTest(unittest.TestCase):
             bot.on_stats(self.db,{"from":{"id":99},"chat":{"id":99},"text":"/stats"})
         self.assertEqual(send.call_count,1)
         summary=send.call_args.args[1]
-        for section in ("Подписки","Источники","Остались через 3 дн.","Остались через 7 дн.","Воронка зарплаты","Воронка подбора","Воронка анкет","Профессии","Вакансий","Метрика","Напоминания","Приглашения"):
+        for section in ("Подписки","Источники","Остались через 3 дн.","Остались через 7 дн.","Воронка зарплаты","Воронка подбора","Воронка анкет","Профессии","Вакансий","Метрика","Напоминания","Позови друга"):
             self.assertIn(section,summary)
 
     def test_anketa_funnel_orders_stages_and_filters_opening_cohort(self):
@@ -231,7 +231,7 @@ class MembershipTest(unittest.TestCase):
         self.db.execute("INSERT INTO inv_links(owner,created) VALUES(1,?),(1,?)",(since-1,since))
         self.assertIn("запуски 1",bot.YM.stats_line(self.db,since))
         self.assertIn("отправлено 1",bot.RM.stats_line(self.db,since))
-        self.assertIn("ссылок 1",bot.IV.stats_line(self.db,since))
+        self.assertIn("создано ссылок — 1",bot.IV.stats_line(self.db,since))
 
     def test_home_and_salary_navigation(self):
         with patch.object(bot,"_answer"), patch.object(bot,"send") as send, patch.object(bot,"edit") as edit, patch.object(bot,"podbor_allowed",return_value=True), patch.object(bot.AN,"allowed",return_value=True), patch.object(bot.AN,"enabled",return_value=False), patch.object(bot.IV,"enabled",return_value=False):

@@ -293,9 +293,16 @@ def open_screen(con, uid, chat_id, mid=None):
 
 
 def callback(con, uid, chat_id, mid, data):
-    if data == "iv:index":
-        if index_preview_allowed(uid, chat_id):
-            B.send(chat_id, announcement(), B.kb([[("🤝 Подробнее", "iv:index_more")]]))
+    if data.startswith("iv:index:"):
+        post_id = data.removeprefix("iv:index:")
+        if index_preview_allowed(uid, chat_id) and re.fullmatch(r"[1-9][0-9]{0,9}", post_id):
+            channel_id = str(B.CHANNEL)
+            post_url = (f"https://t.me/c/{channel_id[4:]}/{post_id}"
+                        if re.fullmatch(r"-100[0-9]+", channel_id) else B.post_link(int(post_id)))
+            B.send(chat_id, announcement(), B.kb([
+                [("🤝 Подробнее", "iv:index_more"),
+                 ("Не интересно", share_url(post_url, None))]
+            ]))
         return
     if data == "iv:index_more":
         if index_preview_allowed(uid, chat_id):
@@ -796,7 +803,7 @@ def on_admin(con, chat, uid, cmd, args):
             return
         try:
             B.tg("copyMessage", chat_id=uid, from_chat_id=B.CHANNEL, message_id=int(args[0]),
-                 reply_markup=B.kb([[("Поделиться с коллегой", "iv:index")]]))
+                 reply_markup=B.kb([[("Поделиться с коллегой", f"iv:index:{int(args[0])}")]]))
         except B.TgError as exc:
             log.warning("index preview for post %s: %s", args[0], exc)
             B.send(chat, "Не удалось скопировать пост. Проверь номер сообщения в канале.")

@@ -16,19 +16,25 @@ class InvitePilotTest(unittest.TestCase):
     def test_index_preview_is_private_and_opens_the_program(self):
         with patch.object(bot, "ADMIN_IDS", {1, 2}), patch.dict(os.environ, {"INVITE_PILOT_ID": "1"}), \
                 patch.object(bot, "tg") as tg, patch.object(bot, "send") as send, \
-                patch.object(bot, "edit") as edit, patch.object(invite, "allowed", return_value=True):
+                patch.object(bot, "edit") as edit, patch.object(invite, "allowed", return_value=True), \
+                patch.object(bot, "CHANNEL", "@delaidelojob"):
             invite.on_admin(self.db, 2, 2, "/priglas_index", ["123"])
             invite.on_admin(self.db, -100, 1, "/priglas_index", ["123"])
-            invite.callback(self.db, 2, 2, 10, "iv:index")
+            invite.callback(self.db, 2, 2, 10, "iv:index:123")
             tg.assert_not_called()
             send.assert_not_called()
             invite.on_admin(self.db, 1, 1, "/priglas_index", ["123"])
             tg.assert_called_once_with(
                 "copyMessage", chat_id=1, from_chat_id=bot.CHANNEL, message_id=123,
-                reply_markup=bot.kb([[("Поделиться с коллегой", "iv:index")]]),
+                reply_markup=bot.kb([[("Поделиться с коллегой", "iv:index:123")]]),
             )
-            invite.callback(self.db, 1, 1, 10, "iv:index")
+            invite.callback(self.db, 1, 1, 10, "iv:index:123")
             self.assertIn("Выплата от трёх засчитанных приглашений.", send.call_args.args[1])
+            details, skip = send.call_args.args[2]["inline_keyboard"][0]
+            self.assertEqual(details["callback_data"], "iv:index_more")
+            self.assertEqual(skip["text"], "Не интересно")
+            self.assertEqual(parse_qs(urlsplit(skip["url"]).query),
+                             {"url": ["https://t.me/delaidelojob/123"]})
             invite.callback(self.db, 1, 1, 11, "iv:index_more")
             self.assertEqual(edit.call_args.args[:2], (1, 11))
             self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"], "iv:get")

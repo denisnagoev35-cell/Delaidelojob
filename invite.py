@@ -269,45 +269,63 @@ def screen(con, ln):
     return "\n".join(lines)
 
 
-def screen_kb(ln):
-    return B.kb([[("📤 С готовым текстом", share_url(ln["link"]))],
-                 [("✍️ Только ссылка", share_url(ln["link"], None))],
-                 [("ℹ️ Условия", "iv:terms")]])
+def screen_kb(ln, post_id=None):
+    rows = [[("📤 С готовым текстом", share_url(ln["link"]))],
+            [("✍️ Только ссылка", share_url(ln["link"], None))],
+            [("ℹ️ Условия", f"iv:preview:terms:{post_id}" if post_id else "iv:terms")]]
+    if post_id:
+        rows.append([("← Назад", f"iv:preview:anons:{post_id}")])
+    return B.kb(rows)
+
+
+def post_announcement_kb(post_id):
+    channel_id = str(B.CHANNEL)
+    post_url = (f"https://t.me/c/{channel_id[4:]}/{post_id}"
+                if re.fullmatch(r"-100[0-9]+", channel_id) else B.post_link(post_id))
+    return B.kb([[("🤝 Подробнее", f"iv:preview:back:{post_id}")],
+                 [("Просто поделиться", share_url(post_url, None))]])
 
 
 # ---------- экраны для человека ----------
 
-def open_screen(con, uid, chat_id, mid=None):
+def open_screen(con, uid, chat_id, mid=None, post_id=None):
     ln = get_link(con, uid)
+    back = [[("← Назад", f"iv:preview:anons:{post_id}")]] if post_id else []
     if month_closed(con):
         t = CLOSED_TEXT
         if ln:
             t = screen(con, ln) + "\n\n⏸ " + CLOSED_TEXT.split("\n\n", 1)[1]
-        B.edit(chat_id, mid, t) if mid else B.send(chat_id, t)
+        markup = B.kb(back) if back else None
+        B.edit(chat_id, mid, t, markup) if mid else B.send(chat_id, t, markup)
         return
     if ln:
-        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln)) if mid else B.send(chat_id, screen(con, ln), screen_kb(ln))
+        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln, post_id)) if mid else B.send(chat_id, screen(con, ln), screen_kb(ln, post_id))
         return
-    t, m = terms_text(), B.kb([[("Получить ссылку", "iv:get")]])
+    get_action = f"iv:preview:get:{post_id}" if post_id else "iv:get"
+    t, m = terms_text(), B.kb([[("Получить ссылку", get_action)]] + back)
     B.edit(chat_id, mid, t, m) if mid else B.send(chat_id, t, m)
 
 
 def callback(con, uid, chat_id, mid, data):
+    post_id = None
     if data.startswith("iv:index:"):
-        post_id = data.removeprefix("iv:index:")
-        if post_preview_allowed(uid, chat_id) and re.fullmatch(r"[1-9][0-9]{0,9}", post_id):
-            channel_id = str(B.CHANNEL)
-            post_url = (f"https://t.me/c/{channel_id[4:]}/{post_id}"
-                        if re.fullmatch(r"-100[0-9]+", channel_id) else B.post_link(int(post_id)))
-            B.send(chat_id, announcement(), B.kb([
-                [("🤝 Подробнее", "iv:index_more"),
-                 ("Просто поделиться", share_url(post_url, None))]
-            ]))
+        source = data.removeprefix("iv:index:")
+        if post_preview_allowed(uid, chat_id) and re.fullmatch(r"[1-9][0-9]{0,9}", source):
+            B.send(chat_id, announcement(), post_announcement_kb(int(source)))
         return
     if data == "iv:index_more":
         if post_preview_allowed(uid, chat_id):
             open_screen(con, uid, chat_id, mid)
         return
+    if data.startswith("iv:preview:"):
+        action = re.fullmatch(r"iv:preview:(anons|back|terms|get):([1-9][0-9]{0,9})", data)
+        if not action or not post_preview_allowed(uid, chat_id):
+            return
+        post_id = int(action[2])
+        if action[1] == "anons":
+            B.edit(chat_id, mid, announcement(), post_announcement_kb(post_id))
+            return
+        data = "iv:" + action[1]
     if data in ("iv:reset", "iv:reset_no"):
         if uid in B.ADMIN_IDS:
             if data == "iv:reset_no":
@@ -341,7 +359,7 @@ def callback(con, uid, chat_id, mid, data):
     elif data == "iv:get":
         ln = get_link(con, uid)
         if not ln and month_closed(con):
-            B.edit(chat_id, mid, CLOSED_TEXT)
+            open_screen(con, uid, chat_id, mid, post_id)
             return
         if not ln:
             try:
@@ -355,13 +373,16 @@ def callback(con, uid, chat_id, mid, data):
                 B.send(chat_id, msg)
                 return
             B.event(con, uid, "invite_link")
-        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln))
+        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln, post_id))
     elif data == "iv:terms":
         ln = get_link(con, uid)
-        buttons = [[("← Назад", "iv:back")]] if ln else [[("Получить ссылку", "iv:get")]]
+        if post_id:
+            buttons = [[("← Назад", f"iv:preview:back:{post_id}")]]
+        else:
+            buttons = [[("← Назад", "iv:back")]] if ln else [[("Получить ссылку", "iv:get")]]
         B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(), B.kb(buttons))
     elif data == "iv:back":
-        open_screen(con, uid, chat_id, mid)
+        open_screen(con, uid, chat_id, mid, post_id)
 
 
 # ---------- вступления (chat_member) ----------

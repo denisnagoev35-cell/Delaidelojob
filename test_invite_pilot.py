@@ -30,14 +30,27 @@ class InvitePilotTest(unittest.TestCase):
             )
             invite.callback(self.db, 1, 1, 10, "iv:index:123")
             self.assertIn("Выплата от трёх засчитанных приглашений.", send.call_args.args[1])
-            details, skip = send.call_args.args[2]["inline_keyboard"][0]
-            self.assertEqual(details["callback_data"], "iv:index_more")
+            (details,), (skip,) = send.call_args.args[2]["inline_keyboard"]
+            self.assertEqual(details["callback_data"], "iv:preview:back:123")
             self.assertEqual(skip["text"], "Просто поделиться")
             self.assertEqual(parse_qs(urlsplit(skip["url"]).query),
                              {"url": ["https://t.me/delaidelojob/123"]})
-            invite.callback(self.db, 1, 1, 11, "iv:index_more")
+            invite.callback(self.db, 1, 1, 11, details["callback_data"])
             self.assertEqual(edit.call_args.args[:2], (1, 11))
-            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"], "iv:get")
+            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"],
+                             "iv:preview:get:123")
+            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][-1][0]["callback_data"],
+                             "iv:preview:anons:123")
+            tg.return_value = {"invite_link": "https://t.me/+pilot"}
+            invite.callback(self.db, 1, 1, 11, "iv:preview:get:123")
+            menu = edit.call_args.args[3]["inline_keyboard"]
+            invite.callback(self.db, 1, 1, 11, menu[-2][0]["callback_data"])
+            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"],
+                             "iv:preview:back:123")
+            invite.callback(self.db, 1, 1, 11, "iv:preview:back:123")
+            self.assertEqual(edit.call_args.args[3]["inline_keyboard"], menu)
+            invite.callback(self.db, 1, 1, 11, menu[-1][0]["callback_data"])
+            self.assertEqual(edit.call_args.args[3]["inline_keyboard"], [[details], [skip]])
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_ann").fetchone()[0], 0)
 
     def test_digest_preview_opens_sharing_for_the_digest_post(self):
@@ -50,7 +63,7 @@ class InvitePilotTest(unittest.TestCase):
                 reply_markup=bot.kb([[("Показать другу", "iv:index:456")]]),
             )
             invite.callback(self.db, 1, 1, 10, "iv:index:456")
-            share = send.call_args.args[2]["inline_keyboard"][0][1]
+            share = send.call_args.args[2]["inline_keyboard"][1][0]
             self.assertEqual(share["text"], "Просто поделиться")
             self.assertEqual(parse_qs(urlsplit(share["url"]).query),
                              {"url": ["https://t.me/delaidelojob/456"]})

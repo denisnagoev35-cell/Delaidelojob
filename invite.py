@@ -194,7 +194,7 @@ SHARE_TEXT = ("Смотри, тут собирают ставки за смен�
               "Можно сравнить свою ставку с рынком, даже если пока не ищешь работу.")
 
 
-def index_preview_allowed(uid, chat_id):
+def post_preview_allowed(uid, chat_id):
     if uid != chat_id or uid not in B.ADMIN_IDS:
         return False
     configured = os.environ.get("INVITE_PILOT_ID", "").strip()
@@ -295,17 +295,17 @@ def open_screen(con, uid, chat_id, mid=None):
 def callback(con, uid, chat_id, mid, data):
     if data.startswith("iv:index:"):
         post_id = data.removeprefix("iv:index:")
-        if index_preview_allowed(uid, chat_id) and re.fullmatch(r"[1-9][0-9]{0,9}", post_id):
+        if post_preview_allowed(uid, chat_id) and re.fullmatch(r"[1-9][0-9]{0,9}", post_id):
             channel_id = str(B.CHANNEL)
             post_url = (f"https://t.me/c/{channel_id[4:]}/{post_id}"
                         if re.fullmatch(r"-100[0-9]+", channel_id) else B.post_link(int(post_id)))
             B.send(chat_id, announcement(), B.kb([
                 [("🤝 Подробнее", "iv:index_more"),
-                 ("Не интересно", share_url(post_url, None))]
+                 ("Просто поделиться", share_url(post_url, None))]
             ]))
         return
     if data == "iv:index_more":
-        if index_preview_allowed(uid, chat_id):
+        if post_preview_allowed(uid, chat_id):
             open_screen(con, uid, chat_id, mid)
         return
     if data in ("iv:reset", "iv:reset_no"):
@@ -773,7 +773,8 @@ def tick(con):
 # ---------- админ ----------
 
 ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
-              "/priglas_index ID — прислать себе копию поста с кнопкой приглашения\n"
+              "/priglas_index ID — прислать себе индексацию с кнопкой «Поделиться с коллегой»\n"
+              "/priglas_digest ID — прислать себе дайджест с кнопкой «Показать другу»\n"
               "/priglas — экран человека: условия, ссылка, счётчики\n"
               "/priglas_anons — прислать себе анонс кнопки\n"
               "/priglas_starye [N] — анонс N случайным старым подписчикам (без числа — сколько их)\n"
@@ -788,24 +789,26 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "В карточке выплаты: ✅ выплачено · ❌ отклонить · 🚫 спамер — отозвать ссылку, удалить из канала "
               "приведённых и самого человека, закрыть ему кнопку. Воронка — в /stats.")
 
-CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_index", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
+CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_index", "/priglas_digest", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
         "/ref", "/ref_limit", "/ref_list", "/priglas_help")
 
 
 def on_admin(con, chat, uid, cmd, args):
     if cmd == "/priglas_help":
         B.send(chat, ADMIN_HELP.format(mode=MODE))
-    elif cmd == "/priglas_index":
-        if not index_preview_allowed(uid, chat):
+    elif cmd in ("/priglas_index", "/priglas_digest"):
+        if not post_preview_allowed(uid, chat):
             return
         if len(args) != 1 or not re.fullmatch(r"[1-9][0-9]{0,9}", args[0]):
-            B.send(chat, "Укажи номер поста из ссылки. Например: /priglas_index 123")
+            B.send(chat, f"Укажи номер поста из ссылки. Например: {cmd} 123")
             return
+        post_id = int(args[0])
+        label = "Показать другу" if cmd == "/priglas_digest" else "Поделиться с коллегой"
         try:
-            B.tg("copyMessage", chat_id=uid, from_chat_id=B.CHANNEL, message_id=int(args[0]),
-                 reply_markup=B.kb([[("Поделиться с коллегой", f"iv:index:{int(args[0])}")]]))
+            B.tg("copyMessage", chat_id=uid, from_chat_id=B.CHANNEL, message_id=post_id,
+                 reply_markup=B.kb([[(label, f"iv:index:{post_id}")]]))
         except B.TgError as exc:
-            log.warning("index preview for post %s: %s", args[0], exc)
+            log.warning("invite preview for post %s: %s", post_id, exc)
             B.send(chat, "Не удалось скопировать пост. Проверь номер сообщения в канале.")
     elif cmd == "/priglas":
         open_screen(con, uid, chat)

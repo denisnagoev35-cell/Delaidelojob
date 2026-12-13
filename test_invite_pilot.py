@@ -32,13 +32,30 @@ class InvitePilotTest(unittest.TestCase):
             self.assertIn("Выплата от трёх засчитанных приглашений.", send.call_args.args[1])
             details, skip = send.call_args.args[2]["inline_keyboard"][0]
             self.assertEqual(details["callback_data"], "iv:index_more")
-            self.assertEqual(skip["text"], "Не интересно")
+            self.assertEqual(skip["text"], "Просто поделиться")
             self.assertEqual(parse_qs(urlsplit(skip["url"]).query),
                              {"url": ["https://t.me/delaidelojob/123"]})
             invite.callback(self.db, 1, 1, 11, "iv:index_more")
             self.assertEqual(edit.call_args.args[:2], (1, 11))
             self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"], "iv:get")
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_ann").fetchone()[0], 0)
+
+    def test_digest_preview_opens_sharing_for_the_digest_post(self):
+        with patch.object(bot, "ADMIN_IDS", {1}), patch.dict(os.environ, {"INVITE_PILOT_ID": "1"}), \
+                patch.object(bot, "CHANNEL", "@delaidelojob"), patch.object(bot, "tg") as tg, \
+                patch.object(bot, "send") as send:
+            invite.on_admin(self.db, 1, 1, "/priglas_digest", ["456"])
+            tg.assert_called_once_with(
+                "copyMessage", chat_id=1, from_chat_id=bot.CHANNEL, message_id=456,
+                reply_markup=bot.kb([[("Показать другу", "iv:index:456")]]),
+            )
+            invite.callback(self.db, 1, 1, 10, "iv:index:456")
+            share = send.call_args.args[2]["inline_keyboard"][0][1]
+            self.assertEqual(share["text"], "Просто поделиться")
+            self.assertEqual(parse_qs(urlsplit(share["url"]).query),
+                             {"url": ["https://t.me/delaidelojob/456"]})
+            self.assertEqual(invite.ann_kb()["inline_keyboard"][0][1],
+                             {"text": "Не интересно", "callback_data": "iv:no"})
 
     def test_public_announcement_and_sharing_use_the_approved_copy(self):
         with patch.object(bot, "send") as send:

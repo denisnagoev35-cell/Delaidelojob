@@ -48,6 +48,13 @@ class InvitePilotTest(unittest.TestCase):
             invite.callback(self.db, 1, 1, 10, "iv:pilot_no")
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_ann").fetchone()[0], 0)
 
+    def test_regular_announcement_opens_in_the_same_message(self):
+        with patch.object(invite, "allowed", return_value=True), \
+                patch.object(bot, "send") as send, patch.object(bot, "edit") as edit:
+            invite.callback(self.db, 1, 1, 10, "iv:more")
+            self.assertEqual(edit.call_args.args[:2], (1, 10))
+            send.assert_not_called()
+
     def test_old_subscriber_with_historic_announcement_is_excluded(self):
         for uid in (1, 2):
             self.db.execute("INSERT INTO users(id,first_seen,last_seen,member) VALUES(?,1,1,1)", (uid,))

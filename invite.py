@@ -341,7 +341,7 @@ def callback(con, uid, chat_id, mid, data):
     if data == "iv:more":
         _ann_mark(con, uid, "more")
         B.event(con, uid, "invite_ann_more")
-        open_screen(con, uid, chat_id)
+        open_screen(con, uid, chat_id, mid)
     elif data == "iv:open":
         B.event(con, uid, "invite_open")
         open_screen(con, uid, chat_id)

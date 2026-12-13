@@ -19,7 +19,8 @@ class InvitePilotTest(unittest.TestCase):
                 patch.object(bot, "send") as send, patch.object(bot, "edit") as edit:
             invite.on_admin(self.db, 1, 1, "/priglas_test", [])
             self.assertIn("Выплата от трёх засчитанных приглашений.", send.call_args.args[1])
-            self.assertIn("Получи 50 ₽", send.call_args.args[1])
+            self.assertIn("Зови друзей — получи 50 ₽ за каждого, кто останется в канале",
+                          send.call_args.args[1])
             self.assertEqual(send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"],
                              "iv:pilot_open")
             invite.callback(self.db, 1, 1, 10, "iv:pilot_open")

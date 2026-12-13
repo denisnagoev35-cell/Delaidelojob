@@ -211,7 +211,7 @@ def pilot_allowed(uid, chat_id):
 def pilot_announcement(price):
     payout = ("Выплата от трёх засчитанных приглашений." if price * 3 == MIN_PAY
               else f"Выплата от {_rub(MIN_PAY)}.")
-    return (f"💸 <b>Позови коллегу — получи {price} ₽</b>\n\n"
+    return (f"💸 <b>Зови друзей — получи {price} ₽ за каждого, кто останется в канале</b>\n\n"
             f"Получи {price} ₽ за каждого друга, который вступит по твоей ссылке "
             f"и останется в канале {HOLD_DAYS} дней.\n{payout}")
 

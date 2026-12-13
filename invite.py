@@ -208,43 +208,12 @@ def pilot_allowed(uid, chat_id):
     return configured == str(uid) if configured else len(B.ADMIN_IDS) == 1
 
 
-def pilot_screen(con, uid, chat_id, mid=None, create=False):
-    ln = get_link(con, uid)
-    closed = month_closed(con)
-    if create and not ln and not closed:
-        try:
-            ln = create_link(con, uid, str(uid))
-        except B.TgError as exc:
-            log.warning("invite pilot link %s: %s", uid, exc)
-            B.send(chat_id, "Не получилось создать ссылку. Попробуй чуть позже.")
-            return
-        B.event(con, uid, "invite_link")
-    price = ln["price"] if ln else PRICE
-    text = (f"🤝 <b>Позови друга</b>\n\nПолучи {price} ₽ за каждого друга, который вступит "
-            f"по твоей ссылке и останется в канале {HOLD_DAYS} дней.\n\n")
-    text += ("Выплата от трёх засчитанных приглашений." if price * 3 == MIN_PAY
-             else f"Выплата от {_rub(MIN_PAY)}.")
-    rows = []
-    if ln:
-        c = counts(con, ln["id"])
-        text += (f"\n\nТвоя личная ссылка:\n<code>{html.escape(ln['link'])}</code>"
-                 f"\n\nВступили: {c['joined']}\nНа проверке: {c['wait']}\n"
-                 f"Засчитано: {c['ok']}\nК выплате: {_rub(c['to_pay'] * price)}\n"
-                 f"Выплачено: {_rub(c['paid'])}")
-        if c["left"]:
-            text += f"\nВышли до проверки: {c['left']}"
-        if not closed:
-            rows.append([("Отправить приглашение", share_url(ln["link"], PILOT_SHARE_TEXT))])
-            rows.append([("Только ссылка", share_url(ln["link"], None))])
-    elif not closed:
-        rows.append([("Получить личную ссылку", "iv:pilot_get")])
-    rows.append([("Условия программы", "iv:pilot_terms")])
-    if closed:
-        text += "\n\n" + CLOSED_TEXT
-    if mid:
-        B.edit(chat_id, mid, text, B.kb(rows) if rows else None)
-    else:
-        B.send(chat_id, text, B.kb(rows) if rows else None)
+def pilot_announcement(price):
+    payout = ("Выплата от трёх засчитанных приглашений." if price * 3 == MIN_PAY
+              else f"Выплата от {_rub(MIN_PAY)}.")
+    return (f"💸 <b>Позови коллегу — получи {price} ₽</b>\n\n"
+            f"Получи {price} ₽ за каждого друга, который вступит по твоей ссылке "
+            f"и останется в канале {HOLD_DAYS} дней.\n{payout}")
 
 
 def share_url(link, text=SHARE_TEXT):
@@ -307,15 +276,16 @@ def screen(con, ln):
     return "\n".join(lines)
 
 
-def screen_kb(ln):
-    return B.kb([[("📤 С готовым текстом", share_url(ln["link"]))],
+def screen_kb(ln, pilot=False):
+    text = PILOT_SHARE_TEXT if pilot else SHARE_TEXT
+    return B.kb([[("📤 С готовым текстом", share_url(ln["link"], text))],
                  [("✍️ Только ссылка", share_url(ln["link"], None))],
-                 [("ℹ️ Условия", "iv:terms")]])
+                 [("ℹ️ Условия", "iv:pilot_terms" if pilot else "iv:terms")]])
 
 
 # ---------- экраны для человека ----------
 
-def open_screen(con, uid, chat_id, mid=None):
+def open_screen(con, uid, chat_id, mid=None, pilot=False):
     ln = get_link(con, uid)
     if month_closed(con):
         t = CLOSED_TEXT
@@ -324,25 +294,24 @@ def open_screen(con, uid, chat_id, mid=None):
         B.edit(chat_id, mid, t) if mid else B.send(chat_id, t)
         return
     if ln:
-        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln)) if mid else B.send(chat_id, screen(con, ln), screen_kb(ln))
+        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln, pilot)) if mid else B.send(chat_id, screen(con, ln), screen_kb(ln, pilot))
         return
-    t, m = terms_text(), B.kb([[("Получить ссылку", "iv:get")]])
+    get_action = "iv:pilot_get" if pilot else "iv:get"
+    t, m = terms_text(), B.kb([[("Получить ссылку", get_action)]])
     B.edit(chat_id, mid, t, m) if mid else B.send(chat_id, t, m)
 
 
 def callback(con, uid, chat_id, mid, data):
-    if data in ("iv:pilot_get", "iv:pilot_terms", "iv:pilot_back"):
-        if pilot_allowed(uid, chat_id):
-            if data == "iv:pilot_terms":
-                ln = get_link(con, uid)
-                terms = terms_text(ln["price"], ln["cap"]) if ln else terms_text()
-                if (ln["price"] if ln else PRICE) * 3 == MIN_PAY:
-                    terms = terms.replace(f"на СБП, от {_rub(MIN_PAY)}",
-                                          "на СБП, от трёх засчитанных приглашений")
-                B.edit(chat_id, mid, terms, B.kb([[("← Назад", "iv:pilot_back")]]))
-            else:
-                pilot_screen(con, uid, chat_id, mid, create=data == "iv:pilot_get")
-        return
+    pilot = data.startswith("iv:pilot_")
+    if pilot:
+        if data not in ("iv:pilot_open", "iv:pilot_get", "iv:pilot_terms", "iv:pilot_back", "iv:pilot_no"):
+            return
+        if not pilot_allowed(uid, chat_id):
+            return
+        data = "iv:" + data.removeprefix("iv:pilot_")
+        if data == "iv:open":
+            open_screen(con, uid, chat_id, mid, pilot=True)
+            return
     if data in ("iv:reset", "iv:reset_no"):
         if uid in B.ADMIN_IDS:
             if data == "iv:reset_no":
@@ -355,13 +324,16 @@ def callback(con, uid, chat_id, mid, data):
             admin_pay_cb(con, chat_id, mid, data)
         return
     if data == "iv:no":
+        if pilot:
+            B.edit(chat_id, mid, "Тестовое предложение закрыто.")
+            return
         _ann_mark(con, uid, "no")
         B.event(con, uid, "invite_ann_no")
         B.edit(chat_id, mid, "Понял, больше не напомню 👍")
         return
-    if not allowed(uid, con) and data in ("iv:more", "iv:open", "iv:get", "iv:terms"):
+    if not pilot and not allowed(uid, con) and data in ("iv:more", "iv:open", "iv:get", "iv:terms"):
         B.member(con, uid, 0)                    # мог только что подписаться — проверяем без кеша
-    if not allowed(uid, con):
+    if not pilot and not allowed(uid, con):
         if data in ("iv:more", "iv:open", "iv:get", "iv:terms"):     # не молчим: обычно человек вышел из канала
             B.send(chat_id, "🤝 Позвать друзей могут подписчики канала. Подпишись и нажми ещё раз 👇",
                    B.kb([[("📢 Подписаться на канал", B.CHANNEL_INVITE)], [("🤝 Подробнее", "iv:more")]]))
@@ -390,13 +362,14 @@ def callback(con, uid, chat_id, mid, data):
                 B.send(chat_id, msg)
                 return
             B.event(con, uid, "invite_link")
-        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln))
+        B.edit(chat_id, mid, screen(con, ln), screen_kb(ln, pilot))
     elif data == "iv:terms":
         ln = get_link(con, uid)
-        back = [[("← Назад", "iv:back")]] if ln else [[("Получить ссылку", "iv:get")]]
-        B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(), B.kb(back))
+        prefix = "iv:pilot_" if pilot else "iv:"
+        buttons = [[("← Назад", prefix + "back")]] if ln else [[("Получить ссылку", prefix + "get")]]
+        B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(), B.kb(buttons))
     elif data == "iv:back":
-        open_screen(con, uid, chat_id, mid)
+        open_screen(con, uid, chat_id, mid, pilot=pilot)
 
 
 # ---------- вступления (chat_member) ----------
@@ -830,7 +803,9 @@ def on_admin(con, chat, uid, cmd, args):
         B.send(chat, ADMIN_HELP.format(mode=MODE))
     elif cmd == "/priglas_test":
         if pilot_allowed(uid, chat):
-            pilot_screen(con, uid, chat)
+            ln = get_link(con, uid)
+            B.send(chat, pilot_announcement(ln["price"] if ln else PRICE),
+                   B.kb([[("🤝 Подробнее", "iv:pilot_open"), ("Не интересно", "iv:pilot_no")]]))
         elif uid == chat and uid in B.ADMIN_IDS:
             B.send(chat, "Тест закрыт для этого аккаунта. При нескольких администраторах укажи INVITE_PILOT_ID.")
     elif cmd == "/priglas":

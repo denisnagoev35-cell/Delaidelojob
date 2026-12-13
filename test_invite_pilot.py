@@ -18,8 +18,13 @@ class InvitePilotTest(unittest.TestCase):
                 patch.object(bot, "tg", return_value={"invite_link": "https://t.me/+pilot"}) as tg, \
                 patch.object(bot, "send") as send, patch.object(bot, "edit") as edit:
             invite.on_admin(self.db, 1, 1, "/priglas_test", [])
-            self.assertIn("Получи 50 ₽", send.call_args.args[1])
             self.assertIn("Выплата от трёх засчитанных приглашений.", send.call_args.args[1])
+            self.assertIn("Получи 50 ₽", send.call_args.args[1])
+            self.assertEqual(send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"],
+                             "iv:pilot_open")
+            invite.callback(self.db, 1, 1, 10, "iv:pilot_open")
+            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"],
+                             "iv:pilot_get")
             invite.callback(self.db, 2, 2, 10, "iv:pilot_get")
             invite.callback(self.db, 1, -100, 10, "iv:pilot_get")
             tg.assert_not_called()
@@ -32,15 +37,15 @@ class InvitePilotTest(unittest.TestCase):
             query = parse_qs(urlsplit(url).query)
             self.assertEqual(query["url"], ["https://t.me/+pilot"])
             self.assertIn("индексацию зарплат", query["text"][0])
-            self.assertIn("https://t.me/+pilot", text)
-            self.assertEqual(keyboard["inline_keyboard"][-1][0]["callback_data"], "iv:pilot_terms")
+            self.assertIn("Только ссылка", keyboard["inline_keyboard"][1][0]["text"])
+            self.assertIn("Только ссылка", text)
+            public_url = invite.screen_kb(invite.get_link(self.db, 1))["inline_keyboard"][0][0]["url"]
+            self.assertEqual(parse_qs(urlsplit(public_url).query)["text"], [invite.SHARE_TEXT])
             invite.callback(self.db, 1, 1, 10, "iv:pilot_terms")
-            terms, keyboard = edit.call_args.args[2:]
-            self.assertIn("от трёх засчитанных приглашений", terms)
-            self.assertEqual(keyboard["inline_keyboard"][0][0]["callback_data"], "iv:pilot_back")
             invite.callback(self.db, 1, 1, 10, "iv:pilot_back")
-            self.assertIn("Получи 50 ₽", edit.call_args.args[2])
-            tg.assert_called_once()
+            self.assertEqual(edit.call_args.args[3], keyboard)
+            invite.callback(self.db, 1, 1, 10, "iv:pilot_no")
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_ann").fetchone()[0], 0)
 
     def test_old_subscriber_with_historic_announcement_is_excluded(self):
         for uid in (1, 2):

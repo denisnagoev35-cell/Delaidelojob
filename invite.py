@@ -213,7 +213,7 @@ def pilot_announcement(price):
               else f"Выплата от {_rub(MIN_PAY)}.")
     return (f"💸 <b>Зови друзей — получи {price} ₽ за каждого, кто останется в канале</b>\n\n"
             f"Получи {price} ₽ за каждого друга, который вступит по твоей ссылке "
-            f"и останется в канале {HOLD_DAYS} дней.\n{payout}")
+            f"и останется в канале через {HOLD_DAYS} дней.\n{payout}")
 
 
 def share_url(link, text=SHARE_TEXT):

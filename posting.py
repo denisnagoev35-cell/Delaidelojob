@@ -2085,8 +2085,9 @@ def _check_len(con, chat, d):
 def publish(con, uid, chat, mid, d):
     if not _check_len(con, chat, d) or not guard(con, uid, chat, d, "pub"):
         return
+    text = d.get("text", "")
     try:
-        m = _to_channel(con, d.get("text", ""), _cover_file(con, d))
+        m = _to_channel(con, text, _cover_file(con, d))
     except B.TgUncertain:
         B.send(chat,"⚠️ Подтверждение публикации не получено. Проверь канал перед повторной отправкой — пост мог уже выйти.")
         return
@@ -2095,8 +2096,16 @@ def publish(con, uid, chat, mid, d):
         return
     _set(con, uid, {})
     _markup(chat, mid, None)
+    if is_salary_index(text):
+        B.IV.attach_post_button(con, m["message_id"], "Поделиться с коллегой")
     _after(con, uid, m, "Опубликовано")
-    sample_final(con, d.get("sample_id"), d.get("text", ""), "pub", m.get("message_id"))
+    sample_final(con, d.get("sample_id"), text, "pub", m.get("message_id"))
+
+
+def is_salary_index(text):
+    plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+    heading = next((line.strip() for line in plain.splitlines() if line.strip()), "")
+    return bool(re.match(r"^[^\w]*индексация\s+(?:зарплат\w*|ставок)\b", heading, re.IGNORECASE))
 
 
 # ---------- отложенная публикация ----------

@@ -286,6 +286,33 @@ def post_announcement_kb(post_id):
                  [("Просто поделиться", share_url(post_url, None))]])
 
 
+def attach_post_button(con, post_id, label):
+    if MODE != "on":
+        return
+    _st_set(con, f"iv:post:{post_id}", 1)
+    url = f"https://t.me/{B.BOT_USERNAME}?start=ivpost_{post_id}"
+    try:
+        B.tg("editMessageReplyMarkup", chat_id=B.CHANNEL, message_id=post_id,
+             reply_markup=B.kb([[(label, url)]]))
+    except B.TgError as exc:
+        log.warning("invite button for published post %s: %s", post_id, exc)
+
+
+def published_post(con, post_id):
+    return MODE == "on" and bool(_st_get(con, f"iv:post:{post_id}"))
+
+
+def start_from_post(con, uid, chat_id, payload):
+    match = re.fullmatch(r"ivpost_([1-9][0-9]{0,9})", payload)
+    if not match or uid != chat_id or not published_post(con, int(match[1])):
+        return False
+    if banned(con, uid):
+        B.send(chat_id, "Программа приглашений сейчас недоступна для твоего аккаунта.")
+    else:
+        B.send(chat_id, announcement(), post_announcement_kb(int(match[1])))
+    return True
+
+
 # ---------- экраны для человека ----------
 
 def open_screen(con, uid, chat_id, mid=None, post_id=None):
@@ -319,9 +346,11 @@ def callback(con, uid, chat_id, mid, data):
         return
     if data.startswith("iv:preview:"):
         action = re.fullmatch(r"iv:preview:(anons|back|terms|get):([1-9][0-9]{0,9})", data)
-        if not action or not post_preview_allowed(uid, chat_id):
+        if not action or uid != chat_id or banned(con, uid):
             return
         post_id = int(action[2])
+        if not published_post(con, post_id) and not post_preview_allowed(uid, chat_id):
+            return
         if action[1] == "anons":
             B.edit(chat_id, mid, announcement(), post_announcement_kb(post_id))
             return
@@ -342,9 +371,9 @@ def callback(con, uid, chat_id, mid, data):
         B.event(con, uid, "invite_ann_no")
         B.edit(chat_id, mid, "Понял, больше не напомню 👍")
         return
-    if not allowed(uid, con) and data in ("iv:more", "iv:open", "iv:get", "iv:terms"):
+    if post_id is None and not allowed(uid, con) and data in ("iv:more", "iv:open", "iv:get", "iv:terms"):
         B.member(con, uid, 0)                    # мог только что подписаться — проверяем без кеша
-    if not allowed(uid, con):
+    if post_id is None and not allowed(uid, con):
         if data in ("iv:more", "iv:open", "iv:get", "iv:terms"):     # не молчим: обычно человек вышел из канала
             B.send(chat_id, "🤝 Позвать друзей могут подписчики канала. Подпишись и нажми ещё раз 👇",
                    B.kb([[("📢 Подписаться на канал", B.CHANNEL_INVITE)], [("🤝 Подробнее", "iv:more")]]))
@@ -361,6 +390,17 @@ def callback(con, uid, chat_id, mid, data):
         if not ln and month_closed(con):
             open_screen(con, uid, chat_id, mid, post_id)
             return
+        if not ln and post_id and uid not in B.ADMIN_IDS:
+            member = B.member(con, uid, 0)
+            if member is not True:
+                message = ("Не удалось проверить подписку. Попробуй ещё раз." if member is None
+                           else "Подпишись на канал и нажми «Проверить подписку».")
+                B.edit(chat_id, mid, message, B.kb([
+                    [("Подписаться на канал", B.CHANNEL_INVITE)],
+                    [("Проверить подписку", f"iv:preview:get:{post_id}")],
+                    [("← Назад", f"iv:preview:back:{post_id}")],
+                ]))
+                return
         if not ln:
             try:
                 ln = create_link(con, uid, str(uid))

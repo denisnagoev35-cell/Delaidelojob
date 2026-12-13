@@ -262,6 +262,7 @@ def run(con, manual_chat=None):
         try:
             m = send(con, B.CHANNEL, text)
             B.event(con, 0, "digest_pub", str(n))
+            B.IV.attach_post_button(con, m["message_id"], "Показать другу")
             err = repin(con, m["message_id"])
             if err:
                 for a in B.ADMIN_IDS:

@@ -637,6 +637,8 @@ def on_start(con, msg):
         except Exception:
             log.exception("ym on_start failed")
     chat = msg["chat"]["id"]
+    if IV.start_from_post(con, uid, chat, payload):
+        return
     if AN.enabled():
         if payload == "anketa":
             AN.start(con, uid, chat)

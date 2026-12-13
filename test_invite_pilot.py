@@ -4,7 +4,9 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import bot
+import digest
 import invite
+import posting
 
 
 class InvitePilotTest(unittest.TestCase):
@@ -80,6 +82,49 @@ class InvitePilotTest(unittest.TestCase):
         share, link_only = [parse_qs(urlsplit(row[0]["url"]).query) for row in keyboard[:2]]
         self.assertIn("индексацию зарплат", share["text"][0])
         self.assertEqual(link_only, {"url": ["https://t.me/+pilot"]})
+
+    def test_public_post_entry_does_not_change_ordinary_announcement(self):
+        with patch.object(invite, "MODE", "on"), patch.object(bot, "ADMIN_IDS", set()), \
+                patch.object(bot, "tg") as tg, patch.object(bot, "send") as send, \
+                patch.object(bot, "edit") as edit, patch.object(bot, "member") as member:
+            self.assertFalse(invite.start_from_post(self.db, 1, 1, "ivpost_456"))
+            invite.attach_post_button(self.db, 456, "Показать другу")
+            tg.assert_called_once_with(
+                "editMessageReplyMarkup", chat_id=bot.CHANNEL, message_id=456,
+                reply_markup=bot.kb([[("Показать другу", f"https://t.me/{bot.BOT_USERNAME}?start=ivpost_456")]]),
+            )
+            member.return_value = True
+            bot.on_start(self.db, {"from": {"id": 1}, "chat": {"id": 1}, "text": "/start ivpost_456"})
+            self.assertIn("Выплата от трёх", send.call_args.args[1])
+            invite.callback(self.db, 1, 1, 10, "iv:preview:back:456")
+            self.assertIn("Получить ссылку", edit.call_args.args[3]["inline_keyboard"][0][0]["text"])
+            member.return_value = False
+            invite.callback(self.db, 1, 1, 10, "iv:preview:get:456")
+            self.assertIn("Подпишись", edit.call_args.args[2])
+            self.assertIsNone(invite.get_link(self.db, 1))
+            member.return_value = True
+            tg.return_value = {"invite_link": "https://t.me/+live"}
+            invite.callback(self.db, 1, 1, 10, "iv:preview:get:456")
+            self.assertEqual(invite.get_link(self.db, 1)["link"], "https://t.me/+live")
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_ann").fetchone()[0], 0)
+
+    def test_post_button_is_added_to_digest_and_approved_salary_index(self):
+        digest.init(bot)
+        posting.init(bot)
+        with patch.object(digest, "MODE", "on"), patch.object(digest, "build", return_value=("Обзор", 3)), \
+                patch.object(digest, "send", return_value={"message_id": 45}), \
+                patch.object(digest, "repin") as pin, patch.object(invite, "attach_post_button") as attach:
+            digest.run(self.db)
+            attach.assert_called_once_with(self.db, 45, "Показать другу")
+            pin.assert_called_once_with(self.db, 45)
+        with patch.object(posting, "_check_len", return_value=True), patch.object(posting, "guard", return_value=True), \
+                patch.object(posting, "_cover_file"), patch.object(posting, "_to_channel", return_value={"message_id": 46}), \
+                patch.object(posting, "_markup"), patch.object(posting, "_after"), patch.object(posting, "sample_final"), \
+                patch.object(invite, "attach_post_button") as attach:
+            posting.publish(self.db, 1, 1, 10, {"text": "Бармен\nУ нас индексация зарплат регулярно."})
+            attach.assert_not_called()
+            posting.publish(self.db, 1, 1, 10, {"text": "📊 <b>Индексация зарплат за ноябрь</b>\nДанные"})
+            attach.assert_called_once_with(self.db, 46, "Поделиться с коллегой")
 
     def test_queued_old_announcement_stays_paused(self):
         self.db.execute("INSERT INTO users(id,first_seen,last_seen,member) VALUES(1,1,1,1)")

@@ -55,6 +55,19 @@ class InvitePilotTest(unittest.TestCase):
             self.assertEqual(edit.call_args.args[3]["inline_keyboard"], [[details], [skip]])
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_ann").fetchone()[0], 0)
 
+    def test_auto_announcement_excludes_people_who_opened_a_post_offer(self):
+        now = invite._now()
+        for uid in (1, 2, 3, 4):
+            self.db.execute("INSERT INTO users(id,first_seen,last_seen,member) VALUES(?,?,?,1)",
+                            (uid, now - 4 * 86400, now))
+        invite._st_set(self.db, "iv:post:456", 1)
+        bot.event(self.db, 1, "invite_post_seen", "456")
+        bot.event(self.db, 2, "start", "ivpost_456")
+        bot.event(self.db, 3, "start", "ivpost_999")
+        with patch.object(invite, "launch_ts", return_value=now - 8 * 86400):
+            self.assertEqual([row["id"] for row in invite.ann_due(self.db, now)], [3, 4])
+            self.assertFalse(invite.ann_due(self.db, now - 2 * 86400))
+
     def test_digest_preview_opens_sharing_for_the_digest_post(self):
         with patch.object(bot, "ADMIN_IDS", {1}), patch.dict(os.environ, {"INVITE_PILOT_ID": "1"}), \
                 patch.object(bot, "CHANNEL", "@delaidelojob"), patch.object(bot, "tg") as tg, \

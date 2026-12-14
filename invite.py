@@ -310,6 +310,7 @@ def start_from_post(con, uid, chat_id, payload):
         B.send(chat_id, "Программа приглашений сейчас недоступна для твоего аккаунта.")
     else:
         B.send(chat_id, announcement(), post_announcement_kb(int(match[1])))
+        B.event(con, uid, "invite_post_seen", str(int(match[1])))
     return True
 
 
@@ -778,6 +779,9 @@ def ann_due(con, now=None):
         "OR ((a.user_id IS NULL OR (a.status='nm' AND a.ts<=?)) AND (u.subscribed=1 OR u.member=1) "
         "AND u.first_seen<=? AND u.first_seen>=?)) "
         "AND COALESCE(r.status,'') NOT IN ('optout','blocked') "
+        "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.user_id=u.id AND "
+        "(e.type='invite_post_seen' OR (e.type='start' AND e.data GLOB 'ivpost_[1-9]*' "
+        "AND EXISTS (SELECT 1 FROM state s WHERE s.key='iv:post:' || substr(e.data, 8))))) "
         "AND u.id NOT IN (SELECT user_id FROM events WHERE ts>=? AND type IN ('remind','invite_ann')) "
         "ORDER BY u.first_seen LIMIT ?", (old_enabled, now - 7 * 86400, now - ELIGIBLE_DAYS * 86400, launch_ts(con), day0,
                                            ANN_PER_TICK * 3)).fetchall()

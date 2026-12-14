@@ -1,5 +1,5 @@
-"""Посты через бота: админ пересылает (или вставляет) вакансию → бот переписывает её своими словами
-в формате канала → превью с кнопками → публикация в канал только по кнопке.
+"""Посты через бота: исходный текст с кнопкой или вакансия в формате канала.
+Бот показывает превью перед публикацией.
 
 - Текст переписывает YandexGPT (ключи те же, что у подборки). Контакты в нейросеть не уходят:
   бот вынимает их сам и добавляет в конце строкой «📩 Отклик: …».
@@ -15,6 +15,7 @@ import os
 import hashlib
 import re
 import time
+from urllib.parse import urlsplit
 
 import podbor as PB
 import texts as T
@@ -1245,6 +1246,11 @@ def index_to_admins(con, note):
 # ---------- превью и кнопки ----------
 
 def _kb(con, d):
+    if d.get("kind") == "button":
+        rows = [[tuple(d["button"])],
+                [("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
+                [("❌ Отмена", "po:cancel")]]
+        return B.kb(rows)
     back = [[(f"🕒 Вернуть на {time.strftime('%d.%m %H:%M', time.gmtime(d['requeue_at'] + MSK))}", "po:requeue")]] \
         if d.get("requeue_at") and d["requeue_at"] > time.time() else []
     return B.kb(back + [[("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
@@ -1392,14 +1398,15 @@ def preview(con, uid, chat):
     B.send(chat, text, _kb(con, d))
 
 
-def start(con, msg):
-    """Новое сообщение (переслано или длинный текст) — делаем черновик. True, если взяли в работу."""
+def start(con, msg, force=False):
+    """Новое сообщение — предлагаем выбрать, как подготовить пост."""
     if not enabled():
         return False
     uid, chat = msg["from"]["id"], msg["chat"]["id"]
-    raw = norm_text(msg.get("text") or msg.get("caption") or "")
+    original = msg.get("text") or msg.get("caption") or ""
+    raw = norm_text(original)
     forwarded = bool(msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("forward_from"))
-    if len(raw.strip()) < MIN_LEN and not forwarded:
+    if len(raw.strip()) < MIN_LEN and not (forwarded or force):
         return False
     if not raw.strip() and msg.get("media_group_id"):
         return True   # остальные фото альбома: подпись приходит только с одним из них
@@ -1407,6 +1414,18 @@ def start(con, msg):
         B.send(chat, "В пересланном посте нет текста (длинные подписи с Premium Telegram боту не отдаёт). "
                      "Скопируй текст и пришли сообщением.")
         return True
+    source_id = msg["message_id"]
+    _set(con, uid, {"wait": "mode", "source_id": source_id, "source_msg": msg})
+    B.send(chat, "Что сделать с постом?", B.kb([
+        [("➕ Добавить кнопку к исходному тексту", f"po:mode_button:{source_id}")],
+        [("✍️ Переписать вакансию", f"po:mode_rewrite:{source_id}")],
+        [("❌ Отмена", f"po:mode_cancel:{source_id}")],
+    ]))
+    return True
+
+
+def _start_rewrite(con, uid, chat, msg):
+    raw = norm_text(msg.get("text") or msg.get("caption") or "")
     src_user, src_title = source_of(msg)
     skip = [src_user, B.channel_username() or "", B.BOT_USERNAME, "delaijobchat"]
     tags = hashtags(raw, B.post_tags(raw))
@@ -1419,7 +1438,38 @@ def start(con, msg):
     B.send(chat, "✍️ Переписываю…")
     _rewrite(con, uid, d)
     preview(con, uid, chat)
-    return True
+
+
+def _send_original(chat, d, markup=None):
+    if markup is None:
+        markup = B.kb([[tuple(d["button"])]])
+    return B.tg("sendMessage", chat_id=chat, text=d["original"],
+                entities=d["original_entities"], disable_web_page_preview=True, reply_markup=markup)
+
+
+def _button_input(con, uid, chat, d, text):
+    label, _, url = text.strip().partition("\n")
+    label, url = label.strip(), url.strip()
+    try:
+        target = urlsplit(url)
+        valid = target.scheme in ("https", "http") and target.hostname and not any(c.isspace() for c in url)
+    except ValueError:
+        valid = False
+    if not (label and valid):
+        B.send(chat, "Пришли подпись кнопки на первой строке и полную ссылку https:// или http:// на второй.")
+        return
+    msg = d["source_msg"]
+    original = msg.get("text") or msg["caption"]
+    entities = msg.get("entities" if msg.get("text") else "caption_entities") or []
+    draft = {"kind": "button", "original": original, "original_entities": entities,
+             "text": entities_html(original, entities), "button": [label, url]}
+    try:
+        m = _send_original(chat, draft, _kb(con, draft))
+    except B.TgError as e:
+        B.send(chat, f"Не удалось показать пост с кнопкой: {html.escape(str(e))}. Проверь подпись и ссылку.")
+        return
+    draft["preview_mid"] = m["message_id"]
+    _set(con, uid, draft)
 
 
 NOEXP_RE = re.compile(r"опыт\w*\s+(?:работы\s+)?не\s+(?:обязател|нуж|требу|важ)|без\s+опыта|#безопыта", re.I)
@@ -1909,6 +1959,24 @@ def callback(con, uid, chat, mid, data):
         return
     parts = data.split(":")
     act = parts[1] if len(parts) > 1 else ""
+    if act in ("mode_button", "mode_rewrite", "mode_cancel"):
+        d = _get(con, uid)
+        if d.get("wait") not in ("mode", "button") or parts[2:] != [str(d.get("source_id"))]:
+            B.send(chat, "Этот выбор устарел. Используй кнопки под последним сообщением бота.")
+            return
+        if act == "mode_button":
+            d["wait"] = "button"
+            _set(con, uid, d)
+            B.send(chat, "Пришли подпись кнопки на первой строке и ссылку на второй.",
+                   B.kb([[("❌ Отмена", f"po:mode_cancel:{d['source_id']}")]]))
+        elif act == "mode_rewrite":
+            _markup(chat, mid, None)
+            _start_rewrite(con, uid, chat, d["source_msg"])
+        else:
+            _set(con, uid, {})
+            _markup(chat, mid, None)
+            B.send(chat, "❌ Черновик удалён.")
+        return
     if act == "qlist":
         _markup(chat, mid, None)
         queue_list(con, chat)
@@ -1926,6 +1994,8 @@ def callback(con, uid, chat, mid, data):
                              "Перешли исходник заново, а этот убери из очереди.")
             else:
                 d = json.loads(r["draft"])
+                if d.get("kind") == "button":
+                    return
                 d["requeue_at"] = r["at"]
                 con.execute("UPDATE post_queue SET status='deleted' WHERE id=?", (qid,))
                 _set(con, uid, d)
@@ -1962,6 +2032,11 @@ def callback(con, uid, chat, mid, data):
             else:
                 _publish_q(con, r)
         return
+    d = _get(con, uid)
+    if act in ("day", "at") and parts[2] == "d":
+        if d.get("wait") in ("mode", "button") or (d.get("kind") == "button" and
+                (d.get("preview_mid") != mid or d.get("wait") != "time")):
+            return
     if act == "day":
         _markup(chat, mid, time_kb(con, parts[2], int(parts[3])))
         return
@@ -1969,9 +2044,13 @@ def callback(con, uid, chat, mid, data):
         _markup(chat, mid, None)
         set_time(con, uid, chat, parts[2], int(parts[3]))
         return
-    d = _get(con, uid)
-    if not d:
+    if not d.get("text") and d.get("wait") not in ("mode", "button"):
         B.send(chat, "Черновик не найден — перешли пост ещё раз.")
+        return
+    if d.get("wait") in ("mode", "button"):
+        return
+    if d.get("kind") == "button" and (d.get("preview_mid") != mid or
+                                     act not in ("pub", "sched", "cancel", "back")):
         return
     if act in ("pubok", "schedok"):   # подтвердили предупреждение — помним для этого текста
         crit = critical(d, con)
@@ -2087,7 +2166,10 @@ def publish(con, uid, chat, mid, d):
         return
     text = d.get("text", "")
     try:
-        m = _to_channel(con, text, _cover_file(con, d))
+        if d.get("kind") == "button":
+            m = _send_original(B.CHANNEL, d)
+        else:
+            m = _to_channel(con, text, _cover_file(con, d))
     except B.TgUncertain:
         B.send(chat,"⚠️ Подтверждение публикации не получено. Проверь канал перед повторной отправкой — пост мог уже выйти.")
         return
@@ -2096,7 +2178,7 @@ def publish(con, uid, chat, mid, d):
         return
     _set(con, uid, {})
     _markup(chat, mid, None)
-    if is_salary_index(text):
+    if d.get("kind") != "button" and is_salary_index(text):
         B.IV.attach_post_button(con, m["message_id"], "Поделиться с коллегой")
     _after(con, uid, m, "Опубликовано")
     sample_final(con, d.get("sample_id"), text, "pub", m.get("message_id"))
@@ -2249,7 +2331,7 @@ def set_time(con, uid, chat, target, ts):
     warn = "\n⚠️ Рядом (±20 мин) уже стоит пост — проверь /ochered." if busy(con, ts, _qid(target)) else ""
     if target == "d":
         d = _get(con, uid)
-        if not d:
+        if not d or d.get("wait") in ("mode", "button"):
             B.send(chat, "Черновик не найден — перешли пост ещё раз.")
             return
         if not _check_len(con, chat, d):
@@ -2294,11 +2376,19 @@ def queue_one(con, chat, qid):
     if not r or r["status"] != "wait":
         B.send(chat, "Этот пост уже вышел или удалён.")
         return
-    kbd = B.kb([[("✏️ Исправить текст", f"po:qedit:{qid}"), ("🖼 Обложка", f"po:qcov:{qid}")],
-                [("🕒 Другое время", f"po:qtime:{qid}"), ("▶️ Сейчас", f"po:qnow:{qid}")],
-                [("🔁 Переписать ещё", f"po:qredo:{qid}"), ("🗑 Убрать из очереди", f"po:qdel:{qid}")],
-                [("↩️ К очереди", "po:qlist")]])
+    draft = _queued_draft(r)
+    remove = ("🗑 Убрать из очереди", f"po:qdel:{qid}")
+    rows = [[("🕒 Другое время", f"po:qtime:{qid}"), ("▶️ Сейчас", f"po:qnow:{qid}")], [remove],
+            [("↩️ К очереди", "po:qlist")]]
+    if draft.get("kind") != "button":
+        rows.insert(0, [("✏️ Исправить текст", f"po:qedit:{qid}"), ("🖼 Обложка", f"po:qcov:{qid}")])
+        rows[2].insert(0, ("🔁 Переписать ещё", f"po:qredo:{qid}"))
+    kbd = B.kb(rows)
     head = f"🕒 <b>{fmt_at(r['at'])}</b>\n\n"
+    if draft.get("kind") == "button":
+        B.send(chat, head.rstrip(), kbd)
+        _send_original(chat, draft)
+        return
     if r["file_id"] and plain_len(head) + plain_len(r["text"]) <= CAPTION_MAX:
         try:
             send_photo(con, chat, r["file_id"], head + r["text"], kbd)
@@ -2399,12 +2489,23 @@ def recover_publications(con):
     con.commit()
 
 
+def _queued_draft(row):
+    try:
+        return json.loads(row["draft"] or "{}") if "draft" in row.keys() else {}
+    except ValueError:
+        return {}
+
+
 def _publish_q(con, r):
     if not con.execute("UPDATE post_queue SET status='sending' WHERE id=? AND status='wait'",(r["id"],)).rowcount:
         return None
     con.commit()
+    draft = _queued_draft(r)
     try:
-        m = _to_channel(con, r["text"], r["file_id"])
+        if draft.get("kind") == "button":
+            m = _send_original(B.CHANNEL, draft)
+        else:
+            m = _to_channel(con, r["text"], r["file_id"])
     except B.TgError as e:
         uncertain=isinstance(e,B.TgUncertain)
         con.execute("UPDATE post_queue SET status=?, err=? WHERE id=?", ("uncertain" if uncertain else "error",str(e)[:300],r["id"]))
@@ -2420,11 +2521,7 @@ def _publish_q(con, r):
     con.execute("UPDATE post_queue SET status='done', message_id=? WHERE id=?", (m["message_id"], r["id"]))
     con.commit()
     n = _after(con, r["uid"], m, "Вышел запланированный")
-    try:
-        sid = json.loads(r["draft"] or "{}").get("sample_id") if "draft" in r.keys() else None
-    except ValueError:
-        sid = None
-    sample_final(con, sid, r["text"], "pub", m["message_id"])   # текст с правками в очереди
+    sample_final(con, draft.get("sample_id"), r["text"], "pub", m["message_id"])   # текст с правками в очереди
     return n
 
 
@@ -2462,9 +2559,8 @@ def is_own(con, message_id):
 
 
 HELP = ("📝 <b>Посты через бота</b>\n\n"
-        "Перешли сюда вакансию (или вставь текст) — бот перепишет её своими словами в формате канала: "
-        "хэштеги, текст, контакты для отклика, подвал. Дальше кнопки: опубликовать, переписать ещё, "
-        "исправить вручную, выбрать обложку. В канал уходит только по кнопке «✅ Опубликовать» "
+        "Перешли пост или пришли текст. Бот предложит добавить кнопку к исходному тексту "
+        "или переписать вакансию в формате канала, затем покажет превью. В канал уходит только по кнопке «✅ Опубликовать» "
         "или в назначенное время через «🕒 Запланировать».\n\n"
         "🕒 <code>/ochered</code> — запланированные посты: посмотреть, перенести, выпустить сейчас, убрать.\n\n"
         "🖼 «Обложки» — выбрать одну из наших (подходящая отмечена ⭐) или без обложки.")
@@ -2489,6 +2585,9 @@ def on_message(con, msg):
     if cmd == "/help" and uid not in B.ADMIN_IDS:   # админам — полный список в bot.py
         B.send(chat, HELPER_HELP)
     elif cmd == "/post":
+        d = _get(con, uid)
+        d["accept_short"] = True
+        _set(con, uid, d)
         B.send(chat, HELP)
     elif cmd == "/ochered":
         queue_list(con, chat)
@@ -2498,6 +2597,12 @@ def on_message(con, msg):
         samples_export(con, chat, (text.split() + [""])[1])
     elif cmd:
         return False
+    elif _get(con, uid).get("wait") == "button":
+        d = _get(con, uid)
+        if not (msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("forward_from")):
+            _button_input(con, uid, chat, d, text)
+        else:
+            return start(con, msg)
     elif msg.get("text") and _qedit_get(con, uid) and not (msg.get("forward_origin") or msg.get("forward_from_chat")):
         queue_edit_text(con, msg, _qedit_get(con, uid))
     elif msg.get("photo") and _get(con, uid).get("wait") == "gen":
@@ -2515,5 +2620,5 @@ def on_message(con, msg):
         B.send(chat, "🕒 Не понял время. Напиши так: <code>20:05</code>, <code>29.11 20:05</code> "
                      "или <code>завтра 20:05</code> — или выбери кнопкой.")
     else:
-        return start(con, msg)
+        return start(con, msg, force=_get(con, uid).get("accept_short", False))
     return True

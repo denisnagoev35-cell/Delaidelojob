@@ -1,4 +1,5 @@
 import os
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -138,6 +139,43 @@ class InvitePilotTest(unittest.TestCase):
             attach.assert_not_called()
             posting.publish(self.db, 1, 1, 10, {"text": "📊 <b>Индексация зарплат за ноябрь</b>\nДанные"})
             attach.assert_called_once_with(self.db, 46, "Поделиться с коллегой")
+
+    def test_post_editor_offers_referral_buttons_without_changing_original_text(self):
+        posting.init(bot)
+        text = "Обзор рынка"
+        entities = [{"type": "bold", "offset": 0, "length": 5}]
+        msg = {"from": {"id": 1}, "chat": {"id": 1}, "message_id": 12,
+               "text": text, "entities": entities}
+        with patch.object(bot, "ADMIN_IDS", {1}), patch.object(bot, "send"), \
+                patch.object(bot, "edit") as edit, patch.object(bot, "tg") as tg, \
+                patch.object(posting, "guard", return_value=True), patch.object(posting, "_after"), \
+                patch.object(posting, "sample_final"), patch.object(invite, "attach_post_button") as attach:
+            for kind, label in (("friend", "Показать другу"), ("colleague", "Поделиться с коллегой")):
+                tg.reset_mock()
+                attach.reset_mock()
+                tg.return_value = {"message_id": 30}
+                posting.start(self.db, msg, force=True)
+                posting.callback(self.db, 1, 1, 20, "po:mode_button:12")
+                choices = edit.call_args.args[3]["inline_keyboard"]
+                self.assertEqual([row[0]["text"] for row in choices[:2]],
+                                 ["Показать другу", "Поделиться с коллегой"])
+                posting.callback(self.db, 1, 1, 20, f"po:button_pick:12:{kind}")
+                preview = tg.call_args.kwargs
+                self.assertEqual((preview["chat_id"], preview["text"], preview["entities"]),
+                                 (1, text, entities))
+                self.assertEqual(preview["reply_markup"]["inline_keyboard"][0][0]["text"], label)
+                attach.assert_not_called()
+                tg.return_value = {"message_id": 90}
+                if kind == "friend":
+                    posting.callback(self.db, 1, 1, 30, "po:pub")
+                else:
+                    posting.set_time(self.db, 1, 1, "d", int(time.time()) + 3600)
+                    row = self.db.execute("SELECT * FROM post_queue WHERE status='wait'").fetchone()
+                    posting._publish_q(self.db, row)
+                attach.assert_called_once_with(self.db, 90, label)
+                self.assertTrue(any(call.args == ("sendMessage",) and call.kwargs["chat_id"] == bot.CHANNEL
+                                    and call.kwargs["text"] == text and call.kwargs["entities"] == entities
+                                    for call in tg.call_args_list))
 
     def test_queued_old_announcement_stays_paused(self):
         self.db.execute("INSERT INTO users(id,first_seen,last_seen,member) VALUES(1,1,1,1)")

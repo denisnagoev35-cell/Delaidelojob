@@ -1245,9 +1245,17 @@ def index_to_admins(con, note):
 
 # ---------- превью и кнопки ----------
 
+REFERRAL_BUTTON_LABELS = {"friend": "Показать другу", "colleague": "Поделиться с коллегой"}
+
+
+def _original_button(d):
+    label = REFERRAL_BUTTON_LABELS.get(d.get("referral_button"))
+    return (label, "po:preview_button") if label else tuple(d["button"])
+
+
 def _kb(con, d):
     if d.get("kind") == "button":
-        rows = [[tuple(d["button"])],
+        rows = [[_original_button(d)],
                 [("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
                 [("❌ Отмена", "po:cancel")]]
         return B.kb(rows)
@@ -1441,10 +1449,18 @@ def _start_rewrite(con, uid, chat, msg):
 
 
 def _send_original(chat, d, markup=None):
-    if markup is None:
-        markup = B.kb([[tuple(d["button"])]])
+    if markup is None and (chat != B.CHANNEL or d.get("button")):
+        markup = B.kb([[_original_button(d)]])
     return B.tg("sendMessage", chat_id=chat, text=d["original"],
                 entities=d["original_entities"], disable_web_page_preview=True, reply_markup=markup)
+
+
+def _publish_original(con, d):
+    message = _send_original(B.CHANNEL, d)
+    label = REFERRAL_BUTTON_LABELS.get(d.get("referral_button"))
+    if label:
+        B.IV.attach_post_button(con, message["message_id"], label)
+    return message
 
 
 def _button_input(con, uid, chat, d, text):
@@ -1458,15 +1474,18 @@ def _button_input(con, uid, chat, d, text):
     if not (label and valid):
         B.send(chat, "Пришли подпись кнопки на первой строке и полную ссылку https:// или http:// на второй.")
         return
-    msg = d["source_msg"]
+    _preview_original(con, uid, chat, d["source_msg"], {"button": [label, url]})
+
+
+def _preview_original(con, uid, chat, msg, button):
     original = msg.get("text") or msg["caption"]
     entities = msg.get("entities" if msg.get("text") else "caption_entities") or []
     draft = {"kind": "button", "original": original, "original_entities": entities,
-             "text": entities_html(original, entities), "button": [label, url]}
+             "text": entities_html(original, entities), **button}
     try:
         m = _send_original(chat, draft, _kb(con, draft))
     except B.TgError as e:
-        B.send(chat, f"Не удалось показать пост с кнопкой: {html.escape(str(e))}. Проверь подпись и ссылку.")
+        B.send(chat, f"Не удалось показать пост с кнопкой: {html.escape(str(e))}.")
         return
     draft["preview_mid"] = m["message_id"]
     _set(con, uid, draft)
@@ -1959,16 +1978,26 @@ def callback(con, uid, chat, mid, data):
         return
     parts = data.split(":")
     act = parts[1] if len(parts) > 1 else ""
-    if act in ("mode_button", "mode_rewrite", "mode_cancel"):
+    if act == "preview_button":
+        return
+    if act in ("mode_button", "mode_rewrite", "mode_cancel", "button_pick"):
         d = _get(con, uid)
-        if d.get("wait") not in ("mode", "button") or parts[2:] != [str(d.get("source_id"))]:
+        source_id = str(d.get("source_id"))
+        ref_kind = parts[3] if act == "button_pick" and len(parts) == 4 else None
+        expected = [source_id, ref_kind] if act == "button_pick" else [source_id]
+        if (d.get("wait") not in ("mode", "button") or parts[2:] != expected
+                or (act == "button_pick" and ref_kind not in REFERRAL_BUTTON_LABELS)):
             B.send(chat, "Этот выбор устарел. Используй кнопки под последним сообщением бота.")
             return
         if act == "mode_button":
-            d["wait"] = "button"
+            d["wait"] = "mode"
             _set(con, uid, d)
-            B.send(chat, "Пришли подпись кнопки на первой строке и ссылку на второй.",
-                   B.kb([[("❌ Отмена", f"po:mode_cancel:{d['source_id']}")]]))
+            rows = [[(label, f"po:button_pick:{source_id}:{kind}")]
+                    for kind, label in REFERRAL_BUTTON_LABELS.items()]
+            B.edit(chat, mid, "Выбери кнопку для поста.",
+                   B.kb(rows + [[("❌ Отмена", f"po:mode_cancel:{source_id}")]]))
+        elif act == "button_pick":
+            _preview_original(con, uid, chat, d["source_msg"], {"referral_button": ref_kind})
         elif act == "mode_rewrite":
             _markup(chat, mid, None)
             _start_rewrite(con, uid, chat, d["source_msg"])
@@ -2167,7 +2196,7 @@ def publish(con, uid, chat, mid, d):
     text = d.get("text", "")
     try:
         if d.get("kind") == "button":
-            m = _send_original(B.CHANNEL, d)
+            m = _publish_original(con, d)
         else:
             m = _to_channel(con, text, _cover_file(con, d))
     except B.TgUncertain:
@@ -2503,7 +2532,7 @@ def _publish_q(con, r):
     draft = _queued_draft(r)
     try:
         if draft.get("kind") == "button":
-            m = _send_original(B.CHANNEL, draft)
+            m = _publish_original(con, draft)
         else:
             m = _to_channel(con, r["text"], r["file_id"])
     except B.TgError as e:

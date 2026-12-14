@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import unittest
@@ -14,6 +15,7 @@ class InvitePilotTest(unittest.TestCase):
     def setUp(self):
         self.db = bot.db_connect(":memory:")
         self.addCleanup(self.db.close)
+        self.enterContext(patch.object(posting, "_qcols", set()))
         invite.init(bot)
 
     def test_index_preview_is_private_and_opens_the_program(self):
@@ -176,6 +178,84 @@ class InvitePilotTest(unittest.TestCase):
                 self.assertTrue(any(call.args == ("sendMessage",) and call.kwargs["chat_id"] == bot.CHANNEL
                                     and call.kwargs["text"] == text and call.kwargs["entities"] == entities
                                     for call in tg.call_args_list))
+
+    def test_post_button_cover_is_previewed_and_kept_at_publication(self):
+        posting.init(bot)
+        sender = {"from": {"id": 1}, "chat": {"id": 1}}
+        original = "🍽️ Обзор"
+        entities = [{"type": "bold", "offset": 4, "length": 5}]
+        msg = dict(sender, text=original, entities=entities)
+        photo = dict(sender, photo=[{"file_id": "thumb"}, {"file_id": "cover-photo"}],
+                     caption="Эта подпись не должна попасть в пост", forward_origin={"type": "channel"})
+        with patch.object(bot, "ADMIN_IDS", {1}), patch.object(bot, "send"), \
+                patch.object(bot, "tg") as tg, patch.object(posting, "_after"), \
+                patch.object(invite, "attach_post_button") as attach:
+            for button in ({"button": ["Открыть", "https://t.me/delaidelojob"]},
+                           {"referral_button": "friend"}):
+                tg.reset_mock()
+                attach.reset_mock()
+                tg.return_value = {"message_id": 30}
+                posting._preview_original(self.db, 1, 1, msg, button)
+                self.assertIn("po:original_cover", [
+                    item.get("callback_data") for row in tg.call_args.kwargs["reply_markup"]["inline_keyboard"]
+                    for item in row
+                ])
+                posting.callback(self.db, 1, 1, 30, "po:original_cover")
+                posting.callback(self.db, 1, 1, 30, "po:back")
+                self.assertNotIn("wait", posting._get(self.db, 1))
+                posting.callback(self.db, 1, 1, 30, "po:original_cover")
+                tg.return_value = {"message_id": 31}
+                posting.on_message(self.db, photo)
+                previews = [c.kwargs for c in tg.call_args_list if c.args == ("sendPhoto",)]
+                self.assertEqual(len(previews), 1)
+                self.assertEqual(previews[0]["chat_id"], 1)
+                posting.callback(self.db, 1, 1, 30, "po:pub")
+                attach.assert_not_called()
+                self.assertFalse(any(c.kwargs["chat_id"] == bot.CHANNEL for c in tg.call_args_list))
+
+                tg.return_value = {"message_id": 90}
+                if "button" in button:
+                    posting.callback(self.db, 1, 1, 31, "po:pub")
+                else:
+                    posting.callback(self.db, 1, 1, 31, "po:sched")
+                    posting.callback(self.db, 1, 1, 31, f"po:at:d:{int(time.time()) + 3600}")
+                    row = self.db.execute("SELECT * FROM post_queue WHERE status='wait'").fetchone()
+                    self.assertEqual(row["file_id"], "cover-photo")
+                    posting._publish_q(self.db, row)
+                published, = [c.kwargs for c in tg.call_args_list
+                              if c.args == ("sendPhoto",) and c.kwargs["chat_id"] == bot.CHANNEL]
+                for payload in (previews[0], published):
+                    self.assertEqual(payload["photo"], "cover-photo")
+                    self.assertEqual(payload["caption"], original)
+                    self.assertEqual(payload["caption_entities"], entities)
+                if "button" in button:
+                    self.assertEqual(published["reply_markup"], bot.kb([[tuple(button["button"])]]))
+                    attach.assert_not_called()
+                else:
+                    attach.assert_called_once_with(self.db, 90, "Показать другу")
+
+    def test_samples_export_only_contains_rewritten_vacancies(self):
+        posting.init(bot)
+        sender = {"from": {"id": 1}, "chat": {"id": 1}}
+        vacancy = "Ищем бариста, смена 4 500 ₽, отклик @contact"
+        with patch.object(bot, "ADMIN_IDS", {1}), patch.object(bot, "send"), \
+                patch.object(bot, "tg", return_value={"message_id": 30}), patch.object(posting, "_after"), \
+                patch.object(posting, "gpt_rewrite", return_value=None), \
+                patch.object(posting, "_send_doc") as send_doc:
+            posting._rewrite(self.db, 1, {"src": vacancy})
+            for scheduled in (False, True):
+                posting._preview_original(self.db, 1, 1, dict(sender, text="Пост с кнопкой"),
+                                          {"button": ["Открыть", "https://t.me/delaidelojob"]})
+                if scheduled:
+                    posting.set_time(self.db, 1, 1, "d", int(time.time()) + 3600)
+                    row = self.db.execute("SELECT * FROM post_queue WHERE status='wait'").fetchone()
+                    posting._publish_q(self.db, row)
+                else:
+                    posting.callback(self.db, 1, 1, 30, "po:pub")
+            posting.on_message(self.db, dict(sender, text="/obrazcy"))
+            sample, = [json.loads(line) for line in send_doc.call_args.args[2].splitlines()]
+            self.assertEqual(sample["src"], vacancy)
+            self.assertEqual(sample["status"], "draft")
 
     def test_queued_old_announcement_stays_paused(self):
         self.db.execute("INSERT INTO users(id,first_seen,last_seen,member) VALUES(1,1,1,1)")

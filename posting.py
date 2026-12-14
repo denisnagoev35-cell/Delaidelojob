@@ -1002,7 +1002,9 @@ def _cover_label(con, d):
 
 
 def _cover_file(con, d):
-    """Что ставить фото: file_id фото из исходника, «cover:<id>» из списка или None."""
+    """Что ставить фото: file_id выбранного фото, «cover:<id>» из списка или None."""
+    if d.get("kind") == "button":
+        return d.get("original_photo")
     c = d.get("cover")
     if c == "src":
         return d.get("photo")
@@ -1257,6 +1259,7 @@ def _kb(con, d):
     if d.get("kind") == "button":
         rows = [[_original_button(d)],
                 [("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
+                [("🖼 Обложка", "po:original_cover")],
                 [("❌ Отмена", "po:cancel")]]
         return B.kb(rows)
     back = [[(f"🕒 Вернуть на {time.strftime('%d.%m %H:%M', time.gmtime(d['requeue_at'] + MSK))}", "po:requeue")]] \
@@ -1451,6 +1454,9 @@ def _start_rewrite(con, uid, chat, msg):
 def _send_original(chat, d, markup=None):
     if markup is None and (chat != B.CHANNEL or d.get("button")):
         markup = B.kb([[_original_button(d)]])
+    if d.get("original_photo"):
+        return B.tg("sendPhoto", chat_id=chat, photo=d["original_photo"], caption=d["original"],
+                    caption_entities=d["original_entities"], reply_markup=markup)
     return B.tg("sendMessage", chat_id=chat, text=d["original"],
                 entities=d["original_entities"], disable_web_page_preview=True, reply_markup=markup)
 
@@ -1482,13 +1488,20 @@ def _preview_original(con, uid, chat, msg, button):
     entities = msg.get("entities" if msg.get("text") else "caption_entities") or []
     draft = {"kind": "button", "original": original, "original_entities": entities,
              "text": entities_html(original, entities), **button}
+    _save_original_preview(con, uid, chat, draft)
+
+
+def _save_original_preview(con, uid, chat, draft):
     try:
         m = _send_original(chat, draft, _kb(con, draft))
     except B.TgError as e:
         B.send(chat, f"Не удалось показать пост с кнопкой: {html.escape(str(e))}.")
         return
+    old_mid = draft.get("preview_mid")
     draft["preview_mid"] = m["message_id"]
     _set(con, uid, draft)
+    if old_mid and old_mid != draft["preview_mid"]:
+        _markup(chat, old_mid, None)
 
 
 NOEXP_RE = re.compile(r"опыт\w*\s+(?:работы\s+)?не\s+(?:обязател|нуж|требу|важ)|без\s+опыта|#безопыта", re.I)
@@ -1700,7 +1713,7 @@ def _rewrite(con, uid, d):
 
 
 # ---------- образцы: исходник + ответ нейросети + что собрал бот + что вышло в канал ----------
-# Для проверки правок на реальных вакансиях. Любая ошибка здесь не мешает постам — только пишем в лог.
+# Образцы создаёт только _rewrite. У постов из «Добавить кнопку» нет sample_id.
 SAMPLES_KEEP = 1500
 
 
@@ -1762,7 +1775,7 @@ def samples_export(con, chat, arg=""):
     since = int(time.time()) - days * 86400 if days else 0
     rows = con.execute("SELECT * FROM post_samples WHERE ts>=? ORDER BY id", (since,)).fetchall()
     if not rows:
-        B.send(chat, "Образцов пока нет — они копятся с каждой пересланной вакансии.")
+        B.send(chat, "Образцов пока нет. Они сохраняются при выборе «Переписать вакансию».")
         return
     lines = []
     for r in rows:
@@ -2079,7 +2092,9 @@ def callback(con, uid, chat, mid, data):
     if d.get("wait") in ("mode", "button"):
         return
     if d.get("kind") == "button" and (d.get("preview_mid") != mid or
-                                     act not in ("pub", "sched", "cancel", "back")):
+                                     act not in ("pub", "sched", "cancel", "back", "original_cover")):
+        return
+    if d.get("wait") == "original_cover" and act != "back":
         return
     if act in ("pubok", "schedok"):   # подтвердили предупреждение — помним для этого текста
         crit = critical(d, con)
@@ -2137,8 +2152,17 @@ def callback(con, uid, chat, mid, data):
                      "<code>отклик …</code>.")
     elif act == "cover":
         _markup(chat, mid, cover_kb(con, d))
+    elif act == "original_cover" and d.get("kind") == "button":
+        if plain_len(d["text"]) > CAPTION_MAX:
+            B.send(chat, f"Для поста с фото текст должен быть до {CAPTION_MAX} знаков. "
+                         "Пришли более короткий текст, чтобы добавить обложку.")
+            return
+        d["wait"] = "original_cover"
+        _set(con, uid, d)
+        _markup(chat, mid, B.kb([[("↩️ Назад", "po:back")]]))
+        B.send(chat, "Пришли одну картинку как фото. Можно выбрать её из галереи или переслать из другого чата.")
     elif act == "back":
-        if d.get("wait") == "time":
+        if d.get("wait") in ("time", "original_cover"):
             d.pop("wait")
             _set(con, uid, d)
         _markup(chat, mid, _kb(con, d))
@@ -2632,6 +2656,15 @@ def on_message(con, msg):
             _button_input(con, uid, chat, d, text)
         else:
             return start(con, msg)
+    elif _get(con, uid).get("wait") == "original_cover":
+        photos = msg.get("photo")
+        if photos:
+            draft = _get(con, uid)
+            draft.pop("wait")
+            draft["original_photo"] = photos[-1]["file_id"]
+            _save_original_preview(con, uid, chat, draft)
+        else:
+            B.send(chat, "Пришли картинку как фото или нажми «Назад» под превью.")
     elif msg.get("text") and _qedit_get(con, uid) and not (msg.get("forward_origin") or msg.get("forward_from_chat")):
         queue_edit_text(con, msg, _qedit_get(con, uid))
     elif msg.get("photo") and _get(con, uid).get("wait") == "gen":

@@ -516,7 +516,7 @@ def home_kb(con, uid):
     if anketa:
         rows.append([anketa])
     if IV.enabled() and IV.allowed(uid, con):
-        rows.append([IV.menu_btn()])
+        rows.append([IV.menu_btn(uid, con)])
     rows.append([("🏪 Я работодатель", "emp")])
     return kb(rows)
 
@@ -534,7 +534,7 @@ def professions_kb(uid=None, con=None, back=False):
     if anketa:
         rows.append([anketa])
     if uid is not None and IV.enabled() and IV.allowed(uid, con):
-        rows.append([IV.menu_btn()])
+        rows.append([IV.menu_btn(uid, con)])
     rows.append([("🏪 Я работодатель", "emp")])
     if back:
         rows.append([("⬅️ Главное меню", "home:start")])
@@ -561,7 +561,7 @@ def final_kb(uid=None):
     top = [[PODBOR_BTN]] if uid is not None and podbor_allowed(uid) else []
     anketa_btn = ("📝 Оставить анкету", "an:start") if uid is not None and AN.allowed(uid) \
         else ("📝 Оставить анкету", T.ANKETA_URL)
-    invite = [[IV.menu_btn()]] if uid is not None and IV.enabled() and IV.allowed(uid) else []
+    invite = [[IV.menu_btn(uid, source="salary")]] if uid is not None and IV.enabled() and IV.allowed(uid) else []
     return kb(top + [
         [("📢 Все вакансии в канале", CHANNEL_INVITE)]] + invite + [
         [("📤 Отправить другу", share_url())],
@@ -1249,7 +1249,7 @@ def pb_result_kb(sub_state="none", uid=None, offer_anketa=False):
         [("🕒 График", "pb:c:g"), ("🧑‍🍳 Опыт", "pb:c:e")],
         [("🆕 Новый поиск", "pb:new")],
         [("📢 Все вакансии", CHANNEL_INVITE)],
-    ] + ([[IV.menu_btn()]] if uid is not None and IV.enabled() and IV.allowed(uid) else []))
+    ] + ([[IV.menu_btn(uid, source="jobs")]] if uid is not None and IV.enabled() and IV.allowed(uid) else []))
 
 
 def sub_state(con, uid, st):
@@ -1907,6 +1907,7 @@ def main():
     ZP.init(sys.modules[__name__])
     PO.init(sys.modules[__name__])
     IV.init(sys.modules[__name__])
+    IV.start_immediate(con)
     try:   # меню команд у кнопки «/» в Telegram
         cmds = [{"command": "start", "description": "Главное меню"}]
         if AN.enabled():

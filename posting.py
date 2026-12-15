@@ -1247,7 +1247,7 @@ def index_to_admins(con, note):
 
 # ---------- превью и кнопки ----------
 
-REFERRAL_BUTTON_LABELS = {"friend": "Показать другу", "colleague": "Поделиться с коллегой"}
+REFERRAL_BUTTON_LABELS = {"friend": "💸 Пригласи друзей — получи до 1 500 ₽", "colleague": "🤝 Позови коллег · до 1 500 ₽"}
 
 
 def _original_button(d):
@@ -2232,7 +2232,7 @@ def publish(con, uid, chat, mid, d):
     _set(con, uid, {})
     _markup(chat, mid, None)
     if d.get("kind") != "button" and is_salary_index(text):
-        B.IV.attach_post_button(con, m["message_id"], "Поделиться с коллегой")
+        B.IV.attach_post_button(con, m["message_id"], B.IV.INDEX, "index")
     _after(con, uid, m, "Опубликовано")
     sample_final(con, d.get("sample_id"), text, "pub", m.get("message_id"))
 

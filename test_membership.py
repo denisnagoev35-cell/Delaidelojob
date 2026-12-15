@@ -286,16 +286,17 @@ class MembershipTest(unittest.TestCase):
             self.assertIn("iv:open",str(menu))
             self.assertIn("emp",str(menu))
 
-    def test_invite_menu_and_announcement_after_three_days(self):
+    def test_invite_menu_now_announcement_after_45_minutes(self):
         now = 1_800_000_000
-        first = now - 3*86400
+        first = now - 45*60
         self.db.execute("UPDATE users SET first_seen=?,last_seen=? WHERE id=1",(first,first))
-        self.db.execute("INSERT INTO state(key,value) VALUES('iv:launch',?)",(str(first-1),))
+        self.db.execute("INSERT INTO state(key,value) VALUES('iv:v2',?)",(str(first-1),))
         self.db.commit()
-        M.observe(self.db,1,True,first,initial=True)
+        M.observe(self.db,1,False,first,initial=True)
+        M.observe(self.db,1,True,first,previous=False)
         with patch.object(bot.IV,"MODE","on"), patch.object(bot.IV,"_con",None), patch.object(bot,"ADMIN_IDS",set()), patch.object(bot.AN,"allowed",return_value=False), patch.object(bot,"podbor_allowed",return_value=True), patch.object(bot,"member",return_value=True):
             with patch.object(bot.time,"time",return_value=now-1):
-                self.assertNotIn("iv:open",str(bot.home_kb(self.db,1)))
+                self.assertIn("iv:open",str(bot.home_kb(self.db,1)))
                 self.assertFalse(bot.IV.ann_due(self.db))
             with patch.object(bot.time,"time",return_value=now):
                 self.assertIn("iv:open",str(bot.home_kb(self.db,1)))

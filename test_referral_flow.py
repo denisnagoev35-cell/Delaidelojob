@@ -1,0 +1,184 @@
+"""Private in-memory scenarios. No Telegram requests or live payouts."""
+import unittest
+from unittest.mock import patch
+import bot
+import invite as iv
+import membership as mb
+
+
+class Flow(unittest.TestCase):
+    def setUp(self):
+        self.db = bot.db_connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.t = 1800000000
+        for obj, key, value in [(iv, "B", bot), (iv, "MODE", "on"), (iv, "_con", self.db),
+                                (bot, "ADMIN_IDS", {99}), (bot, "CHANNEL", "@delaidelojob")]:
+            self.enterContext(patch.object(obj, key, value))
+        self.send = self.enterContext(patch.object(bot, "send"))
+        self.edit = self.enterContext(patch.object(bot, "edit"))
+        self.tg = self.enterContext(patch.object(bot, "tg", return_value={"invite_link":"https://t.me/+first"}))
+        self.member = self.enterContext(patch.object(bot, "member", return_value=True))
+        self.enterContext(patch.object(iv, "_now", return_value=self.t))
+        self.clock = self.enterContext(patch.object(bot, "msk_now"))
+        self.clock.return_value.tm_hour = 14
+        iv.start_immediate(self.db)
+        self.add(1)
+
+    def add(self, uid, delta=0, baseline=False):
+        first = self.t + delta
+        self.db.execute("INSERT INTO users(id, first_seen, last_seen) VALUES(?,?,?)", (uid,first,first))
+        mb.observe(self.db, uid, baseline, first, initial=True)
+        if not baseline:
+            mb.observe(self.db, uid, True, first+30, previous=False)
+
+    def press(self, data, uid=1):
+        iv.callback(self.db, uid, uid, 88, data)
+
+    def link(self):
+        self.press("iv:get:ann")
+        return iv.get_link(self.db,1)
+
+    def test_subscription_clock_and_no_backfill(self):
+        self.add(2,-10000)
+        self.add(3,baseline=True)
+        self.assertIn(iv.CTA,str(bot.home_kb(self.db,1)))
+        self.assertIn("iv:open:salary",str(bot.final_kb(1)))
+        self.assertIn("iv:open:jobs",str(bot.pb_result_kb(uid=1)))
+        self.assertFalse(iv.ann_due(self.db,self.t+2729))
+        self.assertEqual([r["id"] for r in iv.ann_due(self.db,self.t+2730)], [1])
+        iv.start_immediate(self.db)
+        self.assertEqual(iv._st_get(self.db,"iv:v2"),str(self.t))
+
+    def test_night_and_timeout_do_not_duplicate(self):
+        with patch.object(iv,"_now",return_value=self.t+3000):
+            self.clock.return_value.tm_hour = 22
+            iv.ann_tick(self.db)
+            self.send.assert_not_called()
+            self.clock.return_value.tm_hour = 12
+            self.send.side_effect = bot.TgError("timeout")
+            iv.ann_tick(self.db)
+            iv.ann_tick(self.db)
+            self.send.assert_called_once()
+
+    def test_early_entry_or_refusal_suppresses_announcement(self):
+        for uid, action in enumerate(("open","open:salary","open:jobs","no","terms:ann"),1):
+            if uid>1:
+                self.add(uid)
+            self.press("iv:"+action,uid)
+        self.assertFalse(iv.ann_due(self.db,self.t+4000))
+        self.assertNotIn(iv.CTA,str(bot.home_kb(self.db,4)))
+
+    def test_personal_link_requires_membership_and_is_reused(self):
+        self.member.return_value=False
+        self.press("iv:get:menu")
+        self.assertIsNone(iv.get_link(self.db,1))
+        self.member.return_value=True
+        ln=self.link()
+        self.assertEqual(ln["id"],self.link()["id"])
+        self.tg.assert_called_once()
+        self.assertIn("Мой заработок",str(bot.home_kb(self.db,1)))
+        self.press("iv:wallet")
+        self.assertIn("История выплат",str(self.edit.call_args))
+        self.press("iv:history")
+        self.assertIn("Заявок пока нет",str(self.edit.call_args))
+
+    def test_terms_back_and_support(self):
+        self.press("iv:terms:salary")
+        self.assertIn("https://t.me/de1aide1o",str(self.edit.call_args))
+        self.press("iv:back:salary")
+        self.assertIn("iv:get:salary",str(self.edit.call_args))
+
+    def test_post_attribution_excludes_admin_manual_demo(self):
+        iv.attach_post_button(self.db,45,iv.DIGEST,"digest")
+        for uid in (1,1,99):
+            iv.start_from_post(self.db,uid,uid,"ivpost_45")
+        self.press("iv:get:post45")
+        ln=iv.get_link(self.db,1)
+        iv.register_join(self.db,ln,101,True)
+        iv.register_join(self.db,ln,-10,True,demo=1)
+        for owner in (99,None):
+            self.tg.return_value={"invite_link":"https://t.me/+"+str(owner)}
+            other=iv.create_link(self.db,owner,"manual")
+            iv.register_join(self.db,other,110+other["id"],True)
+        result=iv.stats_line(self.db)
+        for item in ("Из публикаций — 1","Дайджест — 1 / 1 / 1","№45 — 1","создано ссылок — 1","Вступили — 1"):
+            self.assertIn(item,result)
+
+    def test_one_invite_verified_once_and_paid(self):
+        ln=self.link()
+        self.assertEqual(iv.register_join(self.db,ln,2,True),"wait")
+        self.assertEqual(iv.register_join(self.db,ln,2,True),"dup")
+        with patch.object(iv,"_in_channel",return_value=True):
+            iv.check_due(self.db,self.t+7*86400-1)
+            self.assertEqual(iv.start_payouts(self.db),0)
+            iv.check_due(self.db,self.t+7*86400)
+            self.assertEqual(iv.start_payouts(self.db),1)
+            self.assertEqual(iv.start_payouts(self.db),0)
+            self.assertTrue(iv.on_message(self.db,{"from":{"id":1},"chat":{"id":1},"text":"+7 000 000-00-00 Банк"}))
+        self.press("iv:paid:1")
+        self.assertEqual(self.db.execute("SELECT status FROM inv_pay").fetchone()[0],"wait")
+        with patch.object(iv,"_in_channel",return_value=False):
+            self.press("iv:paid:1",99)
+            self.assertEqual(self.db.execute("SELECT status FROM inv_pay").fetchone()[0],"wait")
+        with patch.object(iv,"_in_channel",return_value=True):
+            self.press("iv:paid:1",99)
+        self.assertEqual(tuple(self.db.execute("SELECT amount,status,phone,bank FROM inv_pay").fetchone()),(50,"paid",None,None))
+        self.assertIn("Выплачено — 50 ₽",iv.wallet(self.db,ln))
+        self.assertIn("к выплате сейчас — 0 ₽",iv.stats_line(self.db))
+
+    def test_left_and_owner_checks(self):
+        ln=self.link()
+        for uid in (2,3):
+            iv.register_join(self.db,ln,uid,True)
+        with patch.object(iv,"_in_channel",side_effect=[False,True,False,None,True]):
+            iv.check_due(self.db,self.t+604800)
+            self.assertEqual(iv.counts(self.db,ln["id"])["left"],1)
+            self.assertEqual(iv.start_payouts(self.db),0)
+            self.assertEqual(iv.start_payouts(self.db),0)
+            self.assertEqual(iv.start_payouts(self.db),1)
+
+    def test_self_repeat_and_month_limit(self):
+        ln=self.link()
+        self.add(2,baseline=True)
+        self.assertEqual(iv.register_join(self.db,ln,1,True),"self")
+        self.assertEqual(iv.register_join(self.db,ln,2,True),"repeat")
+        with patch.object(iv,"MONTH_CAP",1):
+            self.assertEqual(iv.register_join(self.db,ln,3,True),"wait")
+            self.assertEqual(iv.register_join(self.db,ln,4,True),"month")
+            self.assertEqual(iv.month_used(self.db),1)
+
+    def test_same_phone_flag(self):
+        for uid in (1,2):
+            self.db.execute("INSERT INTO inv_pay(owner,phone,status) VALUES(?,?,?)",(uid,"+70000000000","wait"))
+        self.assertIn("номер СБП",str(iv.flags(self.db,1)))
+
+    def test_numeric_channel_and_leave(self):
+        ln=self.link()
+        event={"chat":{"id":-100123},"old_chat_member":{"status":"left","user":{"id":2}},
+               "new_chat_member":{"status":"member","user":{"id":2}},"invite_link":{"invite_link":ln["link"]}}
+        with patch.object(bot,"CHANNEL","-100123"):
+            iv.on_chat_member(self.db,event)
+            self.assertEqual(iv.counts(self.db,ln["id"])["wait"],1)
+            event["old_chat_member"],event["new_chat_member"]=event["new_chat_member"],event["old_chat_member"]
+            iv.on_chat_member(self.db,event)
+            self.assertEqual(iv.counts(self.db,ln["id"])["left"],1)
+
+    def test_inferred_join_uses_first_confirmation(self):
+        self.db.execute("INSERT INTO users(id,first_seen) VALUES(2,?)",(self.t,))
+        mb.observe(self.db,2,False,self.t,initial=True)
+        mb.observe(self.db,2,True,self.t+100,initial=False)
+        self.assertEqual([x["id"] for x in iv.ann_due(self.db,self.t+2799)],[1])
+        self.assertEqual([x["id"] for x in iv.ann_due(self.db,self.t+2800)],[1,2])
+
+    def test_demo_cannot_trigger_automatic_payout(self):
+        ln=self.link()
+        iv.register_join(self.db,ln,-11,True,demo=1)
+        iv.check_due(self.db,self.t+604800)
+        self.assertEqual(iv.start_payouts(self.db),0)
+
+    def test_referrer_from_previous_period(self):
+        iv.attach_post_button(self.db,46,iv.INDEX,"index")
+        with patch.object(bot.time,"time",return_value=self.t):
+            self.press("iv:get:post46")
+        iv.register_join(self.db,iv.get_link(self.db,1),2,True,ts=self.t+100)
+        self.assertIn("Индексация — 0 / 0 / 1",iv.stats_line(self.db,self.t+1))

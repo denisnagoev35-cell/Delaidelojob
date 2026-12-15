@@ -31,31 +31,17 @@ class InvitePilotTest(unittest.TestCase):
             invite.on_admin(self.db, 1, 1, "/priglas_index", ["123"])
             tg.assert_called_once_with(
                 "copyMessage", chat_id=1, from_chat_id=bot.CHANNEL, message_id=123,
-                reply_markup=bot.kb([[("Поделиться с коллегой", "iv:index:123")]]),
+                reply_markup=bot.kb([[(invite.INDEX, "iv:index:123")]]),
             )
             invite.callback(self.db, 1, 1, 10, "iv:index:123")
-            self.assertIn("Выплата от трёх засчитанных приглашений.", send.call_args.args[1])
-            (details,), (skip,) = send.call_args.args[2]["inline_keyboard"]
-            self.assertEqual(details["callback_data"], "iv:preview:back:123")
-            self.assertEqual(skip["text"], "Просто поделиться")
-            self.assertEqual(parse_qs(urlsplit(skip["url"]).query),
-                             {"url": ["https://t.me/delaidelojob/123"]})
-            invite.callback(self.db, 1, 1, 11, details["callback_data"])
-            self.assertEqual(edit.call_args.args[:2], (1, 11))
-            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"],
-                             "iv:preview:get:123")
-            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][-1][0]["callback_data"],
-                             "iv:preview:anons:123")
-            tg.return_value = {"invite_link": "https://t.me/+pilot"}
-            invite.callback(self.db, 1, 1, 11, "iv:preview:get:123")
-            menu = edit.call_args.args[3]["inline_keyboard"]
-            invite.callback(self.db, 1, 1, 11, menu[-2][0]["callback_data"])
-            self.assertEqual(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"],
-                             "iv:preview:back:123")
-            invite.callback(self.db, 1, 1, 11, "iv:preview:back:123")
-            self.assertEqual(edit.call_args.args[3]["inline_keyboard"], menu)
-            invite.callback(self.db, 1, 1, 11, menu[-1][0]["callback_data"])
-            self.assertEqual(edit.call_args.args[3]["inline_keyboard"], [[details], [skip]])
+            self.assertIn("Выплачиваем даже за одного", send.call_args.args[1])
+            buttons = send.call_args.args[2]["inline_keyboard"]
+            self.assertEqual(buttons[0][0]["callback_data"], "iv:get:post123")
+            invite.callback(self.db, 1, 1, 11, buttons[1][0]["callback_data"])
+            self.assertIn("Задать вопрос", str(edit.call_args))
+            tg.return_value = {"invite_link":"https://t.me/+pilot"}
+            invite.callback(self.db, 1, 1, 11, "iv:get:post123")
+            self.assertIn("Отправить друзьям", str(edit.call_args))
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_ann").fetchone()[0], 0)
 
     def test_auto_announcement_excludes_people_who_opened_a_post_offer(self):
@@ -63,6 +49,8 @@ class InvitePilotTest(unittest.TestCase):
         for uid in (1, 2, 3, 4):
             self.db.execute("INSERT INTO users(id,first_seen,last_seen,member) VALUES(?,?,?,1)",
                             (uid, now - 4 * 86400, now))
+            bot.MB.observe(self.db, uid, True, now-3600, previous=False)
+        invite._st_set(self.db, "iv:v2", now-5*86400)
         invite._st_set(self.db, "iv:post:456", 1)
         bot.event(self.db, 1, "invite_post_seen", "456")
         bot.event(self.db, 2, "start", "ivpost_456")
@@ -71,32 +59,29 @@ class InvitePilotTest(unittest.TestCase):
             self.assertEqual([row["id"] for row in invite.ann_due(self.db, now)], [3, 4])
             self.assertFalse(invite.ann_due(self.db, now - 2 * 86400))
 
-    def test_digest_preview_opens_sharing_for_the_digest_post(self):
+    def test_digest_preview_offers_participation_only(self):
         with patch.object(bot, "ADMIN_IDS", {1}), patch.dict(os.environ, {"INVITE_PILOT_ID": "1"}), \
                 patch.object(bot, "CHANNEL", "@delaidelojob"), patch.object(bot, "tg") as tg, \
                 patch.object(bot, "send") as send:
             invite.on_admin(self.db, 1, 1, "/priglas_digest", ["456"])
             tg.assert_called_once_with(
                 "copyMessage", chat_id=1, from_chat_id=bot.CHANNEL, message_id=456,
-                reply_markup=bot.kb([[("Показать другу", "iv:index:456")]]),
+                reply_markup=bot.kb([[(invite.DIGEST, "iv:index:456")]]),
             )
             invite.callback(self.db, 1, 1, 10, "iv:index:456")
-            share = send.call_args.args[2]["inline_keyboard"][1][0]
-            self.assertEqual(share["text"], "Просто поделиться")
-            self.assertEqual(parse_qs(urlsplit(share["url"]).query),
-                             {"url": ["https://t.me/delaidelojob/456"]})
-            self.assertEqual(invite.ann_kb()["inline_keyboard"][0][1],
-                             {"text": "Не интересно", "callback_data": "iv:no"})
+            self.assertNotIn("Просто поделиться", str(send.call_args))
+            self.assertIn("iv:get:post456", str(send.call_args))
+            self.assertIn("Не интересно", str(invite.ann_kb()))
 
     def test_public_announcement_and_sharing_use_the_approved_copy(self):
         with patch.object(bot, "send") as send:
             invite.send_ann(self.db, 1)
-        self.assertIn("Зови друзей — получи 50 ₽ за каждого, кто останется в канале",
+        self.assertIn("Сколько у тебя знакомых в общепите?",
                       send.call_args.args[1])
-        self.assertIn("останется в канале через 7 дней", send.call_args.args[1])
+        self.assertIn("остаться на 7 дней", send.call_args.args[1])
         keyboard = invite.screen_kb({"link": "https://t.me/+pilot"})["inline_keyboard"]
         share, link_only = [parse_qs(urlsplit(row[0]["url"]).query) for row in keyboard[:2]]
-        self.assertIn("индексацию зарплат", share["text"][0])
+        self.assertIn("сравнить свою зарплату", share["text"][0])
         self.assertEqual(link_only, {"url": ["https://t.me/+pilot"]})
 
     def test_public_post_entry_does_not_change_ordinary_announcement(self):
@@ -111,9 +96,8 @@ class InvitePilotTest(unittest.TestCase):
             )
             member.return_value = True
             bot.on_start(self.db, {"from": {"id": 1}, "chat": {"id": 1}, "text": "/start ivpost_456"})
-            self.assertIn("Выплата от трёх", send.call_args.args[1])
-            invite.callback(self.db, 1, 1, 10, "iv:preview:back:456")
-            self.assertIn("Получить ссылку", edit.call_args.args[3]["inline_keyboard"][0][0]["text"])
+            self.assertIn("Выплачиваем даже за одного", send.call_args.args[1])
+            self.assertIn("iv:get:post456", str(send.call_args))
             member.return_value = False
             invite.callback(self.db, 1, 1, 10, "iv:preview:get:456")
             self.assertIn("Подпишись", edit.call_args.args[2])
@@ -131,7 +115,7 @@ class InvitePilotTest(unittest.TestCase):
                 patch.object(digest, "send", return_value={"message_id": 45}), \
                 patch.object(digest, "repin") as pin, patch.object(invite, "attach_post_button") as attach:
             digest.run(self.db)
-            attach.assert_called_once_with(self.db, 45, "Показать другу")
+            attach.assert_called_once_with(self.db, 45, invite.DIGEST, "digest")
             pin.assert_called_once_with(self.db, 45)
         with patch.object(posting, "_check_len", return_value=True), patch.object(posting, "guard", return_value=True), \
                 patch.object(posting, "_cover_file"), patch.object(posting, "_to_channel", return_value={"message_id": 46}), \
@@ -140,7 +124,7 @@ class InvitePilotTest(unittest.TestCase):
             posting.publish(self.db, 1, 1, 10, {"text": "Бармен\nУ нас индексация зарплат регулярно."})
             attach.assert_not_called()
             posting.publish(self.db, 1, 1, 10, {"text": "📊 <b>Индексация зарплат за ноябрь</b>\nДанные"})
-            attach.assert_called_once_with(self.db, 46, "Поделиться с коллегой")
+            attach.assert_called_once_with(self.db, 46, invite.INDEX, "index")
 
     def test_post_editor_offers_referral_buttons_without_changing_original_text(self):
         posting.init(bot)
@@ -152,7 +136,7 @@ class InvitePilotTest(unittest.TestCase):
                 patch.object(bot, "edit") as edit, patch.object(bot, "tg") as tg, \
                 patch.object(posting, "guard", return_value=True), patch.object(posting, "_after"), \
                 patch.object(posting, "sample_final"), patch.object(invite, "attach_post_button") as attach:
-            for kind, label in (("friend", "Показать другу"), ("colleague", "Поделиться с коллегой")):
+            for kind, label in (("friend", invite.CTA), ("colleague", invite.ARTICLE)):
                 tg.reset_mock()
                 attach.reset_mock()
                 tg.return_value = {"message_id": 30}
@@ -160,7 +144,7 @@ class InvitePilotTest(unittest.TestCase):
                 posting.callback(self.db, 1, 1, 20, "po:mode_button:12")
                 choices = edit.call_args.args[3]["inline_keyboard"]
                 self.assertEqual([row[0]["text"] for row in choices[:2]],
-                                 ["Показать другу", "Поделиться с коллегой"])
+                                 [invite.CTA, invite.ARTICLE])
                 posting.callback(self.db, 1, 1, 20, f"po:button_pick:12:{kind}")
                 preview = tg.call_args.kwargs
                 self.assertEqual((preview["chat_id"], preview["text"], preview["entities"]),
@@ -232,7 +216,7 @@ class InvitePilotTest(unittest.TestCase):
                     self.assertEqual(published["reply_markup"], bot.kb([[tuple(button["button"])]]))
                     attach.assert_not_called()
                 else:
-                    attach.assert_called_once_with(self.db, 90, "Показать другу")
+                    attach.assert_called_once_with(self.db, 90, invite.CTA)
 
     def test_samples_export_only_contains_rewritten_vacancies(self):
         posting.init(bot)
@@ -264,7 +248,7 @@ class InvitePilotTest(unittest.TestCase):
             self.assertFalse(invite.ann_due(self.db))
 
     def test_regular_announcement_opens_in_the_same_message(self):
-        with patch.object(invite, "allowed", return_value=True), \
+        with patch.object(invite, "MODE", "on"), \
                 patch.object(bot, "send") as send, patch.object(bot, "edit") as edit:
             invite.callback(self.db, 1, 1, 10, "iv:more")
             self.assertEqual(edit.call_args.args[:2], (1, 10))

@@ -1247,7 +1247,7 @@ def index_to_admins(con, note):
 
 # ---------- превью и кнопки ----------
 
-REFERRAL_BUTTON_LABELS = {"friend": "💸 Пригласи друзей — получи до 1 500 ₽", "colleague": "🤝 Позови коллег · до 1 500 ₽"}
+REFERRAL_BUTTON_LABELS = {"friend": "💸 Пригласи друзей · до 1 500 ₽", "colleague": "🤝 Позови коллег · до 1 500 ₽"}
 
 
 def _original_button(d):

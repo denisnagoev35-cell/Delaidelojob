@@ -201,6 +201,42 @@ class MembershipTest(unittest.TestCase):
         self.assertEqual(bot.anketa_funnel(self.db),"Открыли 4 → начали 2 → заполнили 1 → опубликовали 1")
         self.assertEqual(bot.anketa_funnel(self.db,30),"Открыли 3 → начали 1 → заполнили 0 → опубликовали 0")
 
+    def test_channel_only_changes_do_not_create_bot_users(self):
+        now = 1_800_000_000
+        today = bot.stats_period("/stats день", now)[0]
+        for uid, ts, old, new in [(2,today,"left","member"), (3,today+1,"left","member"),
+                                  (4,today-1,"left","member"), (4,today,"member","left")]:
+            cm = self.cm(old, new, ts)
+            cm["new_chat_member"]["user"]["id"] = uid
+            if uid == 3:
+                cm["invite_link"] = {"invite_link":"sample"}
+            for _ in range(2):
+                bot.membership_update(self.db, cm)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM users").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM membership_events").fetchone()[0], 0)
+        for period, count in (("день",2), ("неделя",3)):
+            with patch.object(bot,"ADMIN_IDS",{99}), patch.object(bot.time,"time",return_value=now), patch.object(bot,"send") as send:
+                bot.on_stats(self.db,{"from":{"id":99},"chat":{"id":99},"text":"/stats "+period})
+            out = send.call_args.args[1]
+            self.assertIn(f"Вступили: {count} · вышли: 1", out)
+            self.assertIn(f"Прирост: +{count-1}", out)
+            self.assertIn("Впервые запустили бота: 0", out)
+            self.assertIn("Вступили из новых пользователей бота: 0", out)
+
+    def test_channel_stats_rejoin_and_mixed_sources(self):
+        now = 1_800_000_000
+        for uid, ts, old, new in [(1,now-5,"left","member"),(1,now-4,"member","left"),
+                                  (1,now-3,"left","member"),(2,now-2,"left","member")]:
+            cm = self.cm(old, new, ts)
+            cm["new_chat_member"]["user"]["id"] = uid
+            bot.membership_update(self.db, cm)
+        with patch.object(bot,"ADMIN_IDS",{99}), patch.object(bot.time,"time",return_value=now), patch.object(bot,"send") as send:
+            bot.on_stats(self.db,{"from":{"id":99},"chat":{"id":99},"text":"/stats день"})
+        out = send.call_args.args[1]
+        self.assertIn("Вступили: 3 · вышли: 1", out)
+        self.assertIn("Прирост: +2", out)
+        self.assertIn("Впервые запустили бота: 0", out)
+
     def test_stats_daily_weekly_filters(self):
         now = 1_800_000_000
         today, _, _ = bot.stats_period("/stats день", now)
@@ -216,7 +252,7 @@ class MembershipTest(unittest.TestCase):
             with patch.object(bot,"ADMIN_IDS",{99}), patch.object(bot.time,"time",return_value=now), patch.object(bot,"send") as send:
                 bot.on_stats(self.db,{"from":{"id":99},"chat":{"id":99},"text":cmd})
             out=send.call_args.args[1]
-            self.assertIn(f"Пришли: {count}",out)
+            self.assertIn(f"Впервые запустили бота: {count}",out)
             self.assertIn(f"результат {count}",out)
             for src in present:
                 self.assertIn(src,out)

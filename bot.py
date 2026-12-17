@@ -226,6 +226,11 @@ def db_connect(path=None):
     con.executescript(PO.SCHEMA)
     con.executescript(IV.SCHEMA)
     con.executescript(MB.SCHEMA)
+    # Keep channel-only events out of referral and reminder eligibility queries.
+    con.execute("""CREATE TABLE IF NOT EXISTS channel_only_events(
+        ts INTEGER, user_id INTEGER, member INTEGER, PRIMARY KEY(ts,user_id,member))""")
+    con.execute("INSERT OR IGNORE INTO state(key,value) VALUES('channel_stats_since',?)",
+                (str(int(time.time())),))
     con.executescript(DL.SCHEMA)
     MB.migrate(con)
     DL.recover(con)
@@ -452,10 +457,15 @@ def membership_update(con, cm):
     new = cm.get("new_chat_member", {})
     user = new.get("user", {})
     uid = user.get("id")
-    if not uid or user.get("is_bot") or not get_user(con, uid):
+    if not uid or user.get("is_bot"):
         return
     old, state = MB.status(cm.get("old_chat_member", {})), MB.status(new)
     if old is None or state is None or old == state:
+        return
+    if not get_user(con, uid):
+        con.execute("INSERT OR IGNORE INTO channel_only_events VALUES(?,?,?)",
+                    (cm.get("date") or int(time.time()), uid, int(state)))
+        con.commit()
         return
     if MB.observe(con, uid, state, cm.get("date"), previous=old):
         YM.on_subscribed(con, uid)
@@ -745,18 +755,29 @@ def on_stats(con, msg):
     fresh = now - 14 * 86400
     live = [r for r in by_src if full or (r["last"] or 0) >= fresh]
     dead = [r for r in by_src if r not in live]
-    lines = [f"📊 <b>Статистика бота — {title}</b>",
-             f"Пришли: {total}" + (f" · за 7 дней: {q('SELECT COUNT(*) FROM users WHERE first_seen>=?', now-7*86400)[0][0]}" if not since else ""),
-             "", "<b>👥 Подписки</b>",
-             f"Вступили{' из пришедших' if since else ''}: {joined} · конверсия: {pct(joined,total)}",
+    lines = [f"📊 <b>Статистика — {title}</b>"]
+    if since:
+        # Count transitions (join, leave, rejoin nets +1). Deduplicate replays
+        # even if a channel-only user started the bot between deliveries.
+        entered, exited = q("""SELECT COUNT(CASE WHEN member=1 THEN 1 END),
+            COUNT(CASE WHEN member=0 THEN 1 END)
+            FROM (SELECT user_id, ts, member FROM membership_events WHERE ts>=?
+                  UNION SELECT user_id, ts, member FROM channel_only_events WHERE ts>=?)""",
+            since, since)[0]
+        delta = entered - exited
+        lines += ["", "<b>📢 Канал</b>", f"Вступили: {entered} · вышли: {exited}",
+                  f"Прирост: {delta:+d}" if delta else "Прирост: 0"]
+        start = int(q("SELECT value FROM state WHERE key='channel_stats_since'")[0][0])
+        if since < start:
+            stamp = time.strftime("%d.%m %H:%M", time.gmtime(start + 3 * 3600))
+            lines.append(f"До {stamp} МСК данные по каналу неполные.")
+    lines += ["", "<b>🤖 Бот</b>",
+             f"Впервые запустили бота: {total}" + (f" · за 7 дней: {q('SELECT COUNT(*) FROM users WHERE first_seen>=?', now-7*86400)[0][0]}" if not since else ""),
+             "<b>Подписки пользователей бота</b>",
+             f"Вступили{' из новых пользователей бота' if since else ''}: {joined} · конверсия: {pct(joined,total)}",
              f"Всего учтено подписок: {subs}",
              f"Уже были в канале: {sums('already')}",
-             f"Сейчас в канале: {sums('current')} · отписались: {sums('departed')} · не проверены: {sums('unknown')}"]
-    if since:
-        changes = q("""SELECT COUNT(DISTINCT CASE WHEN member=1 THEN user_id END),
-            COUNT(DISTINCT CASE WHEN member=0 THEN user_id END)
-            FROM membership_events WHERE ts>=?""", since)[0]
-        lines.insert(4, f"За период: вступили {changes[0]} · вышли {changes[1]}")
+             f"В канале сейчас (из пользователей бота): {sums('current')} · отписались: {sums('departed')} · не проверены: {sums('unknown')}"]
     for d in (3, 7):
         k, n, uncertain = MB.retention(con, d, now=now, since=since)
         lines.append(f"Остались через {d} дн.: {pct(k,n)}" + (f" ({k}/{n})" if n else "") + (f" · не проверены {uncertain}" if uncertain else ""))

@@ -24,6 +24,48 @@ class Flow(unittest.TestCase):
         iv.start_immediate(self.db)
         self.add(1)
 
+    def test_legacy_preview_filter_and_once(self):
+        for uid in range(2, 8):
+            self.add(uid,-3600)
+        iv._ann_mark(self.db,2,"sent")
+        iv._ann_mark(self.db,3,"sending")
+        bot.event(self.db,4,"invite_open")
+        bot.set_pending_blocked(self.db,5,True)
+        self.assertEqual(iv.legacy_ids(self.db),[6,7])
+        iv.legacy_admin(self.db,99,99,[])
+        self.assertIsNone(iv._st_get(self.db,iv.LEGACY_KEY))
+        iv.legacy_admin(self.db,99,99,["запуск"])
+        bot.event(self.db,6,"invite_ann_no")
+        self.send.reset_mock()
+        self.clock.return_value.tm_hour = 21
+        iv.legacy_tick(self.db)
+        self.assertFalse(self.send.called)
+        self.clock.return_value.tm_hour = 14
+        for _ in range(3):
+            iv.legacy_tick(self.db)
+        self.assertEqual(self.send.call_count,1)
+        self.assertEqual(self.send.call_args.args[0],7)
+        iv.legacy_admin(self.db,99,99,["запуск"])
+        self.assertEqual(iv._st_get(self.db,iv.LEGACY_KEY),"")
+
+    def test_legacy_cap_and_stop(self):
+        for uid in range(2,26):
+            self.add(uid,-3600)
+        iv.legacy_admin(self.db,99,99,["запуск"])
+        self.assertEqual(len(iv._st_get(self.db,iv.LEGACY_KEY).split()),20)
+        iv.legacy_admin(self.db,99,99,["стоп"])
+        self.assertEqual(iv._st_get(self.db,iv.LEGACY_KEY),"")
+
+    def test_mail_click_invalid_then_valid(self):
+        bot.RM.init(bot)
+        st={"done":True,"prof":"cook","place":"any","exp":"none","salary":0,"schedule":"any"}
+        with patch.object(bot,"podbor_allowed",return_value=True), patch.object(bot,"pb_show"):
+            for state in [{},st]:
+                bot.pb_set(self.db,1,state)
+                bot.on_callback(self.db,{"id":"test","from":{"id":1},"data":"sb:on","message":{"message_id":7,"chat":{"id":1}}})
+        for name, count in (("mail_click",2),("mail_stale",1),("sub_on",1),("sub_ready",1)):
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE type=?",(name,)).fetchone()[0],count,name)
+
     def add(self, uid, delta=0, baseline=False):
         first = self.t + delta
         self.db.execute("INSERT INTO users(id, first_seen, last_seen) VALUES(?,?,?)", (uid,first,first))

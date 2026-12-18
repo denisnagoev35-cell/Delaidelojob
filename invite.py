@@ -808,6 +808,72 @@ def _ann_mark(con, uid, status):
     con.commit()
 
 
+def legacy_ids(con):
+    """Existing subscribers from before the immediate announcement rollout."""
+    cutoff = int(_st_get(con, "iv:v2") or 0)
+    rows = con.execute("""
+        SELECT u.id FROM users u
+        LEFT JOIN membership m ON m.user_id=u.id
+        LEFT JOIN remind r ON r.user_id=u.id
+        WHERE u.id>0 AND u.first_seen<? AND COALESCE(m.current,u.member,u.subscribed)=1
+          AND COALESCE(m.joined_at,u.sub_at,0)<?
+          AND COALESCE(r.status,'') NOT IN ('optout','blocked')
+          AND NOT EXISTS (SELECT 1 FROM inv_ann WHERE user_id=u.id)
+          AND NOT EXISTS (SELECT 1 FROM inv_links WHERE owner=u.id)
+          AND NOT EXISTS (SELECT 1 FROM inv_ban WHERE user_id=u.id)
+          AND NOT EXISTS (SELECT 1 FROM sub_queue WHERE user_id=u.id)
+          AND NOT EXISTS (SELECT 1 FROM state WHERE key='pending_blocked:'||u.id)
+          AND NOT EXISTS (SELECT 1 FROM events WHERE user_id=u.id AND
+              (type GLOB 'invite_*' OR (type='start' AND data GLOB 'ivpost_*')))
+        ORDER BY u.id""", (cutoff, cutoff))
+    return [r["id"] for r in rows if r["id"] not in B.ADMIN_IDS]
+
+
+LEGACY_KEY = "iv:legacy20"
+
+
+def legacy_admin(con, chat, uid, args):
+    if uid not in B.ADMIN_IDS or chat != uid or MODE != "on":
+        return
+    value = _st_get(con, LEGACY_KEY)
+    if value is not None:
+        pending = value.split()
+        if args == ["стоп"] and pending:
+            _st_set(con, LEGACY_KEY, "")
+            pending = []
+        sent = con.execute("SELECT COUNT(*) FROM events WHERE type='legacy20_sent'").fetchone()[0]
+        B.send(chat, f"Тест уже создан. Отправлено: {sent}. В очереди: {len(pending)}.")
+        return
+    ids = legacy_ids(con)
+    if args != ["запуск"] or not ids or month_closed(con):
+        B.send(chat, f"Предварительно подходят: {len(ids)}. До 20 человек, 12–20 МСК. "
+               "Перед отправкой проверю подписку. Просмотр текста: /priglas_anons. "
+               "Запуск: /priglas_starye запуск. Отмена очереди: /priglas_starye стоп.")
+        return
+    import random
+    batch = random.sample(ids, min(len(ids), 20))
+    _st_set(con, LEGACY_KEY, " ".join(map(str, batch)))
+    B.send(chat, f"Разовый тест запланирован. В очереди: {len(batch)}. /priglas_starye стоп")
+
+
+def legacy_tick(con):
+    pending = (_st_get(con, LEGACY_KEY) or "").split()
+    if not pending or MODE != "on" or not WINDOW_MSK[0] <= B.msk_now().tm_hour < WINDOW_MSK[1] or month_closed(con):
+        return
+    uid = int(pending[0])
+    # Consume before network I/O. Never repeat an uncertain delivery.
+    _st_set(con, LEGACY_KEY, " ".join(pending[1:]))
+    if uid not in legacy_ids(con) or B.member(con, uid, 0) is not True:
+        return
+    B.event(con, uid, "legacy20_selected")
+    try:
+        send_ann(con, uid)
+    except B.TgError:
+        _ann_mark(con, uid, "error")
+        return
+    B.event(con, uid, "legacy20_sent")
+
+
 def start_immediate(con):
     global _con
     _con = con
@@ -890,6 +956,7 @@ def tick(con):
             start_payouts(con)
             _st_set(con, "iv:paid_week", week)
     ann_tick(con)
+    legacy_tick(con)
 
 
 # ---------- админ ----------
@@ -899,7 +966,7 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "/priglas_digest ID — прислать себе дайджест с кнопкой участия\n"
               "/priglas — экран человека: условия, ссылка, счётчики\n"
               "/priglas_anons — прислать себе анонс кнопки\n"
-              "/priglas_starye [N] — рассылка старым подписчикам отключена\n"
+              "/priglas_starye — проверка аудитории и разовый тест до 20 человек\n"
               "/priglas_demo — добавить себе 4 проверенных и 1 свежего «демо-вступившего»\n"
               "/priglas_vyplata — запустить выплату сейчас (себе, без понедельника и минимума)\n"
               "/priglas_sbros — убрать демо-данные\n"
@@ -959,7 +1026,7 @@ def on_admin(con, chat, uid, cmd, args):
     elif cmd == "/priglas_anons":
         B.send(chat, announcement(), ann_kb())
     elif cmd == "/priglas_starye":
-        B.send(chat, "Рассылка старым подписчикам отключена.")
+        legacy_admin(con, chat, uid, args)
 
     elif cmd == "/priglas_demo":
         ln = get_link(con, uid)

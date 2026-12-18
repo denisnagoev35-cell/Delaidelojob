@@ -55,6 +55,23 @@ def from_post(h):
     """Поля для обложки из HTML поста."""
     f = _from_post(h)
     f = {k: ([_clean(c) for c in v if _clean(c)] if isinstance(v, list) else _clean(v)) for k, v in f.items()}
+    # Читаем именно шапку, а не названия блоков в подробностях.
+    heads = []
+    for line in h.split("<blockquote", 1)[0].splitlines():
+        plain = html.unescape(re.sub(r"<[^>]+>", "", line)).strip()
+        if plain.startswith(("📍", "⭐", "⏰", "📩")):
+            break
+        if not plain or plain.startswith("#"):
+            continue
+        if not (line.strip().startswith(("<b>", "<strong>")) or
+                plain.startswith(("💨", "🍸", "☕", "🍽", "👨", "🛎", "🧹", "🛵", "💼"))):
+            continue
+        role, _, wage = plain.partition(" — ")
+        role = _clean(re.sub(r"^\W+", "", role))
+        if role:
+            heads.append((role, _clean(wage)))
+    if len(heads) > 1:
+        f.update(roles=heads[:4], title="", big="", sub="")
     return f
 
 
@@ -188,8 +205,19 @@ def render(photo_bytes, f):
         t, ft = fit_text(d, f["place"], 700, 30, W - 2 * L, 22)
         d.text((L, y), t, font=ft, fill=T2, anchor="ls")
         y -= 50
-    t, ft = fit_text(d, f["title"].upper(), 900, 58, W - 2 * L, 36)
-    d.text((L, y), t, font=ft, fill=TX, anchor="ls")
+    if f.get("roles"):
+        size = 48 if len(f["roles"]) <= 2 else 40
+        for role, pay in reversed(f["roles"]):
+            if pay:
+                t, ft = fit_text(d, pay, 800, size, W - 2 * L, 24)
+                d.text((L, y), t, font=ft, fill=Y, anchor="ls")
+                y -= size + 12
+            t, ft = fit_text(d, role.upper(), 900, size, W - 2 * L, 24)
+            d.text((L, y), t, font=ft, fill=TX, anchor="ls")
+            y -= size + 36
+    else:
+        t, ft = fit_text(d, f["title"].upper(), 900, 58, W - 2 * L, 36)
+        d.text((L, y), t, font=ft, fill=TX, anchor="ls")
     out = io.BytesIO()
     im.convert("RGB").save(out, "JPEG", quality=90)
     return out.getvalue()

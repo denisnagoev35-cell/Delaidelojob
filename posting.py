@@ -242,37 +242,58 @@ PROF_EMOJI = {"kalyan": "💨", "bar": "🍸", "barista": "☕", "waiter": "🍽
               "staff": "🧹", "courier": "🛵"}
 
 
+class RewriteError(Exception):
+    """Без текста вакансии или служебных данных в сообщении."""
+
+
 def _gpt(messages, max_tokens="1200", temperature=0.3):
     if not (PB.YC_KEY and PB.YC_FOLDER):
-        return None
+        raise RewriteError("Не настроен доступ к YandexGPT")
     body = {"modelUri": f"gpt://{PB.YC_FOLDER}/{MODEL}",
             "completionOptions": {"stream": False, "temperature": temperature, "maxTokens": max_tokens},
             "messages": messages}
+    c = None
     try:
-        import http.client
         c = http.client.HTTPSConnection("llm.api.cloud.yandex.net", timeout=40)
         c.request("POST", "/foundationModels/v1/completion", body=json.dumps(body).encode(),
                   headers={"Content-Type": "application/json", "Authorization": f"Api-Key {PB.YC_KEY}",
                            "x-folder-id": PB.YC_FOLDER})
         r = c.getresponse()
         raw = r.read().decode()
-        c.close()
         if r.status != 200:
-            log.warning("YandexGPT (пост) %s: %s", r.status, raw[:300])
-            return None
-        return json.loads(raw)["result"]["alternatives"][0]["message"]["text"]
-    except Exception as e:
-        log.warning("YandexGPT (пост) failed: %s", e)
-        return None
+            reason = {401: "Ошибка авторизации", 403: "Нет доступа", 429: "Лимит запросов"}.get(r.status, "Ошибка запроса")
+            raise RewriteError(f"{reason} YandexGPT (HTTP {r.status})")
+        alt = json.loads(raw)["result"]["alternatives"][0]
+        if "FILTER" in str(alt.get("status", "")):
+            raise RewriteError("YandexGPT отклонил запрос")
+        return alt["message"]["text"]
+    except RewriteError:
+        raise
+    except TimeoutError as exc:
+        raise RewriteError("Истекло время ожидания YandexGPT") from exc
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        raise RewriteError("Не удалось разобрать ответ YandexGPT") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise RewriteError("Ошибка связи с YandexGPT") from exc
+    finally:
+        if c is not None:
+            c.close()
 
 
 def gpt_rewrite(text):
-    """Вакансия → поля (dict) или None."""
+    """Вакансия → поля или RewriteError."""
     out = _gpt([{"role": "system", "text": GPT_SYSTEM},
                 {"role": "user", "text": PHONE_RE.sub("[контакт]", PB.strip_contacts(text))[:3500]}])
-    g = PB.extract_json(out) if out else None
-    if not g or not isinstance(g.get("positions"), list) or not g["positions"]:
-        return None
+    if not isinstance(out, str) or not out.strip():
+        raise RewriteError("Пустой ответ YandexGPT")
+    if re.match(r"(?i)^\s*(?:извините[,! ]+)?я не могу (?:обсуждать|ответить|помочь)", out):
+        raise RewriteError("YandexGPT отказался переписывать вакансию")
+    g = PB.extract_json(out)
+    if not isinstance(g, dict):
+        raise RewriteError("YandexGPT вернул текст вместо данных вакансии")
+    if not isinstance(g.get("positions"), list) or not g["positions"] or not all(
+            isinstance(item, dict) and _s(item.get("title")) for item in g["positions"]):
+        raise RewriteError("YandexGPT не указал должности")
     return g
 
 
@@ -613,7 +634,7 @@ def _list(v, n, limit):
         if len(x) > limit or x != y:   # склеенный список или «обязанности: а, б» — режем по запятым (не в числах)
             parts = [p.strip() for p in re.split(r"[;,](?!\d)\s+", x) if p.strip()]
         out += [_cut(_cap(p), limit) for p in parts]
-    return out[:n]
+    return list(dict.fromkeys(out))[:n]
 
 
 UNIT_RE = re.compile(r"смен|выход|\bчас(?:а|ов|ы)?\b|/\s*ч\b|\bмес(?:яц\w*|\.|\b)|в\s+день|за\s+день|/\s*день|недел|сутк|итого|в\s+среднем", re.I)
@@ -649,6 +670,33 @@ def _key_first(v, rx):
     """Важные пункты — вперёд (порядок внутри групп сохраняем), чтобы при обрезке списка они остались."""
     v = v if isinstance(v, list) else []
     return [x for x in v if isinstance(x, str) and rx.search(x)] + [x for x in v if not (isinstance(x, str) and rx.search(x))]
+
+
+def _group_blocks(blocks):
+    """Равные строки группируем только по точному набору должностей."""
+    owners = {}
+    labels = []
+    for i, block in enumerate(blocks):
+        label, _, schedule = block[0].partition("</b>")
+        labels.append(label[3:])
+        for line in [schedule.removeprefix(" · ")] + block[1:]:
+            if not line:
+                continue
+            for item in (["👤 " + html.escape(x) for x in line[1:] if x] if isinstance(line, list) else [line]):
+                owners.setdefault(item, set()).add(i)
+    groups = {}
+    for item, ids in owners.items():
+        groups.setdefault(tuple(sorted(ids)), []).append(item)
+    result = []
+    for ids in sorted(groups, key=lambda ids: (-len(ids), ids)):
+        title = "Для всех" if len(ids) == len(blocks) else " / ".join(labels[i] for i in ids)
+        lines = groups[ids]
+        req = [x[2:] for x in lines if x.startswith("👤 ")]
+        parts = [x for x in lines if not x.startswith("👤 ")]
+        if req:
+            parts.append("👤 " + _cap(", ".join(req)))
+        result.append([f"<b>{title}</b>"] + parts)
+    return result
 
 
 def render(g, tags, conts, cut=0):
@@ -693,7 +741,11 @@ def render(g, tags, conts, cut=0):
         if EMPTY_RE.search(sch):
             sch = ""
         det = [x for x in _list(p.get("details"), 10 if len(pos) == 1 else 6, 90)
-               if not _dup(x, sch) and not _same(x, hl)                     # фишка уже над спойлером
+               if x.casefold() not in g.get("_ambiguous", ())
+               and not re.fullmatch(r"условия не повторяем|требования ресторана", x, re.I)
+               and not (x.lower().startswith("обязанности ") and
+                        x[12:].lower() == re.sub(r"^повар\b", "повара", _s(p.get("title")).lower()))
+               and not _dup(x, sch) and not _same(x, hl)                     # фишка уже над спойлером
                and not (_times(x) and _times(x) <= _times(sch))            # «Смена с 11:30 до 23:00» = график
                and not (sch and re.match(r"график\b", x, re.I))]            # «График договорной» — уже в строке графика
         req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:]
@@ -732,6 +784,8 @@ def render(g, tags, conts, cut=0):
         else:
             dropped_p.add(x)
     perks = [x for k, x in enumerate(perks) if k not in dropped_p]
+    if len(blocks) > 1:
+        blocks = _group_blocks(blocks)
     for b in blocks:
         for li, x in enumerate(b):
             if isinstance(x, list):
@@ -1308,12 +1362,18 @@ def bad_numbers(d):
     src = _nums(d.get("src", "")) | {n * 1000 for n in _nums(d.get("src", "")) if n < 1000} | \
         {int(round(float(x.replace(",", ".")) * 1000)) for x in
          re.findall(r"(\d+(?:[.,]\d)?)\s*(?:к|k|тыс)\b", d.get("src", ""), re.I)}   # «5 к смена» = 5 000
+    for left, right in re.findall(r"(?<![\d.,])(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*(?:к|k|тыс)\b", d.get("src", ""), re.I):
+        src.update((int(left) * 1000, int(right) * 1000))
     return sorted(n for n in _nums(head) - src if not re.search(rf"#\w*{n}", head))
 
 
 def critical(d, con=None):
     """То, что нельзя публиковать одним нажатием: выдуманная ставка и повтор. Перед публикацией — подтверждение."""
     out = []
+    if d.get("by") == "gpt" and d.get("shared_pay_check"):
+        out.append("у должностей с разными ставками повторяется условие оплаты. Сверь с исходником")
+    if d.get("by") == "raw" and d.get("local_summary"):
+        out.append("автоматическая выжимка может пропустить условия. Сверь с исходником")
     bad = bad_numbers(d) if d.get("by") == "gpt" else []
     if bad:
         out.append("ставка в заголовке: " + ", ".join(f"{n:,}".replace(",", " ") for n in bad)
@@ -1392,8 +1452,13 @@ def preview(con, uid, chat):
     d = _get(con, uid)
     text = d.get("text", "")
     notes = checks(d, con) if d.get("kind") != "index" else []
+    if d.get("by") == "gpt" and d.get("shared_pay_check"):
+        notes.append("⚠️ При разных ставках модель повторила условия оплаты. Не включил их в пост: "
+                     + html.escape("; ".join(d["shared_pay_check"])) + ". Сверь с исходником и дополни через «✏️ Исправить».")
     if d.get("by") == "raw":
-        notes.append("⚠️ Нейросеть не ответила — текст только очищен. «🔁 Переписать ещё» или «✏️ Исправить».")
+        why = html.escape(d.get("rewrite_error") or "Нет структурированного ответа YandexGPT")
+        mode = "Собрал краткий черновик по исходнику. Проверь условия" if d.get("local_summary") else "Сохранил очищенный исходник"
+        notes.append(f"⚠️ {why}. {mode}. «🔁 Переписать ещё» или «✏️ Исправить».")
     if plain_len(text) > _limit(con, d):
         notes.append(f"⚠️ {plain_len(text)} знаков, лимит {_limit(con, d)}"
                      + (" для поста с обложкой" if _cover_file(con, d) else "") + " — сократи («✏️ Исправить»).")
@@ -1671,6 +1736,52 @@ def lift_fields(g):
     return g
 
 
+def _local_summary(base, tags, contacts_found):
+    """Консервативная выжимка. Не угадываем должность по тегу или сумму по цифрам."""
+    roles = {"кальянного мастера": "💨 Кальянный мастер",
+             "официанта": "🍽 Официант", "бармена": "🍸 Бармен", "бариста": "☕ Бариста",
+             "повара": "👨‍🍳 Повар", "хостес": "🛎 Хостес", "кальянщика": "💨 Кальянщик"}
+    lines = [re.sub(r"^[^\w]+", "", s).strip() for s in tidy(base).splitlines() if s.strip()]
+    if not lines or len(tags) > 1 or DISCR_RE.search(base):
+        return
+    first = lines[0].lower()
+    found = [k for k in roles if re.search(r"\b"+k+r"\b", first)]
+    if len(found) != 1 or re.search(r"\b(?:и|или)\b|[,/]", first):
+        return
+    wages = [s for s in lines if re.search(r"\d\s*(?:₽|руб|р\b|[кk]\b)", s, re.I)]
+    if len(wages) != 1 or len(wages[0]) > 90 or not re.match(
+            r"(?i)^(?:фикс[а]?|ставка|оклад|оплата|з/п|зарплата)\s*[:–—-]?\s*(?:от\s*)?\d", wages[0]):
+        return
+    title = roles[found[0]]
+    venue = re.search("«[^»]+»", lines[0])
+    address = next((s for s in lines if re.search(r"(?i)\b(?:ул\.|улица\b|просп\.|м\. |метро |адрес\b)", s)), "")
+    details = []
+    for line in lines[1:]:
+        if line in (address, wages[0]) or not line:
+            continue
+        if re.search(r"(?i)отклик|резюме", line):
+            continue
+        match = re.search(r"(?i)\((опыт [^()]+)\)", line)
+        if match:
+            line = _cap(match[1])
+        if re.search(r"(?i)выплат|график|смен[ыа]:|опыт|питани|чаев|чай\b|%|резюме|совмещ|штраф|удержан|стажиров|документ", line):
+            details.append(line.rstrip(";,"))
+    if not details:
+        return
+    e = html.escape
+    where = " · ".join(filter(None, [venue[0] if venue else "", address]))
+    head = ([" ".join(tags), ""] if tags else []) + [f"<b>{title} — {e(wages[0])}</b>"]
+    if where:
+        head.append("📍 " + e(where))
+    head += ["", "<blockquote expandable>" + "\n".join("• " + e(x) for x in dict.fromkeys(details)) + "</blockquote>"]
+    if contacts_found:
+        note = next((s for s in lines if re.search(r"(?i)резюме|фото", s) and "отклик" in s.lower()), "")
+        note = re.sub(r"(?i)^отклик[^:]*:\s*[-—–]?\s*", "", note).strip(" .")
+        head += ["", "📩 <b>Отклик:</b> " + e(", ".join(contacts_found)) + (f" ({e(note)})" if note else "")]
+    result = "\n".join(head + ["", e(FOOTER)])
+    return result if plain_len(result) <= CAPTION_MAX - 24 else None
+
+
 def assemble(d, g):
     """Сырой ответ нейросети (или None) + исходник → пост в d["text"]. Без сети и базы: так же пересобираются
     образцы (/obrazcy) при проверке правок."""
@@ -1686,6 +1797,8 @@ def assemble(d, g):
         d["citizen_cut"] = drop_citizen(g)
         g = add_metro(g, base)
         d["no_place"] = not _s(g.get("place"))
+    d.pop("local_summary", None)
+    d.pop("shared_pay_check", None)
     d["by"] = "gpt" if g else "raw"
     if g:   # с запасом под обложку (1024): лишние подробности срезаются с конца
         titles = "\n".join(_s(p.get("title")) for p in g.get("positions", []) if isinstance(p, dict))
@@ -1693,9 +1806,24 @@ def assemble(d, g):
         # #пкм/#универсал из исходника добавляем, только если такая должность есть
         own = title_tags(titles)
         d["tags"] = own or d["tags"]
+        pay_details = {}
+        for role in g["positions"]:
+            if not isinstance(role, dict):
+                continue
+            for x in _list(role.get("details"), 10, 90):
+                if (re.search(r"₽|%|\bставк", x, re.I)
+                        and not re.search(r"такси|проезд|питани|скидк|компенсаци", x, re.I)):
+                    pay_details.setdefault(x.casefold(), set()).add(_s(role.get("pay")))
+        ambiguous = [x for x, values in pay_details.items() if len(values) > 1]
+        if ambiguous:
+            d["shared_pay_check"] = ambiguous
+            g["_ambiguous"] = ambiguous
         d["text"] = render_fit(g, d["tags"], d["contacts"], CAPTION_MAX - 24)
     else:   # без нейросети — очищенный исходник без контактов (они уйдут строкой «Отклик»)
-        d["text"] = build(tidy(PB.CONTACT_RE.sub("", base)), d["tags"], d["contacts"])
+        short = _local_summary(base, d["tags"], d["contacts"]) if d.get("rewrite_error") else None
+        if short:
+            d["local_summary"] = True
+        d["text"] = short or build(tidy(PB.CONTACT_RE.sub("", base)), d["tags"], d["contacts"])
     return d
 
 
@@ -1703,7 +1831,13 @@ def _rewrite(con, uid, d):
     skip = [d.get("src_user"), B.channel_username() or ""]
     tags0 = list(d.get("tags0") or d.get("tags") or [])
     d["tags0"] = tags0
-    g = gpt_rewrite(clean(d["src"], skip))
+    d.pop("rewrite_error", None)
+    try:
+        g = gpt_rewrite(clean(d["src"], skip))
+    except RewriteError as exc:
+        log.warning("YandexGPT (пост) %s", exc)
+        d["rewrite_error"] = str(exc)
+        g = None
     raw = json.loads(json.dumps(g, ensure_ascii=False)) if g else None   # копия до правок кода
     d["tags"] = list(tags0)
     assemble(d, g)

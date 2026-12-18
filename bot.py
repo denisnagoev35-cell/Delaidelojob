@@ -793,7 +793,7 @@ def on_stats(con, msg):
                            ("result","результат"),("salary_open","открыть"),("need_sub","нужна подписка"),("full","полный разбор")], since),
               "", "<b>🔎 Воронка подбора вакансий</b>",
               funnel(con, [("pb_start","старт"),("pb_p","профессия"),("pb_w","место"),("pb_e","опыт"),
-                           ("pb_s","ставка"),("pb_g","график"),("podbor","подборка"),("sub_on","запрос рассылки"),("sub_ready","рассылка включена")], since),
+                           ("pb_s","ставка"),("pb_g","график"),("podbor","подборка"),("mail_click","нажали 🔔"),("sub_on","запрос рассылки"),("sub_ready","рассылка включена")], since),
               "", "<b>📝 Воронка анкет</b>", anketa_funnel(con, since)]
     lines += ["", "<b>Профессии</b>:"]
     by_prof = q("SELECT profession, COUNT(*) c FROM users WHERE profession IS NOT NULL AND first_seen>=? "
@@ -828,6 +828,8 @@ def on_callback(con, cq):
     touch_user(con, uid)
     if new_user:
         member(con, uid, 0, initial=True)
+    if data in ("sb:on", "rm:mail"):
+        event(con, uid, "mail_click", data)
     RM.record_action(con, uid, data)
     if data.startswith("f:") and data[2:] in T.PROFESSIONS:
         con.execute("DELETE FROM state WHERE key IN (?,?)", (f"rm_pending:{uid}",f"full_sending:{uid}"))
@@ -1502,7 +1504,11 @@ def sub_kb():
 
 def sub_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
-    if data == "sb:on" and st.get("done") and not st.get("step") and st.get("prof") in T.PROFESSIONS and st["prof"] != "courier":
+    if data == "sb:on":
+        if not (st.get("done") and not st.get("step") and st.get("prof") in T.PROFESSIONS and st["prof"] != "courier"):
+            event(con, uid, "mail_stale")
+            send(chat_id, "Открой актуальную подборку, чтобы включить рассылку.", kb([[PODBOR_BTN]]))
+            return
         q = pb_query(st)
         previous = con.execute("SELECT query, active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
         same = bool(previous and previous["active"] and json.loads(previous["query"]) == q)

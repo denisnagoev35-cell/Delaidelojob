@@ -613,8 +613,8 @@ def result_text(prof_key, region_key, exp_key, con=None, uid=None):
                            range=html.escape(rng), source=html.escape(source), exp_note=note)
     if RC.button(sys.modules[__name__], uid, prof_key, region_key, exp_key):
         text = text.removesuffix(" — открыт для подписчиков канала.").rstrip(".")
-        text += (".\n\n📊 Мне недоплачивают? — узнай, сколько предлагают за такую же работу в Москве."
-                 "\n\n🔒 Обе функции доступны подписчикам канала.")
+        text += (".\n\n⚖️ Мне недоплачивают? — узнай, сколько предлагают за такую же работу в Москве."
+                 "\n\n⭐ Обе функции доступны подписчикам канала.")
     return text
 
 

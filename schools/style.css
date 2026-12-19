@@ -106,3 +106,13 @@ footer .wrap{gap:18px;flex-wrap:wrap;border-top:1px solid #373737;padding:30px 0
  .benefits .symbol{position:absolute;left:0;top:0}
  .benefits h3{margin-top:0}
 }
+.invitations{display:grid;grid-template-columns:1fr 1.15fr;align-items:start;gap:6%;padding:clamp(24px,4vw,54px);margin-bottom:clamp(42px,5vw,76px);border-radius:26px;background:#191919;color:white;border:1px solid #393939}
+.invitations h2{margin-top:20px;font-size:clamp(29px,3vw,42px);line-height:1.13}
+.invitations p{color:#e1e1e1;font-size:16px;text-wrap:pretty}
+.invitations p+p{margin-top:16px}
+.invitations .bound{border-left:3px solid var(--gold);padding-left:16px;font-weight:650;color:white}
+@media(max-width:760px){
+ .invitations{grid-template-columns:1fr;gap:22px;border-radius:20px}
+ .invitations p{font-size:15px}
+ .invitations h2{overflow-wrap:anywhere}
+}

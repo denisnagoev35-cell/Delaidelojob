@@ -524,7 +524,9 @@ def anketa_menu_btn(con, uid):
 
 
 def home_kb(con, uid):
-    rows = [[PODBOR_BTN]] if podbor_allowed(uid) else []
+    rows = RC.menu(sys.modules[__name__], con, uid)
+    if podbor_allowed(uid):
+        rows.append([PODBOR_BTN])
     rows.append([("💰 Узнать свою зарплату", "salary:start")])
     anketa = anketa_menu_btn(con, uid)
     if anketa:
@@ -537,7 +539,7 @@ def home_kb(con, uid):
 
 def professions_kb(uid=None, con=None, back=False):
     keys = list(T.PROFESSIONS)
-    rows = []
+    rows = RC.menu(sys.modules[__name__], con, uid)
     for i in range(0, len(keys), 2):
         rows.append([(f"{T.PROFESSIONS[k]['emoji']} {T.PROFESSIONS[k]['name']}", f"p:{k}")
                      for k in keys[i:i + 2]])
@@ -601,8 +603,13 @@ def result_text(prof_key, region_key, exp_key, con=None, uid=None):
             live = None
         if live:
             rng, source = live
-    return T.RESULT.format(emoji=p["emoji"], name=p["name"], region=T.REGIONS[region_key],
+    text = T.RESULT.format(emoji=p["emoji"], name=p["name"], region=T.REGIONS[region_key],
                            range=html.escape(rng), source=html.escape(source), exp_note=note)
+    if RC.button(sys.modules[__name__], uid, prof_key, region_key, exp_key):
+        text = text.removesuffix(" — открыт для подписчиков канала.").rstrip(".")
+        text += (".\n\n📊 Мне недоплачивают? — узнай, сколько предлагают за такую же работу в Москве."
+                 "\n\n🔒 Обе функции доступны подписчикам канала.")
+    return text
 
 
 def full_text(con, prof_key):

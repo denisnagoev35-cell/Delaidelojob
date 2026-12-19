@@ -78,11 +78,11 @@ def offer_hours(row):
 
 
 def snapshot(con, issue=None):
-    """Same dates, rates and deduplication as /zp. Never mix periods or currencies."""
+    """Freeze the shortest adequate window per Moscow profession and pay unit."""
     groups = {}
     stamp = int(time.time())
     for prof in ZP.EXTRA:
-        for row in ZP.rows(con, prof, days=ZP.DAYS if issue else None):
+        for row in ZP.rows(con, prof, days=None):
             r = PB.for_query(row, {"prof": prof})
             if PB.row_profs(r) != [prof] or dict(r).get("salary_conflict"):
                 continue
@@ -99,13 +99,27 @@ def snapshot(con, issue=None):
             terms = dict(r)
             terms["text"] = terms.get("offer_text", terms["text"])
             entry = int(ZP.is_entry(terms))
-            hours = offer_hours(r) if unit == "shift" else None
+            hours = offer_hours(r) if unit in ("shift", "hour") else None
+            age = max(0, stamp - row["date"])
             for reg in regions:
+                if issue and reg != "msk" and age > ZP.DAYS * 86400:
+                    continue
                 key = f"{prof}:{reg}:{unit}"
-                groups.setdefault(key, []).append([value, entry, False])
+                groups.setdefault(key, []).append([value, entry, False, age])
                 if hours:
-                    groups.setdefault(f"{prof}:{reg}:hour", []).append([value / hours, entry, True])
-    return {"stamp": stamp, "issue": issue, "groups": groups}
+                    target, equivalent = ("hour", value / hours) if unit == "shift" else ("shift", value * hours)
+                    groups.setdefault(f"{prof}:{reg}:{target}", []).append([equivalent, entry, True, age])
+    windows = {}
+    for key, rows in groups.items():
+        days = 0
+        if issue:
+            for d in (ZP.DAYS, 60, 90):
+                if ":mo:" in key or sum(r[3] <= d * 86400 for r in rows) >= max(5, ZP.MIN):
+                    days = d
+                    break
+        windows[key] = days
+        groups[key] = [r[:3] for r in rows if not days or r[3] <= days * 86400]
+    return {"stamp": stamp, "issue": issue, "groups": groups, "windows": windows}
 
 
 def prepare(con, issue=None):
@@ -125,6 +139,8 @@ def valid(snap):
         if not snap["groups"]:
             return False
         for key, rows in snap["groups"].items():
+            if snap.get("windows", {}).get(key, 0) not in (0, ZP.DAYS, 60, 90):
+                return False
             p, reg, unit = key.split(":")
             if p not in ZP.EXTRA or reg not in T.REGIONS or unit not in UNITS or not rows:
                 return False
@@ -167,7 +183,14 @@ def current(con):
 
 def bootstrap(con):
     try:
-        if not con.execute("SELECT 1 FROM state WHERE key=?", (KEY,)).fetchone():
+        old = current(con)
+        if old and not old["issue"] and "windows" not in old:
+            # Upgrade only the initial archive. Never replace a published issue on restart.
+            snap = prepare(con)
+            if valid(snap):
+                con.execute("UPDATE state SET value=? WHERE key=?", (json.dumps(snap), KEY))
+                con.commit()
+        elif not old and not con.execute("SELECT 1 FROM state WHERE key=?", (KEY,)).fetchone():
             snap = prepare(con)
             if valid(snap):
                 con.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?,?)", (KEY, json.dumps(snap)))
@@ -179,7 +202,7 @@ def bootstrap(con):
 def sample(snap, s):
     if not snap:
         return [], None
-    rows = snap["groups"].get(f"{s['prof']}:{s['reg']}:{s['unit']}", [])
+    rows = snap["groups"].get(f"{s['prof']}:msk:{s['unit']}", [])
     level = {"none": 1, "1to3": 0, "gt3": 0}.get(s["exp"])
     if level is not None:
         subset = [r for r in rows if r[1] == level]
@@ -197,33 +220,28 @@ def converted(s, target):
     return dict(s, unit=target, rate=s["rate"] * factors[s["unit"]] / factors[target])
 
 
-def alternatives(s, snap):
-    enough = len(sample(snap, s)[0]) >= max(5, ZP.MIN)
-    return [u for u in UNITS if u != s["unit"] and
-            (not enough or u == "hour") and
-            len(sample(snap, converted(s, u))[0]) >= max(5, ZP.MIN)]
+def window(snap, key):
+    days = snap.get("windows", {}).get(key, ZP.DAYS if snap["issue"] else 0)
+    return f"{days} дней" if days else "весь архив"
 
 
 def report(s, snap):
     rate, hours, shifts = s["rate"], s["hours"], s["shifts"]
     unit = s["unit"]
-    factor = {"hour": hours, "shift": 1, "month": 1 / shifts}[unit]
-    shift = rate * factor
     name = T.PROFESSIONS[s["prof"]]["name"]
     lines = ["📊 <b>Твоя ставка и рынок</b>", f"{name} · {T.REGIONS[s['reg']]} · {T.EXPERIENCE[s['exp']]}",
              f"{hours:g} ч × {shifts} смен в месяц", "",
-             f"Твоя ставка — <b>{number(rate)} ₽ {ZP.UNIT_TXT[unit]}</b>",
-             f"{number(shift / hours)} ₽/ч · {number(shift)} ₽/смена · {number(shift * shifts)} ₽/мес."]
-    if s.get("tips") is not None:
-        lines.append(f"С доплатами — около {number((shift + s['tips']) * shifts)} ₽/мес.")
+             f"Твоя ставка — <b>{number(rate)} ₽ {ZP.UNIT_TXT[unit]}</b>"]
+    if s.get("tips"):
+        total = rate + converted(dict(s, rate=s["tips"], unit="shift"), unit)["rate"]
+        lines.append(f"С доплатами — около {number(total)} ₽ {ZP.UNIT_TXT[unit]}.")
     observations, level = sample(snap, s)
     values = [r[0] for r in observations]
     n = len(values)
     lines.append("")
     share = "Я проверил ставку по вакансиям HoReCa. Сравни свою в «Делай Дело JOB»."
     if n < max(5, ZP.MIN):
-        lines += [f"Для сравнения мало данных ({n} из {max(5, ZP.MIN)}).",
-                  "Показываем только твой расчёт. Ставки из других регионов и периодов оплаты не подставляем."]
+        lines += [f"В Москве пока мало данных для сравнения ({n} из {max(5, ZP.MIN)})."]
     else:
         med = ZP._q(values, .5)
         diff = round(rate - med, 8)
@@ -232,25 +250,22 @@ def report(s, snap):
         percent = f"{pct:.1f}".replace(".", ",").removesuffix(",0") if pct >= .05 else "менее 0,1"
         verdict = f"{label} медианы на {percent}%" if diff else "на уровне медианы"
         higher_count = sum(round(v - rate, 8) > 0 for v in values)
-        lines += [f"Медиана — <b>{number(med)} ₽ {ZP.UNIT_TXT[unit]}</b>",
+        lines += [f"Медиана по Москве — <b>{number(med)} ₽ {ZP.UNIT_TXT[unit]}</b>",
                   f"Твоя ставка {verdict}.",
                   f"Ставок выше твоей — {higher_count} из {n} ({higher_count/n:.0%})."]
         if diff:
-            lines.append(f"Разница при твоём графике — ≈ {number(abs(diff)*factor*shifts)} ₽/мес.")
+            lines.append(f"Разница — ≈ {number(abs(diff))} ₽ {ZP.UNIT_TXT[unit]}.")
         lines += ["", f"Выборка — {n} объявлений, {level}.",
                   "Сравниваем предложения без чаевых и процентов. Для вилки берём середину, для одной границы — её значение."]
         if unit == "shift":
             lines.append("Смены у работодателей могут отличаться по длительности.")
         elif unit == "month":
             lines.append("Графики у работодателей могут отличаться.")
-        share = f"Моя ставка {verdict} по вакансиям ({name}, {T.REGIONS[s['reg']]}). А твоя?"
-    if unit == "hour" and n:
-        derived = sum(r[2] for r in observations)
-        lines.append(f"Ставка указана за час — {n-derived}, пересчитана из смены по графику вакансии — {derived}.")
+        share = f"Моя ставка {verdict} по вакансиям Москвы ({name}). А твоя?"
     if snap:
         date = time.strftime("%d.%m.%Y", time.gmtime(snap["stamp"] + 10800))
-        lines.append(f"Индекс {snap['issue']} · {ZP.DAYS} дней на {date}." if snap["issue"]
-                     else f"Весь архив канала на {date}.")
+        period = window(snap, f"{s['prof']}:msk:{unit}")
+        lines.append(f"Вакансии Москвы · {period} на {date}.")
     lines.append("Сумму твоей ставки в сообщение для друзей не включаем.")
     return "\n".join(lines), share
 
@@ -265,15 +280,16 @@ def higher(bot, con, s):
             continue
         if dict(r).get("salary_conflict") or PB.row_profs(r) != [s["prof"]]:
             continue
-        hours = offer_hours(r) if s["unit"] == "hour" and r["unit"] == "shift" else None
+        hours = offer_hours(r) if {s["unit"], r["unit"]} == {"hour","shift"} else None
         if not hours and r["unit"] != s["unit"]:
             continue
-        floor = (r["sal_min"] or 0)/(hours or 1)
+        floor = r["sal_min"] or 0
+        if hours:
+            floor = floor / hours if s["unit"] == "hour" else floor * hours
         if floor <= s["rate"]:
             continue
         title = html.escape(bot.vac_title(r["text"], title=r["title"]))
-        suffix = f" · ≈ {number(floor)} ₽/ч за {hours:g} ч" if hours else ""
-        out.append(f'<a href="{bot.post_link(r["message_id"])}">{title}</a> · {html.escape(PB.salary_str(r))}' + suffix)
+        out.append(f'<a href="{bot.post_link(r["message_id"])}">{title}</a> · {html.escape(PB.salary_str(r))}')
         if len(out) == 5:
             break
     return "🔎 <b>Ставки выше твоей за последние 7 дней</b>\n\n" + (
@@ -282,6 +298,42 @@ def higher(bot, con, s):
 
 def clear(uid):
     sessions.pop(uid, None)
+
+
+FIELDS = ("prof", "reg", "exp", "unit", "rate", "hours", "shifts", "tips")
+
+
+def remember(con, uid, s):
+    """Keep only the latest finished calculation, separate from voluntary answers."""
+    data = {k: s[k] for k in FIELDS}
+    data["saved"] = bool(s.get("saved"))
+    data["revision"] = s["revision"]
+    con.execute("INSERT OR REPLACE INTO state(key, value) VALUES(?, ?)",
+                (f"rate:last:{uid}", json.dumps(data)))
+
+
+def last(con, uid):
+    if con is None or uid is None:
+        return None
+    row = con.execute("SELECT value FROM state WHERE key=?", (f"rate:last:{uid}",)).fetchone()
+    if row:
+        try:
+            data = json.loads(row[0])
+            if (data["prof"] in ZP.EXTRA and data["reg"] in T.REGIONS and data["exp"] in T.EXPERIENCE
+                    and data["unit"] in UNITS and type(data["rate"]) is int and 0 < data["rate"] < 10000000
+                    and 0 < data["hours"] <= 24 and type(data["shifts"]) is int and 1 <= data["shifts"] <= 31
+                    and (data["tips"] is None or type(data["tips"]) is int and 0 <= data["tips"] < 10000000)
+                    and re.fullmatch("[0-9a-f]{16}", data["revision"])):
+                return dict(data, step="done")
+        except (ValueError, KeyError, TypeError, RecursionError):
+            pass
+    return None
+
+
+def menu(bot, con, uid):
+    if allowed(bot, uid) and last(con, uid):
+        return [[("📊 Мой последний расчёт", "rc:last")]]
+    return []
 
 
 def expire():
@@ -296,7 +348,7 @@ def access(bot, con, uid, s):
     if member is True:
         return True
     # Forget any entered financial data. Keep only the route for a fresh start.
-    retry = f"rc:start:{s['prof']}:{s['reg']}:{s['exp']}"
+    retry = "rc:last" if s.get("revision") else f"rc:start:{s['prof']}:{s['reg']}:{s['exp']}"
     clear(uid)
     rows = []
     if member is False:
@@ -330,6 +382,7 @@ def prompt(bot, con, uid, s):
     rows = []
     if step == "unit":
         text = "📊 <b>Сравним ставку с вакансиями канала</b>\n\nКак тебе платят? Указывай только фиксированную часть."
+        text += "\n\nПоследний расчёт сохранится в твоём профиле. Его можно удалить в любой момент."
         rows.append([(title, cb(k)) for k, title in UNITS.items()])
     elif step == "rate":
         text = f"Сколько рублей получаешь {ZP.UNIT_TXT[s['unit']]} без чаевых и процентов? Введи сумму цифрами."
@@ -343,8 +396,6 @@ def prompt(bot, con, uid, s):
     else:
         snap = current(con)
         text, share = report(s, snap)
-        for unit in alternatives(s, snap):
-            rows.append([("Сравнить по твоему графику · " + UNITS[unit].lower(), cb(unit))])
         url = "https://t.me/share/url?" + urlencode({"url": f"https://t.me/{bot.BOT_USERNAME}?start=salary_compare", "text": share})
         if bot.podbor_allowed(uid):
             rows.append([("🔥 Вакансии со ставкой выше", cb("jobs"))])
@@ -354,7 +405,8 @@ def prompt(bot, con, uid, s):
             rows.append([("Добавить мои данные без имени", cb("save"))])
         else:
             text += "\n\n✅ Данные учтены без имени."
-        rows.append([("🔄 Рассчитать заново", f"rc:start:{s['prof']}:{s['reg']}:{s['exp']}")])
+        rows.append([("✏️ Изменить ставку", cb("change")), ("🔄 Заново", f"rc:new:{s['prof']}:{s['reg']}:{s['exp']}")])
+        rows.append([("🗑 Удалить мой расчёт", "rc:forget:" + s["revision"])])
         rows.append([("🔓 Полный разбор", "f:" + s["prof"])])
     if step != "done" and step != "unit":
         rows.append([("⬅️ Назад", cb("back"))])
@@ -374,25 +426,29 @@ def advance(bot, con, uid, s, value):
         s = s.copy()
     i = STEPS.index(step)
     if value == "back" and 0 < i < 5:
+        if s.pop("changing", False):
+            callback(bot, con, uid, uid, "rc:last")
+            return
         s["step"] = STEPS[i-1]
     elif step == "unit":
         if value not in UNITS:
             return
         s.update(unit=value, step="rate")
     elif step == "done":
-        if value in UNITS and value in alternatives(s, current(con)):
-            text, _ = report(converted(s, value), current(con))
-            bot.send(uid, "🔄 <b>Пересчёт по твоему графику</b>\n"
-                     "Пересчитана только твоя ставка. Исходные данные сохранены для расчёта.\n\n" + text)
+        if value == "change":
+            changed = dict(s, step="rate", changing=True)
+            prompt(bot, con, uid, changed)
+            sessions[uid] = changed
         elif value == "jobs" and bot.podbor_allowed(uid):
             bot.send(uid, higher(bot, con, s), bot.kb([[bot.PODBOR_BTN]]))
         elif value == "save" and not s.get("saved"):
-            record = [s[k] for k in ("prof", "reg", "exp", "unit", "rate", "hours", "shifts", "tips")]
+            record = [s[k] for k in FIELDS]
             con.execute("CREATE TABLE IF NOT EXISTS rate_answers(month TEXT, prof TEXT, region TEXT,"
                         "experience TEXT, unit TEXT, rate INTEGER, hours REAL, shifts INTEGER, tips INTEGER)")
-            con.execute("INSERT INTO rate_answers VALUES(?,?,?,?,?,?,?,?,?)",
-                        (time.strftime("%Y-%m", time.gmtime(time.time()+10800)), *record))
-            con.commit()
+            with con:
+                con.execute("INSERT INTO rate_answers VALUES(?,?,?,?,?,?,?,?,?)",
+                            (time.strftime("%Y-%m", time.gmtime(time.time()+10800)), *record))
+                remember(con, uid, dict(s, saved=True))
             s["saved"] = True
             bot.send(uid, "✅ Ответ учтён один раз. Он не меняет индекс вакансий.")
         return
@@ -413,11 +469,17 @@ def advance(bot, con, uid, s, value):
                            "shifts": "Введи от 1 до 31 смены.", "hours": "Введи число часов от 0 до 24, например 10,5.",
                            "tips": "Введи сумму цифрами или нажми «Пропустить»."}[step])
             return
+        if s.get("changing") and x != s["rate"]:
+            s["saved"] = False
         s[step] = x
-        s["step"] = STEPS[i+1]
+        s["step"] = "done" if s.pop("changing", False) else STEPS[i+1]
+    if s["step"] == "done":
+        s["revision"] = secrets.token_hex(8)
     prompt(bot, con, uid, s)
     sessions[uid] = s
     if s["step"] == "done":
+        with con:
+            remember(con, uid, s)
         bot.event(con, uid, "rate_result", s["prof"])
 
 
@@ -426,18 +488,34 @@ def callback(bot, con, uid, chat, data):
         return
     expire()
     parts = data.split(":")
-    if len(parts) == 5 and parts[1] == "start" and button(bot, uid, *parts[2:]):
+    if len(parts) == 3 and parts[1] == "forget":
+        saved = last(con, uid)
+        if saved and saved["revision"] == parts[2]:
+            with con:
+                con.execute("DELETE FROM state WHERE key=?", (f"rate:last:{uid}",))
+            clear(uid)
+            bot.send(uid, "Расчёт удалён из профиля. Сообщения в чате остались.", bot.home_kb(con, uid))
+        else:
+            bot.send(uid, "Этот расчёт уже удалён или заменён.")
+        return
+    if data == "rc:last" or (len(parts) == 5 and parts[1] in ("start", "new") and button(bot, uid, *parts[2:])):
         if (bot.AN.waiting(con, uid) or bot.IV.waiting(con, uid) or bot.PO._get(con, uid).get("wait")
                 or bot.pb_get(con, uid).get("wait") == "city"):
             bot.send(uid, "Сначала заверши текущий ввод, затем вернись к сравнению.")
             return
-        s = dict(zip(("prof", "reg", "exp"), parts[2:]), step="unit")
+        previous = last(con, uid)
+        reopen = data == "rc:last" or (parts[1] == "start" and previous and
+                   [previous[k] for k in FIELDS[:3]] == parts[2:])
+        s = previous if reopen else dict(zip(FIELDS[:3], parts[2:]), step="unit")
+        if not s:
+            bot.send(uid, "Сохранённого расчёта пока нет.", bot.home_kb(con, uid))
+            return
         if not access(bot, con, uid, s):
             return
         bootstrap(con)
         prompt(bot, con, uid, s)
         sessions[uid] = s
-        bot.event(con, uid, "rate_start", s["prof"])
+        bot.event(con, uid, "rate_reopen" if reopen else "rate_start", s["prof"])
     elif len(parts) == 3 and uid in sessions and sessions[uid].get("token") == parts[1]:
         s = sessions[uid]
         if parts[2] == "cancel":
@@ -489,5 +567,5 @@ def stats(con):
         prof, reg, unit = key.split(":")
         n = len(values)
         rate = number(ZP._q([x[0] for x in values], .5)) + " ₽" if n >= max(5, ZP.MIN) else "мало данных"
-        lines.append(f"{T.PROFESSIONS[prof]['name']} · {T.REGIONS[reg]} · {UNITS[unit]} — {rate} ({n})")
+        lines.append(f"{T.PROFESSIONS[prof]['name']} · {T.REGIONS[reg]} · {UNITS[unit]} — {rate} ({n}) · {window(snap,key)}")
     return "\n".join(lines)

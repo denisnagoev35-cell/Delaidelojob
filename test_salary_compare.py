@@ -69,7 +69,8 @@ class RateTests(unittest.TestCase):
         rc.activate(self.db, dict(draft,kind="vacancy"))
         self.assertEqual(first,rc.current(self.db))
         rc.activate(self.db,draft)
-        self.assertEqual(sorted(x[0] for x in rc.current(self.db)["groups"]["cook:msk:hour"]),[450,500])
+        self.assertEqual(sorted(x[0] for x in rc.current(self.db)["groups"]["cook:msk:hour"]),[350,450,500])
+        self.assertEqual(rc.current(self.db)["windows"]["cook:msk:hour"],0)
         rc.activate(self.db,dict(draft,rate_snapshot=first | {"issue":"2026-11"}))
         self.assertEqual(rc.current(self.db)["issue"],"2026-12")
 
@@ -78,16 +79,17 @@ class RateTests(unittest.TestCase):
             self.put(i,4000+i*100)
         z=rc.snapshot(self.db)
         text, share=rc.report(self.s,z)
-        for part in ["4 200", "28,6%", "24 000", "70 000", "5 из 5"]:
+        for part in ["4 200", "28,6%", "1 200", "3 500", "5 из 5"]:
             self.assertIn(part,text)
         self.assertNotIn("3000",share)
         self.assertNotIn("3 000",share)
         converted=rc.converted(self.s,"hour")
         self.assertEqual(converted["rate"],250)
-        self.assertIn("графику вакансии — 5",rc.report(converted,z)[0])
+        hourly = rc.report(converted,z)[0]
+        self.assertIn("350 ₽ в час",hourly)
+        self.assertNotIn("пересчитана",hourly)
         self.assertEqual(rc.converted(dict(self.s,unit="month",rate=60000),"hour")["rate"],250)
-        self.assertIn("мало данных",rc.report(dict(self.s,reg="mo"),z)[0])
-        self.assertIn("hour",rc.alternatives(self.s,z))
+        self.assertIn("Медиана по Москве",rc.report(dict(self.s,reg="mo"),z)[0])
 
     def test_flow(self):
         def cb(data):
@@ -111,7 +113,8 @@ class RateTests(unittest.TestCase):
             msg("20")
             token=rc.sessions[1]["token"]
             cb("rc:"+token+":skip")
-            self.assertIn("70 000",send.call_args.args[1])
+            self.assertIn("3 500 ₽ за смену",send.call_args.args[1])
+            self.assertNotIn("Сравнить по твоему графику",str(send.call_args))
             self.assertIsNone(self.db.execute("select 1 from sqlite_master where name='rate_answers'").fetchone())
             save = "rc:"+rc.sessions[1]["token"]+":save"
             cb(save)
@@ -167,7 +170,8 @@ class RateTests(unittest.TestCase):
         self.put(4,3000)
         with patch.object(b, "post_link", side_effect=lambda i:f"https://t.me/test/{i}"):
             text=rc.higher(b,self.db,dict(self.s,unit="hour",rate=300))
-            self.assertIn("400 ₽/ч", text)
+            self.assertIn("4 800 ₽/смена", text)
+            self.assertNotIn("400 ₽/ч", text)
             for i in [2,3,4]:
                 self.assertNotIn(f"test/{i}",text)
 
@@ -206,7 +210,7 @@ class RateTests(unittest.TestCase):
         for exp, expected in [("none",300),("1to3",500),("gt3",500)]:
             values, _ = rc.sample(z,dict(self.s,unit="hour",exp=exp))
             self.assertEqual([x[0] for x in values],[expected]*5)
-        self.assertFalse(rc.sample(z,dict(self.s,unit="hour",reg="mo"))[0])
+        self.assertEqual(rc.sample(z,dict(self.s,unit="hour",reg="mo")),rc.sample(z,dict(self.s,unit="hour")))
 
     def test_delivery_failure_then_retry(self):
         rc.sessions[1]=dict(self.s,step="tips",token="t",until=time.monotonic()+60)
@@ -303,3 +307,94 @@ class RateTests(unittest.TestCase):
         with patch.object(b,"ADMIN_IDS",set()),patch.object(b,"send") as send,patch.object(rc,"stats") as stats:
             b.handle(self.db,{"message":m})
             stats.assert_not_called()
+
+    def test_caption_matches_available_actions(self):
+        body=b.result_text("cook","mo","1to3",self.db,1)
+        self.assertIn("Полный разбор",body)
+        self.assertIn("Мне недоплачивают?",body)
+        self.assertIn("Обе функции доступны подписчикам канала.",body)
+        self.assertEqual(body.count("подписчик"),1)
+        with patch.object(rc,"MODE","off"):
+            old=b.result_text("cook","mo","1to3",self.db,1)
+            self.assertNotIn("Мне недоплачивают?",old)
+            self.assertIn("открыт для подписчиков канала",old)
+
+    def test_windows_and_independent_units(self):
+        for i,age in enumerate([1,4,10,20,40,70,105]):
+            self.put(i,3000+i*100,age,body="⏰ 10:00–22:00" if i>=2 else "⏰ по договорённости")
+            self.put(100+i,100000+i*100,age,unit="month")
+            self.put(200+i,8000+i*100,age,city="Химки")
+        z=rc.snapshot(self.db,"2026-12")
+        self.assertEqual(z["windows"]["cook:msk:shift"],60)
+        self.assertEqual(z["windows"]["cook:msk:hour"],0)
+        self.assertEqual(z["windows"]["cook:msk:month"],60)
+        self.assertEqual(len(z["groups"]["cook:msk:hour"]),5)
+        self.put(10,350,55,unit="hour",body="⏰ гибкий график")
+        z=rc.snapshot(self.db,"2026-12")
+        self.assertEqual(z["windows"]["cook:msk:hour"],90)
+        self.assertIn("90 дней",rc.report(dict(self.s,reg="mo",unit="hour"),z)[0])
+        self.put(11,4000,2)
+        z=rc.snapshot(self.db,"2026-12")
+        self.assertEqual(z["windows"]["cook:msk:shift"],30)
+        self.assertEqual(len(rc.sample(z,dict(self.s,reg="mo"))[0]),5)
+        self.assertNotIn("60 дней",rc.report(dict(self.s,reg="mo"),z)[0])
+        self.assertEqual(rc.sample(z,self.s),rc.sample(z,dict(self.s,reg="mo")))
+
+    def test_derived_values_stay_internal(self):
+        for i in range(5):
+            self.put(i,4200,body="⏰ с 14:00 до 02:00")
+        self.put(10,5000,body="⏰ 10:00–22:00 или 10:00–23:00")
+        self.put(11,6500,city="Химки")
+        self.put(12,300,unit="hour",body="⏰ по договорённости")
+        rc.bootstrap(self.db)
+        s=dict(self.s,unit="hour",reg="mo",rate=300,step="done",revision="a"*16)
+        with patch.object(b,"send") as send:
+            rc.prompt(b,self.db,1,s)
+            text=str(send.call_args)
+            self.assertIn("350 ₽ в час",text)
+            self.assertIn("5 из 6",text)
+            for term in ("Сравнить по твоему графику","пересчитан","₽/смена","₽/мес.","₽ за смену"):
+                self.assertNotIn(term,text)
+        with patch.object(b,"post_link",side_effect=lambda n:f"https://t.me/test/{n}"):
+            jobs=rc.higher(b,self.db,s)
+            self.assertIn("test/11",jobs)
+            self.assertNotIn("test/10",jobs)
+
+    def test_restore_edit_donate_delete_isolated(self):
+        def tap(action):
+            rc.callback(b,self.db,1,1,"rc:"+rc.sessions[1]["token"]+":"+action)
+        with patch.object(b,"member",return_value=True) as member,patch.object(b,"send") as send:
+            rc.callback(b,self.db,1,1,"rc:start:cook:mo:1to3")
+            tap("shift")
+            for v in ("4500","10","20","100"):
+                rc.message(b,self.db,1,v)
+            old=rc.last(self.db,1)
+            self.assertIsNone(rc.last(self.db,2))
+            self.assertIn("rc:last",str(b.home_kb(self.db,1)))
+            self.assertIn("rc:last",str(b.professions_kb(1,self.db)))
+            self.assertNotIn("4500",str(b.home_kb(self.db,1)))
+            tap("save")
+            rc.sessions.clear()
+            rc.callback(b,self.db,1,1,"rc:last")
+            tap("save")
+            self.assertEqual(self.db.execute("select count(*) from rate_answers").fetchone()[0],1)
+            tap("change")
+            tap("back")
+            self.assertEqual(rc.sessions[1]["rate"],4500)
+            tap("change")
+            rc.message(b,self.db,1,"5100")
+            self.assertEqual(rc.last(self.db,1)["hours"],10)
+            self.assertEqual(rc.last(self.db,1)["rate"],5100)
+            rc.callback(b,self.db,1,1,"rc:forget:"+old["revision"])
+            self.assertIsNotNone(rc.last(self.db,1))
+            member.return_value=False
+            rc.callback(b,self.db,1,1,"rc:last")
+            self.assertNotIn("5 100",str(send.call_args))
+            self.assertEqual(rc.sessions[1]["step"],"locked")
+            member.return_value=True
+            rc.resume(b,self.db,1)
+            self.assertIn("5 100",send.call_args.args[1])
+            rc.callback(b,self.db,1,1,"rc:forget:"+rc.last(self.db,1)["revision"])
+            self.assertIsNone(rc.last(self.db,1))
+            self.assertNotIn(1,rc.sessions)
+            self.assertEqual(self.db.execute("select count(*) from rate_answers").fetchone()[0],1)

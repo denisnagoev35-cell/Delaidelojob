@@ -4,6 +4,27 @@ import bot as b
 
 
 class NavigationTests(unittest.TestCase):
+    def test_application_cancel_before_and_after_consent(self):
+        an = b.AN
+        with patch.object(an,"MODE","on"), patch.object(b,"_answer"), patch.object(b,"edit") as edit, \
+                patch.object(b,"send") as send:
+            an.start(self.db,1,1,7)
+            markup = edit.call_args.args[3]
+            button = markup["inline_keyboard"][-1][0]
+            self.assertEqual(button["callback_data"],"home:start")
+            cq = {"id":"q","from":{"id":1},"data":button["callback_data"],
+                  "message":{"chat":{"id":1},"message_id":7,"reply_markup":markup}}
+            b.on_callback(self.db,cq)
+            edit.assert_called_with(1,7,b.welcome(self.db,1),b.home_kb(self.db,1))
+            self.assertFalse(an.waiting(self.db,1))
+            an.callback(self.db,cq,1,1,8,"an:ok")
+            an.callback(self.db,cq,1,1,7,"an:cancel")
+            self.assertEqual(an.st_get(self.db,"an:1")["wait"],"name")
+            an.callback(self.db,{},1,1,8,"an:cancel")
+            self.assertIn("Заполнение отменено",edit.call_args.args[2])
+            self.assertFalse(an.waiting(self.db,1))
+            send.assert_not_called()
+
     def test_round_trip_in_one_telegram_message(self):
         screen = {"chat":{"id":1},"message_id":51,"text":"Меню"}
         def fake(method, **kw):

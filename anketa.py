@@ -226,7 +226,7 @@ def start(con, uid, chat_id, mid=None):
         return
     st_set(con, f"an:{uid}", {})
     B.edit(chat_id, mid, INTRO.format(url=CONSENT_URL),
-           B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], [("Отмена", "an:cancel")]]))
+           B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], [("Отмена", "home:start")]]))
     B.event(con, uid, "anketa_open")
 
 
@@ -251,8 +251,17 @@ def callback(con, cq, uid, chat_id, mid, data):
     val = parts[2] if len(parts) > 2 else ""
     user = cq.get("from", {})
     if step == "cancel":
+        # Older introduction messages used the same callback as the draft.
+        markup = (cq.get("message") or {}).get("reply_markup") or {}
+        intro = any(item.get("callback_data") == "an:ok"
+                    for row in markup.get("inline_keyboard", []) for item in row)
+        if intro or not d.get("consent"):
+            B.edit(chat_id, mid, B.welcome(con, uid), B.home_kb(con, uid))
+            return
         st_set(con, f"an:{uid}", None)
-        B.edit(chat_id, mid, "Ок, анкету не сохраняю. Вернуться — /anketa",
+        text = ("Изменения отменены. Опубликованная анкета осталась без изменений."
+                if my_anketa(con, uid) else "Заполнение отменено. Анкета не сохранена.")
+        B.edit(chat_id, mid, text,
                B.kb([[("🏠 В меню", "home:start")]]))
         return
     if step in ("ok", "restart"):

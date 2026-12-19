@@ -12,6 +12,65 @@ import posting
 
 
 class InvitePilotTest(unittest.TestCase):
+    def test_bot_button_and_pairs_from_editor(self):
+        posting.init(bot)
+        msg = {"from":{"id":1}, "chat":{"id":1}, "message_id":12, "text":"Сравни ставку"}
+        with patch.object(bot,"ADMIN_IDS",{1}), patch.object(bot,"send"), patch.object(bot,"edit") as edit, \
+                patch.object(bot,"tg") as tg, patch.object(posting,"guard",return_value=True), \
+                patch.object(posting,"_after"), patch.object(posting,"sample_final"), \
+                patch.object(invite,"MODE","on"), patch.object(bot,"BOT_USERNAME","example_bot"):
+            for i, kind in enumerate(("bot","bot_share","bot_colleague","bot_share")):
+                tg.return_value = {"message_id":30}
+                posting.start(self.db,msg,force=True)
+                posting.callback(self.db,1,1,20,"po:mode_button:12")
+                action = "po:button_pick:12:"+kind
+                self.assertIn(action,str(edit.call_args))
+                posting.callback(self.db,1,1,20,action)
+                preview = tg.call_args.kwargs["reply_markup"]["inline_keyboard"]
+                first = {"text":"🤖 Перейти в бот","url":"https://t.me/example_bot?start=channel_post"}
+                self.assertEqual(preview[0],[first])
+                if kind != "bot":
+                    self.assertEqual(preview[1][0]["callback_data"],"po:preview_button")
+                if i == 1:
+                    posting.callback(self.db,1,1,30,"po:original_cover")
+                    posting.on_message(self.db,{"from":{"id":1},"chat":{"id":1},"photo":[{"file_id":"cover"}]})
+                tg.reset_mock()
+                tg.return_value = {"message_id":90+i, "chat":{"username":"example_channel"}}
+                if i == 1:
+                    posting.set_time(self.db,1,1,"d",int(time.time())+3600)
+                    row = self.db.execute("SELECT * FROM post_queue WHERE status='wait'").fetchone()
+                    posting._publish_q(self.db,row)
+                    posting._publish_q(self.db,row)
+                else:
+                    posting.callback(self.db,1,1,30,"po:pub")
+                calls = [c for c in tg.call_args_list if c.kwargs.get("chat_id")==bot.CHANNEL]
+                self.assertEqual(calls[0].args[0],"sendPhoto" if i==1 else "sendMessage")
+                self.assertEqual(calls[0].kwargs["reply_markup"]["inline_keyboard"],[[first]])
+                self.assertEqual(len(calls),1 if kind=="bot" else 2)
+                if kind=="bot":
+                    continue
+                self.assertEqual(calls[1].args[0],"editMessageReplyMarkup")
+                rows = calls[1].kwargs["reply_markup"]["inline_keyboard"]
+                self.assertEqual(rows[0],[first])
+                url = rows[1][0]["url"]
+                if kind=="bot_share":
+                    self.assertTrue(url.startswith("https://t.me/share/url?"))
+                    self.assertEqual(parse_qs(urlsplit(url).query)["url"],[f"https://t.me/example_channel/{90+i}"])
+                    self.assertFalse(invite.published_post(self.db,90+i))
+                else:
+                    self.assertEqual(url,f"https://t.me/example_bot?start=ivpost_{90+i}")
+                    self.assertTrue(invite.published_post(self.db,90+i))
+
+    def test_share_edit_timeout_does_not_repeat_post(self):
+        posting.init(bot)
+        draft = {"kind":"button","original":"Пост","original_entities":[],
+                 "button":["Бот","https://t.me/example_bot"],"share_post":True}
+        with patch.object(bot,"tg",side_effect=[{"message_id":17,"chat":{"username":"example"}},
+                                               bot.TgError("timeout")]) as tg, self.assertLogs(posting.log):
+            sent = posting._publish_original(self.db,draft)
+            self.assertTrue(sent["_button_warning"])
+            self.assertEqual([c.args[0] for c in tg.call_args_list],["sendMessage","editMessageReplyMarkup"])
+
     def setUp(self):
         self.db = bot.db_connect(":memory:")
         self.addCleanup(self.db.close)

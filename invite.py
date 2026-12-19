@@ -312,16 +312,22 @@ def post_announcement_kb(post_id):
     return ann_kb(f"post{post_id}")
 
 
-def attach_post_button(con, post_id, label, kind="post"):
+def attach_post_button(con, post_id, label, kind="post", *, first_button=None):
     if MODE != "on":
-        return
+        return False
     _st_set(con, f"iv:post:{post_id}", kind)
     url = f"https://t.me/{B.BOT_USERNAME}?start=ivpost_{post_id}"
+    rows = [[tuple(first_button)]] if first_button else []
+    rows.append([(label, url)])
     try:
         B.tg("editMessageReplyMarkup", chat_id=B.CHANNEL, message_id=post_id,
-             reply_markup=B.kb([[(label, url)]]))
+             reply_markup=B.kb(rows))
+        return True
     except B.TgError as exc:
+        if "message is not modified" in str(exc).lower():
+            return True
         log.warning("invite button for published post %s: %s", post_id, exc)
+        return False
 
 
 def published_post(con, post_id):

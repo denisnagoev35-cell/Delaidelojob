@@ -15,7 +15,7 @@ import os
 import hashlib
 import re
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import podbor as PB
 import texts as T
@@ -1274,16 +1274,28 @@ def index_to_admins(con, note):
 # ---------- превью и кнопки ----------
 
 REFERRAL_BUTTON_LABELS = {"friend": "💸 Пригласи друзей · до 1 500 ₽", "colleague": "🤝 Позови коллег · до 1 500 ₽"}
+BOT_LABEL = "🤖 Перейти в бот"
+SHARE_LABEL = "📤 Поделиться с коллегой"
+BUTTON_CHOICES = {**REFERRAL_BUTTON_LABELS, "bot": BOT_LABEL,
+                  "bot_share": "🤖 Бот + 📤 Поделиться с коллегой",
+                  "bot_colleague": "🤖 Бот + 🤝 Позови коллег · до 1 500 ₽"}
 
 
-def _original_button(d):
+def _original_rows(d, post_url=None):
+    rows = [[tuple(d["button"])]] if d.get("button") else []
     label = REFERRAL_BUTTON_LABELS.get(d.get("referral_button"))
-    return (label, "po:preview_button") if label else tuple(d["button"])
+    if label:
+        rows.append([(label, "po:preview_button")])
+    if d.get("share_post"):
+        url = ("https://t.me/share/url?" + urlencode({"url": post_url})
+               if post_url else "po:preview_button")
+        rows.append([(SHARE_LABEL, url)])
+    return rows
 
 
 def _kb(con, d):
     if d.get("kind") == "button":
-        rows = [[_original_button(d)],
+        rows = [*_original_rows(d),
                 [("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
                 [("🖼 Обложка", "po:original_cover")],
                 [("❌ Отмена", "po:cancel")]]
@@ -1490,7 +1502,8 @@ def _start_rewrite(con, uid, chat, msg):
 
 def _send_original(chat, d, markup=None):
     if markup is None and (chat != B.CHANNEL or d.get("button")):
-        markup = B.kb([[_original_button(d)]])
+        rows = [[tuple(d["button"])]] if chat == B.CHANNEL else _original_rows(d)
+        markup = B.kb(rows)
     if d.get("original_photo"):
         return B.tg("sendPhoto", chat_id=chat, photo=d["original_photo"], caption=d["original"],
                     caption_entities=d["original_entities"], reply_markup=markup)
@@ -1501,8 +1514,26 @@ def _send_original(chat, d, markup=None):
 def _publish_original(con, d):
     message = _send_original(B.CHANNEL, d)
     label = REFERRAL_BUTTON_LABELS.get(d.get("referral_button"))
-    if label:
-        B.IV.attach_post_button(con, message["message_id"], label)
+    post_id = message["message_id"]
+    # The post already exists. Never resend it if the second button fails.
+    try:
+        if d.get("share_post"):
+            username = message.get("chat", {}).get("username") or B.channel_username()
+            if not username:
+                message["_button_warning"] = True
+            else:
+                rows = _original_rows(d, f"https://t.me/{username}/{post_id}")
+                B.tg("editMessageReplyMarkup", chat_id=B.CHANNEL, message_id=post_id,
+                     reply_markup=B.kb(rows))
+        elif label and d.get("button"):
+            if not B.IV.attach_post_button(con, post_id, label, first_button=d["button"]):
+                message["_button_warning"] = True
+        elif label:
+            B.IV.attach_post_button(con, post_id, label)
+    except Exception as exc:
+        if "message is not modified" not in str(exc).lower():
+            log.exception("Could not update buttons on published post %s", post_id)
+            message["_button_warning"] = True
     return message
 
 
@@ -2268,18 +2299,26 @@ def callback(con, uid, chat, mid, data):
         ref_kind = parts[3] if act == "button_pick" and len(parts) == 4 else None
         expected = [source_id, ref_kind] if act == "button_pick" else [source_id]
         if (d.get("wait") not in ("mode", "button") or parts[2:] != expected
-                or (act == "button_pick" and ref_kind not in REFERRAL_BUTTON_LABELS)):
+                or (act == "button_pick" and ref_kind not in BUTTON_CHOICES)):
             B.send(chat, "Этот выбор устарел. Используй кнопки под последним сообщением бота.")
             return
         if act == "mode_button":
             d["wait"] = "mode"
             _set(con, uid, d)
             rows = [[(label, f"po:button_pick:{source_id}:{kind}")]
-                    for kind, label in REFERRAL_BUTTON_LABELS.items()]
-            B.edit(chat, mid, "Выбери кнопку для поста.",
+                    for kind, label in BUTTON_CHOICES.items()]
+            B.edit(chat, mid, "Выбери одну кнопку или пару для поста.",
                    B.kb(rows + [[("❌ Отмена", f"po:mode_cancel:{source_id}")]]))
         elif act == "button_pick":
-            _preview_original(con, uid, chat, d["source_msg"], {"referral_button": ref_kind})
+            if ref_kind in REFERRAL_BUTTON_LABELS:
+                choice = {"referral_button": ref_kind}
+            else:
+                choice = {"button": [BOT_LABEL, f"https://t.me/{B.BOT_USERNAME}?start=channel_post"]}
+                if ref_kind == "bot_share":
+                    choice["share_post"] = True
+                elif ref_kind == "bot_colleague":
+                    choice["referral_button"] = "colleague"
+            _preview_original(con, uid, chat, d["source_msg"], choice)
         elif act == "mode_rewrite":
             _markup(chat, mid, None)
             _start_rewrite(con, uid, chat, d["source_msg"])
@@ -2467,6 +2506,8 @@ def _after(con, uid, m, note):
     except Exception:
         log.exception("posting: analyze %s", n)
     link = f"<a href=\"{B.post_link(n)}\">пост №{n}</a>"
+    if m.get("_button_warning"):
+        link += "\n⚠️ Пост опубликован. Проверь вторую кнопку в канале. Повторно отправлять пост не нужно."
     for aid in {uid} | B.ADMIN_IDS | POST_IDS:
         try:
             B.send(aid, (f"✅ {note}: {link}" if aid == uid else f"📣 {note} через бота: {link}"))

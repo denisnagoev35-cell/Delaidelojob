@@ -181,13 +181,18 @@ def send(chat_id, text, markup=None):
               disable_web_page_preview=True, reply_markup=markup)
 
 
-def edit(chat_id, message_id, text, markup=None):
+def edit(chat_id, message_id, text, markup=None, *, strict=False):
+    if not message_id:
+        return send(chat_id, text, markup)
     try:
         return tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text,
                   parse_mode="HTML", disable_web_page_preview=True, reply_markup=markup)
     except TgError as e:
         if "message is not modified" in str(e):
             return None
+        if strict and not any(reason in str(e).lower() for reason in
+                              ("message to edit not found", "message can't be edited", "message can not be edited")):
+            raise
         # сообщение слишком старое или удалено — пришлём новое
         return send(chat_id, text, markup)
 
@@ -587,6 +592,7 @@ def final_kb(uid=None, con=None, prof=None):
         [anketa_btn],
         [("🛵 Подработка курьером", T.COURIER_URL)],
         [("🔁 Другая профессия", "restart"), ("🏪 Я работодатель", "emp")],
+        [("🏠 В меню", "home:start")],
     ])
 
 
@@ -838,6 +844,12 @@ def on_callback(con, cq):
     msg = cq.get("message") or {}
     chat_id = msg.get("chat", {}).get("id", uid)
     mid = msg.get("message_id")
+    actions = [item.get("callback_data", "")
+               for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []) for item in row]
+    # Never replace separate notifications, shared posts or media with a menu.
+    menu_mid = mid if chat_id == uid and msg.get("text") and any(
+        a.startswith(("rc:", "p:", "pb:c:", "salary:", "home:")) or a in ("emp", "restart")
+        for a in actions) else None
     new_user = get_user(con, uid) is None
     touch_user(con, uid)
     if new_user:
@@ -858,7 +870,7 @@ def on_callback(con, cq):
         answered = True
 
     if data.startswith("rc:"):
-        RC.callback(sys.modules[__name__], con, uid, chat_id, data)
+        RC.callback(sys.modules[__name__], con, uid, chat_id, data, mid)
         return
     if data.startswith("po:"):
         PO.callback(con, uid, chat_id, mid, data)
@@ -867,7 +879,7 @@ def on_callback(con, cq):
         IV.callback(con, uid, chat_id, mid, data)
         return
     if data == "an:start":
-        AN.start(con, uid, chat_id)
+        AN.start(con, uid, chat_id, menu_mid)
     elif data.startswith("an:req:"):
         AN.req_callback(con, uid, chat_id, mid, data)
     elif data.startswith("ae:") and AN.emp_allowed(uid):
@@ -880,7 +892,7 @@ def on_callback(con, cq):
         sub_callback(con, uid, chat_id, mid, data)
     elif data == "pb:start" and podbor_allowed(uid):
         event(con, uid, "pb_start")
-        pb_open(con, uid, chat_id)
+        pb_open(con, uid, chat_id, menu_mid)
     elif data.startswith("pb:") and podbor_allowed(uid):
         pb_callback(con, uid, chat_id, mid, data)
     elif data.startswith("pm:") and uid in ADMIN_IDS:
@@ -899,8 +911,9 @@ def on_callback(con, cq):
     elif data == "emp":
         event(con, uid, "employer")
         rows = [[("📋 Анкеты кандидатов", "ae:start")]] if AN.emp_allowed(uid) else []
-        send(chat_id, T.EMPLOYER.format(contact=T.CONTACT, oferta=T.OFERTA_URL),
-             kb(rows + [[("✍️ Написать", f"https://t.me/{T.CONTACT.lstrip('@')}")]]))
+        edit(chat_id, menu_mid, T.EMPLOYER.format(contact=T.CONTACT, oferta=T.OFERTA_URL),
+             kb(rows + [[("✍️ Написать", f"https://t.me/{T.CONTACT.lstrip('@')}")],
+                        [("🏠 В меню", "home:start")]]))
     elif data.startswith("p:") and data[2:] in T.PROFESSIONS:
         set_user(con, uid, profession=data[2:])
         event(con, uid, "profession", data[2:])
@@ -923,9 +936,14 @@ def on_callback(con, cq):
             edit(chat_id, mid, result_text(prof, reg, exp, con, uid),
                  kb([[("🔓 Открыть полный разбор", f"f:{prof}")]]
                     + RC.button(sys.modules[__name__], uid, prof, reg, exp)
-                    + [[("🔁 Другая профессия", "restart")]]))
+                    + [[("🔁 Другая профессия", "restart"), ("🏠 В меню", "home:start")]]))
     elif data.startswith("f:") and data[2:] in T.PROFESSIONS:
         prof = data[2:]
+        # Leave separate reminders and automatic deliveries untouched.
+        def show_full(text, markup):
+            if menu_mid:
+                return edit(chat_id, menu_mid, text, markup, strict=True)
+            return send(chat_id, text, markup)
         event(con, uid, "salary_open", prof)
         if member(con, uid, 0) is True:
             pending = con.execute("SELECT * FROM pending_full WHERE user_id=?", (uid,)).fetchone()
@@ -933,7 +951,7 @@ def on_callback(con, cq):
                 complete_pending(con, uid)
             elif not ((msg.get("text") or "").startswith(("🔒", "👋")) and
                       con.execute("SELECT 1 FROM state WHERE key=? AND value=?", (f"full_auto:{uid}", prof)).fetchone()):
-                send(chat_id, full_text(con, prof), final_kb(uid, con, prof))
+                show_full(full_text(con, prof), final_kb(uid, con, prof))
                 con.execute("DELETE FROM pending_full WHERE user_id=?", (uid,))
                 con.commit()
                 event(con, uid, "full", prof)
@@ -944,7 +962,7 @@ def on_callback(con, cq):
             if mid and (msg.get("text") or "").startswith(("🔒", "👋")):
                 answer_text = T.NOT_SUBSCRIBED_YET
             else:
-                send(chat_id, T.NEED_SUB,
+                show_full(T.NEED_SUB,
                      kb([[("📢 Подписаться на канал", CHANNEL_INVITE)]]))
     if not answered:
         _answer(cq["id"], answer_text)
@@ -1220,7 +1238,7 @@ def pb_set(con, uid, d):
 def pb_prof_kb():
     keys = list(T.PROFESSIONS)
     return kb([[(f"{T.PROFESSIONS[k]['emoji']} {T.PROFESSIONS[k]['name']}", f"pb:p:{k}") for k in keys[i:i + 2]]
-               for i in range(0, len(keys), 2)])
+               for i in range(0, len(keys), 2)] + [[("🏠 В меню", "home:start")]])
 
 
 PB_SALARY = [0, 3000, 4000, 5000, 6000, 7000]
@@ -1256,19 +1274,22 @@ def pb_q_sched(chat_id, mid):
          kb([[(n, f"pb:g:{k}")] for n, k in PB_SCHED] + [[("⬅️ Назад", "pb:b:s")]]))
 
 
-def pb_q_city(chat_id, mid):
-    edit(chat_id, mid, "2/5 · 🏙 Напиши город, например: <b>Химки</b>",
-         kb([[("⬅️ Назад", "pb:b:w")]]))
+def pb_city_prompt(con, uid, chat_id, mid, st, error=False):
+    text = ("Не нашёл такой город в МО 🙈 Напиши как на карте, например Красногорск"
+            if error else "2/5 · 🏙 Напиши город, например Химки")
+    sent = edit(chat_id, mid, text, kb([[("⬅️ Назад", "pb:b:w")]]), strict=True)
+    if chat_id == uid:
+        st["city_mid"] = sent["message_id"] if isinstance(sent, dict) else mid
+    pb_set(con, uid, st)
 
 
-PB_ASK = {"p": pb_q_prof, "w": pb_q_place, "city": pb_q_city,
+PB_ASK = {"p": pb_q_prof, "w": pb_q_place,
           "e": pb_q_exp, "s": pb_q_salary, "g": pb_q_sched}
 PB_STEPS = (("p", "prof"), ("w", "place"), ("e", "exp"), ("s", "salary"), ("g", "schedule"))
 
 
-def pb_open(con, uid, chat_id):
-    m = send(chat_id, "…")
-    pb_continue(con, uid, chat_id, m["message_id"])
+def pb_open(con, uid, chat_id, mid=None):
+    pb_continue(con, uid, chat_id, mid)
 
 
 def pb_continue(con, uid, chat_id, mid):
@@ -1279,6 +1300,8 @@ def pb_continue(con, uid, chat_id, mid):
             return
     step = st.get("step") or ("city" if st.get("wait") == "city" else
                               next((step for step, key in PB_STEPS if key not in st), "g"))
+    if step == "city":
+        return pb_city_prompt(con, uid, chat_id, mid, st)
     PB_ASK.get(step, pb_q_prof)(chat_id, mid)
 
 
@@ -1295,6 +1318,7 @@ def pb_result_kb(sub_state="none", uid=None, offer_anketa=False):
         [("📍 Место", "pb:c:w"), ("💰 Ставка", "pb:c:s")],
         [("🕒 График", "pb:c:g"), ("🧑‍🍳 Опыт", "pb:c:e")],
         [("🆕 Новый поиск", "pb:new")],
+        [("🏠 В меню", "home:start")],
         [("📢 Все вакансии", CHANNEL_INVITE)],
     ] + ([[IV.menu_btn(uid, source="jobs")]] if uid is not None and IV.enabled() and IV.allowed(uid) else []))
 
@@ -1320,7 +1344,7 @@ COURIER_TEXT = (
 
 def pb_courier(chat_id, mid):
     edit(chat_id, mid, COURIER_TEXT, kb([[("🛵 Стать курьером", T.COURIER_URL.replace("campaign=courier", "campaign=courier_podbor"))],
-                                         [("🆕 Другая профессия", "pb:new")]]))
+                                         [("🆕 Другая профессия", "pb:new"), ("🏠 В меню", "home:start")]]))
 
 
 def pb_show(con, uid, chat_id, mid, st):
@@ -1363,6 +1387,7 @@ def pb_after(con, uid, chat_id, mid, st, step):
 
 def pb_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
+    st.pop("city_mid", None)
     _, step, val = (data.split(":", 2) + ["", "", ""])[:3]
     if step in ("c", "b"):  # изменить фильтр либо вернуться к предыдущему вопросу
         choosing_city = st.get("wait") == "city"
@@ -1392,8 +1417,7 @@ def pb_callback(con, uid, chat_id, mid, data):
         if val == "mo":
             st["wait"] = "city"
             st["step"] = "city"
-            pb_set(con, uid, st)
-            pb_q_city(chat_id, mid)
+            return pb_city_prompt(con, uid, chat_id, mid, st)
         else:
             st.pop("wait", None)
             st["place"] = val
@@ -1423,13 +1447,12 @@ def pb_city_text(con, msg, text):
     RM.record_flow(con, uid, "podbor")
     st = pb_get(con, uid)
     city = PB.canon_city(text)
+    mid = st.pop("city_mid", None) if chat == uid else None
     if not city:
-        send(chat, "Не нашёл такой город в МО 🙈 Напиши как на карте, например: Красногорск")
-        return
+        return pb_city_prompt(con, uid, chat, mid, st, error=True)
     st.pop("wait", None)
     st["place"] = "msk" if city == PB.MOSCOW else city
-    r = send(chat, "…")
-    pb_after(con, uid, chat, r["message_id"], st, "w")
+    pb_after(con, uid, chat, mid, st, "w")
     pb_set(con, uid, st)
 
 
@@ -1577,8 +1600,7 @@ def sub_callback(con, uid, chat_id, mid, data):
             st.pop("wait", None)
             pb_set(con, uid, st)
         if st.get("done"):
-            m = send(chat_id, "…")
-            pb_show(con, uid, chat_id, m["message_id"], st)
+            pb_show(con, uid, chat_id, None, st)
         else:
             pb_open(con, uid, chat_id)
     elif data == "sb:back":

@@ -377,6 +377,18 @@ def expire():
             clear(uid)
 
 
+def screen(bot, uid, s, text, markup):
+    mid = s.get("screen_id")
+    sent = (bot.edit(uid, mid, text, markup, strict=True) if mid
+            else bot.send(uid, text, markup))
+    if isinstance(sent, dict) and sent.get("message_id"):
+        mid = sent["message_id"]
+        s["screen_id"] = mid
+    if mid:
+        # An edited prompt may be older than the latest manual input.
+        s["last_id"] = max(s.get("last_id", 0), mid)
+
+
 def access(bot, con, uid, s):
     member = bot.member(con, uid, 0)
     if member is True:
@@ -396,7 +408,9 @@ def access(bot, con, uid, s):
     else:
         text = "Telegram пока не подтвердил подписку. Попробуй ещё раз чуть позже."
     rows.append([("📊 Открыть сравнение", retry)])
-    bot.send(uid, text, bot.kb(rows))
+    screen(bot, uid, s, text, bot.kb(rows))
+    if member is False:
+        sessions[uid]["screen_id"] = s.get("screen_id")
     return False
 
 
@@ -405,10 +419,10 @@ def resume(bot, con, uid):
     if s and s["step"] == "locked":
         clear(uid)
         if s["until"] > time.monotonic():
-            callback(bot, con, uid, uid, s["retry"])
+            callback(bot, con, uid, uid, s["retry"], s.get("screen_id"))
 
 
-def prompt(bot, con, uid, s):
+def prompt(bot, con, uid, s, error=None):
     step = s["step"]
     s["token"] = secrets.token_hex(4)
     s["until"] = time.monotonic() + TTL
@@ -463,9 +477,7 @@ def prompt(bot, con, uid, s):
     if step not in ("done", "prof") and (step != "unit" or s.get("restart")):
         rows.append([("⬅️ Назад", cb("back"))])
     rows.append([("🏠 В меню" if step == "done" else "Отмена", cb("cancel"))])
-    sent = bot.send(uid, text, bot.kb(rows))
-    if isinstance(sent, dict) and sent.get("message_id"):
-        s["last_id"] = sent["message_id"]
+    screen(bot, uid, s, (error + "\n\n" if error else "") + text, bot.kb(rows))
 
 
 STEPS = ("prof", "reg", "exp", "unit", "rate", "hours", "shifts", "tips", "done")
@@ -479,7 +491,7 @@ def advance(bot, con, uid, s, value):
     i = STEPS.index(step)
     if value == "back" and 0 < i < len(STEPS)-1:
         if s.pop("changing", False):
-            callback(bot, con, uid, uid, "rc:last")
+            callback(bot, con, uid, uid, "rc:last", s.get("screen_id"))
             return
         if step == "unit" and not s.get("restart"):
             return
@@ -504,7 +516,7 @@ def advance(bot, con, uid, s, value):
         elif value == "jobs" and bot.podbor_allowed(uid):
             rows = [[bot.PODBOR_BTN],
                     [("⬅️ К расчёту", "rc:result:" + s["revision"]), ("🏠 В меню", "home:start")]]
-            bot.send(uid, higher(bot, con, s), bot.kb(rows))
+            screen(bot, uid, s, higher(bot, con, s), bot.kb(rows))
         elif value == "save" and not s.get("saved"):
             record = [s[k] for k in FIELDS]
             con.execute("CREATE TABLE IF NOT EXISTS rate_answers(month TEXT, prof TEXT, region TEXT,"
@@ -514,7 +526,9 @@ def advance(bot, con, uid, s, value):
                             (time.strftime("%Y-%m", time.gmtime(time.time()+10800)), *record))
                 remember(con, uid, dict(s, saved=True))
             s["saved"] = True
-            bot.send(uid, "✅ Ответ учтён один раз. Он не меняет индекс вакансий.")
+            updated = s.copy()
+            prompt(bot, con, uid, updated)
+            sessions[uid] = updated
         return
     else:
         raw = value.strip().replace(",", ".")
@@ -529,9 +543,11 @@ def advance(bot, con, uid, s, value):
         elif step != "hours" and re.fullmatch(r"\d{1,7}", raw) and (step == "tips" or int(raw) > 0) and (step != "shifts" or int(raw) <= 31):
             x = int(raw)
         else:
-            bot.send(uid, {"rate": "Введи ставку в рублях целым числом больше нуля.",
-                           "shifts": "Введи от 1 до 31 смены.", "hours": "Введи число часов от 0 до 24, например 10,5.",
-                           "tips": "Введи сумму цифрами или нажми «Пропустить»."}[step])
+            error = {"rate": "Введи ставку в рублях целым числом больше нуля.",
+                     "shifts": "Введи от 1 до 31 смены.", "hours": "Введи число часов от 0 до 24, например 10,5.",
+                     "tips": "Введи сумму цифрами или нажми «Пропустить»."}[step]
+            prompt(bot, con, uid, s, error)
+            sessions[uid] = s
             return
         if s.get("changing") and x != s["rate"]:
             s["saved"] = False
@@ -547,17 +563,23 @@ def advance(bot, con, uid, s, value):
         bot.event(con, uid, "rate_result", s["prof"])
 
 
-def callback(bot, con, uid, chat, data):
+def callback(bot, con, uid, chat, data, mid=None):
     if chat != uid or not allowed(bot, uid):
         return
     expire()
     parts = data.split(":")
+    def show(text, markup=None):
+        screen(bot, uid, {"screen_id": mid}, text, markup)
     if len(parts) == 3 and parts[1] == "jobs" and bot.podbor_allowed(uid):
         saved = last(con, uid)
         if not saved or saved["revision"] != parts[2]:
-            bot.send(uid, "Этот расчёт уже удалён или заменён.", bot.home_kb(con, uid))
-        elif access(bot, con, uid, saved):
-            advance(bot, con, uid, saved, "jobs")
+            show("Этот расчёт уже удалён или заменён.", bot.home_kb(con, uid))
+        else:
+            saved["screen_id"] = mid
+            if access(bot, con, uid, saved):
+                advance(bot, con, uid, saved, "jobs")
+                if mid and sessions.get(uid, {}).get("screen_id") == mid:
+                    clear(uid)
         return
     if len(parts) == 3 and parts[1] == "forget":
         saved = last(con, uid)
@@ -565,19 +587,20 @@ def callback(bot, con, uid, chat, data):
             with con:
                 con.execute("DELETE FROM state WHERE key=?", (f"rate:last:{uid}",))
             clear(uid)
-            bot.send(uid, "Расчёт удалён из профиля. Сообщения в чате остались.", bot.home_kb(con, uid))
+            show("Расчёт удалён из профиля.", bot.home_kb(con, uid))
         else:
-            bot.send(uid, "Этот расчёт уже удалён или заменён.")
+            show("Этот расчёт уже удалён или заменён.", bot.home_kb(con, uid))
         return
     result = len(parts) == 3 and parts[1] == "result"
     if result or data == "rc:last" or (len(parts) == 5 and parts[1] in ("start", "new") and button(bot, uid, *parts[2:])):
         if (bot.AN.waiting(con, uid) or bot.IV.waiting(con, uid) or bot.PO._get(con, uid).get("wait")
                 or bot.pb_get(con, uid).get("wait") == "city"):
-            bot.send(uid, "Сначала заверши текущий ввод, затем вернись к сравнению.")
+            show("Сначала заверши текущий ввод, затем вернись к сравнению.",
+                 bot.kb([[("Вернуться к сравнению", data)], [("🏠 В меню", "home:start")]]))
             return
         previous = last(con, uid)
         if result and (not previous or previous["revision"] != parts[2]):
-            bot.send(uid, "Этот расчёт уже удалён или заменён.", bot.home_kb(con, uid))
+            show("Этот расчёт уже удалён или заменён.", bot.home_kb(con, uid))
             return
         reopen = result or data == "rc:last" or (parts[1] == "start" and previous and
                    [previous[k] for k in FIELDS[:3]] == parts[2:])
@@ -585,8 +608,9 @@ def callback(bot, con, uid, chat, data):
         if parts[1] == "new":
             s.update(step="prof", restart=tuple(parts[2:]))
         if not s:
-            bot.send(uid, "Сохранённого расчёта пока нет.", bot.home_kb(con, uid))
+            show("Сохранённого расчёта пока нет.", bot.home_kb(con, uid))
             return
+        s["screen_id"] = mid
         if not access(bot, con, uid, s):
             return
         bootstrap(con)
@@ -595,14 +619,16 @@ def callback(bot, con, uid, chat, data):
         bot.event(con, uid, "rate_reopen" if reopen else "rate_start", s["prof"])
     elif len(parts) == 3 and uid in sessions and sessions[uid].get("token") == parts[1]:
         s = sessions[uid]
+        if mid and s.get("screen_id") and mid != s["screen_id"]:
+            return
         if parts[2] == "cancel":
             clear(uid)
-            bot.send(uid, bot.welcome(con, uid), bot.home_kb(con, uid))
+            show(bot.welcome(con, uid), bot.home_kb(con, uid))
         elif access(bot, con, uid, s):
             advance(bot, con, uid, s, parts[2])
-    else:
-        bot.send(uid, "У этого вопроса уже есть ответ или время истекло. Продолжи с последнего сообщения или начни заново.",
-                 bot.kb([[("К зарплатам", "salary:start")]]))
+    elif not mid or sessions.get(uid, {}).get("screen_id") != mid:
+        show("У этого вопроса уже есть ответ или время истекло. Продолжи с последнего сообщения или начни заново.",
+             bot.kb([[("К зарплатам", "salary:start")]]))
 
 
 def message(bot, con, uid, text, message_id=None):
@@ -618,7 +644,9 @@ def message(bot, con, uid, text, message_id=None):
     if not access(bot, con, uid, s):
         return True
     if text in ("back", "skip"):
-        bot.send(uid, "Введи число или выбери кнопку.")
+        retry = s.copy()
+        prompt(bot, con, uid, retry, "Введи число или выбери кнопку.")
+        sessions[uid] = retry
     else:
         advance(bot, con, uid, dict(s, last_id=message_id) if message_id else s, text)
     return True

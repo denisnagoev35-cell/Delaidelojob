@@ -208,23 +208,24 @@ def kb_preview():
 
 
 def kb_mine():
-    return B.kb([[("✏️ Изменить (заполнить заново)", "an:restart")], [("🗑 Удалить анкету и данные", "an:del")]])
+    return B.kb([[("✏️ Изменить (заполнить заново)", "an:restart")], [("🗑 Удалить анкету и данные", "an:del")],
+                 [("🏠 В меню", "home:start")]])
 
 
 # ---------- соискатель ----------
 
-def start(con, uid, chat_id):
+def start(con, uid, chat_id, mid=None):
     if not allowed(uid):
-        B.send(chat_id, "📝 Анкеты скоро появятся. Пока можно посмотреть вакансии 👇", B.professions_kb(uid))
+        B.edit(chat_id, mid, "📝 Анкеты скоро появятся. Пока можно посмотреть вакансии 👇", B.professions_kb(uid))
         return
     mine = my_anketa(con, uid)
     if mine:
         d = json.loads(mine["data"])
-        B.send(chat_id, "📝 <b>Твоя анкета</b> — так её видят в чате:\n\n" + public_text(d) +
+        B.edit(chat_id, mid, "📝 <b>Твоя анкета</b> — так её видят в чате:\n\n" + public_text(d) +
                "\n\n✏️ Чтобы изменить, заполни заново: старая анкета заменится новой.", kb_mine())
         return
     st_set(con, f"an:{uid}", {})
-    B.send(chat_id, INTRO.format(url=CONSENT_URL),
+    B.edit(chat_id, mid, INTRO.format(url=CONSENT_URL),
            B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], [("Отмена", "an:cancel")]]))
     B.event(con, uid, "anketa_open")
 
@@ -232,6 +233,13 @@ def start(con, uid, chat_id):
 def my_anketa(con, uid):
     return con.execute("SELECT * FROM anketa WHERE user_id=? AND active=1 ORDER BY id DESC LIMIT 1",
                        (uid,)).fetchone()
+
+
+def _question(uid, chat, draft, text, markup=None):
+    mid = draft.get("_mid") if chat == uid else None
+    sent = B.edit(chat, mid, text, markup, strict=True)
+    if chat == uid and isinstance(sent, dict) and sent.get("message_id"):
+        draft["_mid"] = sent["message_id"]
 
 
 def callback(con, cq, uid, chat_id, mid, data):
@@ -244,20 +252,16 @@ def callback(con, cq, uid, chat_id, mid, data):
     user = cq.get("from", {})
     if step == "cancel":
         st_set(con, f"an:{uid}", None)
-        B.edit(chat_id, mid, "Ок, анкету не сохраняю. Вернуться — /anketa")
+        B.edit(chat_id, mid, "Ок, анкету не сохраняю. Вернуться — /anketa",
+               B.kb([[("🏠 В меню", "home:start")]]))
         return
-    if step == "ok":
+    if step in ("ok", "restart"):
         d = {"consent": int(time.time()), "consent_v": CONSENT_VERSION, "uid": uid,
-             "username": user.get("username"), "wait": "name"}
-        B.event(con, uid, "anketa_consent", CONSENT_VERSION)
+             "username": user.get("username"), "wait": "name", "_mid": mid}
+        if step == "ok":
+            B.event(con, uid, "anketa_consent", CONSENT_VERSION)
+        _question(uid, chat_id, d, ASK_NAME)
         st_set(con, f"an:{uid}", d)
-        B.edit(chat_id, mid, ASK_NAME)
-        return
-    if step == "restart":
-        d = {"consent": int(time.time()), "consent_v": CONSENT_VERSION, "uid": uid,
-             "username": user.get("username"), "wait": "name"}
-        st_set(con, f"an:{uid}", d)
-        B.send(chat_id, ASK_NAME)
         return
     if step == "fs":
         followup_subscribe(con, uid, chat_id, mid)
@@ -273,39 +277,40 @@ def callback(con, cq, uid, chat_id, mid, data):
     if not d.get("consent"):
         B.edit(chat_id, mid, "Давай начнём сначала: /anketa")
         return
+    d["_mid"] = mid
     if step == "p" and val in PROF_KEYS:
         d["prof"] = val
         d.pop("prof_text", None)
-        B.edit(chat_id, mid, ASK_EXP, kb_exp())
+        _question(uid, chat_id, d, ASK_EXP, kb_exp())
     elif step == "p" and val == "other":
         d["prof"] = "other"
         d["wait"] = "prof"
-        B.edit(chat_id, mid, "✍️ Напиши, кем хочешь работать, например: <b>сушист</b>, <b>кассир</b>, <b>мойщик посуды</b>")
+        _question(uid, chat_id, d, "✍️ Напиши, кем хочешь работать, например: <b>сушист</b>, <b>кассир</b>, <b>мойщик посуды</b>")
     elif step == "e" and val in B.T.EXPERIENCE:
         d["exp"] = val
-        B.edit(chat_id, mid, ASK_PLACE, kb_place())
+        _question(uid, chat_id, d, ASK_PLACE, kb_place())
     elif step == "w":
         if val == "mo":
             d["wait"] = "city"
-            B.edit(chat_id, mid, ASK_CITY)
+            _question(uid, chat_id, d, ASK_CITY)
         else:
             d["place"] = val
-            B.edit(chat_id, mid, ASK_SAL, kb_sal())
+            _question(uid, chat_id, d, ASK_SAL, kb_sal())
     elif step == "s" and val.isdigit():
         d["salary"] = int(val)
-        B.edit(chat_id, mid, ASK_SCHED, kb_sched())
+        _question(uid, chat_id, d, ASK_SCHED, kb_sched())
     elif step == "g" and val in SCHED_NAMES:
         d["sched"] = val
         d["wait"] = "about"
-        B.edit(chat_id, mid, ASK_ABOUT, kb_skip("about"))
+        _question(uid, chat_id, d, ASK_ABOUT, kb_skip("about"))
     elif step == "skip" and val == "about":
         d.pop("about", None)
         d["wait"] = "photo"
-        B.edit(chat_id, mid, ASK_PHOTO, kb_skip("photo"))
+        _question(uid, chat_id, d, ASK_PHOTO, kb_skip("photo"))
     elif step == "skip" and val == "photo":
         d.pop("photo", None)
         d.pop("wait", None)
-        B.edit(chat_id, mid, ASK_CONTACT, kb_contact(d.get("username")))
+        _question(uid, chat_id, d, ASK_CONTACT, kb_contact(d.get("username")))
     elif step == "c" and val == "tg" and d.get("username"):
         d.pop("phone", None)
         d.pop("wait", None)
@@ -335,46 +340,50 @@ def on_message(con, msg):
     if not w:
         return False
     text = (msg.get("text") or "").strip()
+    def ask(text, markup=None):
+        _question(uid, chat, d, text, markup)
+        st_set(con, f"an:{uid}", d)
+
     if w == "name":
         if not NAME_RE.match(text):
-            B.send(chat, "Напиши просто имя буквами, например: <b>Аня</b>")
+            ask("Напиши просто имя буквами, например: <b>Аня</b>")
             return True
         d["name"] = text.title()
         d.pop("wait", None)
-        B.send(chat, ASK_PROF, kb_prof())
+        ask(ASK_PROF, kb_prof())
     elif w == "prof":
         if not (2 <= len(text) <= 30) or LINK_RE.search(text) or not re.search(r"[A-Za-zА-Яа-яЁё]", text):
-            B.send(chat, "Напиши профессию коротко, до 30 знаков, например: <b>сушист</b>")
+            ask("Напиши профессию коротко, до 30 знаков, например: <b>сушист</b>")
             return True
         d["prof_text"] = text[:1].upper() + text[1:]
         d.pop("wait", None)
-        B.send(chat, ASK_EXP, kb_exp())
+        ask(ASK_EXP, kb_exp())
     elif w == "city":
         city = B.PB.canon_city(text)
         if not city:
-            B.send(chat, "Не нашёл такой город в МО 🙈 Напиши как на карте, например: Красногорск")
+            ask("Не нашёл такой город в МО 🙈 Напиши как на карте, например: Красногорск")
             return True
         d["place"] = "msk" if city == B.PB.MOSCOW else city
         d.pop("wait", None)
-        B.send(chat, ASK_SAL, kb_sal())
+        ask(ASK_SAL, kb_sal())
     elif w == "about":
         if not text:
-            B.send(chat, "Напиши текстом или нажми «Пропустить».", kb_skip("about"))
+            ask("Напиши текстом или нажми «Пропустить».", kb_skip("about"))
             return True
         if LINK_RE.search(text):
-            B.send(chat, "Убери, пожалуйста, телефоны, ники и ссылки — контакты передаём только через "
+            ask("Убери, пожалуйста, телефоны, ники и ссылки — контакты передаём только через "
                          "кнопку «Связаться». Напиши ещё раз:", kb_skip("about"))
             return True
         d["about"] = text[:300]
         d["wait"] = "photo"
-        B.send(chat, ASK_PHOTO, kb_skip("photo"))
+        ask(ASK_PHOTO, kb_skip("photo"))
     elif w == "photo":
         if not msg.get("photo"):
-            B.send(chat, "Пришли одно фото или нажми «Пропустить».", kb_skip("photo"))
+            ask("Пришли одно фото или нажми «Пропустить».", kb_skip("photo"))
             return True
         d["photo"] = msg["photo"][-1]["file_id"]
         d.pop("wait", None)
-        B.send(chat, ASK_CONTACT, kb_contact(d.get("username")))
+        ask(ASK_CONTACT, kb_contact(d.get("username")))
     elif w == "phone":
         c = msg.get("contact")
         if not c or c.get("user_id") != uid:
@@ -384,7 +393,7 @@ def on_message(con, msg):
         d.pop("wait", None)
         B.tg("sendMessage", chat_id=chat, text="✅ Номер получил.", reply_markup={"remove_keyboard": True})
         preview(con, uid, chat, d)
-    st_set(con, f"an:{uid}", d)
+        st_set(con, f"an:{uid}", d)
     return True
 
 
@@ -395,7 +404,10 @@ def preview(con, uid, chat_id, d):
            + (f"@{d['username']}" if not d.get("phone") and d.get("username") else html.escape(d.get("phone") or "")))
     if d.get("photo"):
         B.tg("sendPhoto", chat_id=chat_id, photo=d["photo"], caption="📸 Фото к анкете")
-    B.send(chat_id, txt, kb_preview())
+    if d.get("photo") or d.get("phone"):
+        B.send(chat_id, txt, kb_preview())
+    else:
+        _question(uid, chat_id, d, txt, kb_preview())
     if not my_anketa(con, uid):
         B.event(con, uid, "anketa_preview")
 
@@ -480,7 +492,7 @@ def publish(con, uid, chat_id, d):
         B.send(chat_id,"⚠️ Не удалось подтвердить отправку предыдущей анкеты. Данные сохранены, администратор проверит публикацию.")
         return False
     # The draft remains available if publication is rejected.
-    d = {k:v for k,v in d.items() if k!="wait"}
+    d = {k:v for k,v in d.items() if k not in ("wait", "_mid")}
     st_set(con,f"an:{uid}",d)
     cur=con.execute("INSERT INTO anketa(user_id,data,created,active) VALUES(?,?,?,0)",
                     (uid,json.dumps(d,ensure_ascii=False),int(time.time())))
@@ -732,8 +744,7 @@ def podbor_from_anketa(con, uid, chat_id):
         return
     st = dict(q, done=True)
     B.pb_set(con, uid, st)
-    m = B.send(chat_id, "…")
-    B.pb_show(con, uid, chat_id, m["message_id"], st)
+    B.pb_show(con, uid, chat_id, None, st)
 
 
 def followup_subscribe(con, uid, chat_id, mid):
@@ -919,6 +930,7 @@ def emp_q_title(q):
 def emp_kb_prof():
     rows = [[(prof_name(k), f"ae:p:{k}") for k in PROF_KEYS[i:i + 2]] for i in range(0, len(PROF_KEYS), 2)]
     rows.append([(f"{OTHER_EMOJI} Другие", "ae:p:other"), ("Все профессии", "ae:p:any")])
+    rows.append([("🏠 В меню", "home:start")])
     return B.kb(rows)
 
 
@@ -984,6 +996,7 @@ def emp_show(con, uid, chat_id, mid, q):
     rows.append([{"none": ("🔔 Присылать новые анкеты", "ae:on"), "same": ("🔕 Выключить уведомления", "ae:off"),
                   "other": ("🔔 Присылать по этому запросу", "ae:on")}[state]])
     rows.append([("⚙️ Изменить запрос", "ae:new")])
+    rows.append([("🏠 В меню", "home:start")])
     B.edit(chat_id, mid, "\n".join(lines), B.kb(rows))
     B.event(con, uid, "emp_list", json.dumps(q, ensure_ascii=False))
 
@@ -1010,7 +1023,8 @@ def emp_callback(con, uid, chat_id, mid, data):
     elif step == "w" and "prof" in st:
         if val == "mo":
             st["wait"] = "city"
-            B.edit(chat_id, mid, "🏙 Напишите город, например: <b>Химки</b>")
+            st["_mid"] = mid
+            _question(uid, chat_id, st, "🏙 Напишите город, например: <b>Химки</b>")
         else:
             st["place"] = val
             st["done"] = True
@@ -1047,14 +1061,15 @@ def emp_city(con, msg):
     st = st_get(con, f"ae:{uid}")
     city = B.PB.canon_city((msg.get("text") or "").strip())
     if not city:
-        B.send(chat, "Не нашёл такой город в МО 🙈 Напишите как на карте, например: Красногорск")
+        _question(uid, chat, st, "Не нашёл такой город в МО 🙈 Напишите как на карте, например: Красногорск")
+        st_set(con, f"ae:{uid}", st)
         return True
+    mid = st.pop("_mid", None) if chat == uid else None
     st.pop("wait", None)
     st["place"] = "msk" if city == B.PB.MOSCOW else city
     st["done"] = True
     st_set(con, f"ae:{uid}", st)
-    m = B.send(chat, "…")
-    emp_show(con, uid, chat, m["message_id"], {"prof": st["prof"], "place": st["place"]})
+    emp_show(con, uid, chat, mid, {"prof": st["prof"], "place": st["place"]})
     return True
 
 

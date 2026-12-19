@@ -1,0 +1,115 @@
+import unittest
+from unittest.mock import patch
+import bot as b
+
+
+class NavigationTests(unittest.TestCase):
+    def test_round_trip_in_one_telegram_message(self):
+        screen = {"chat":{"id":1},"message_id":51,"text":"Меню"}
+        def fake(method, **kw):
+            self.assertEqual(method,"editMessageText")
+            self.assertEqual((kw["chat_id"],kw["message_id"]),(1,51))
+            screen.update(text=kw["text"],reply_markup=kw["reply_markup"])
+            return screen
+        def tap(action):
+            options = [item["callback_data"] for row in screen["reply_markup"]["inline_keyboard"]
+                       for item in row if "callback_data" in item]
+            key = next((k for k in options if k == action or
+                        (k.startswith("rc:") and action in k.split(":")[1:])),None)
+            self.assertIsNotNone(key, (action,options))
+            b.on_callback(self.db,{"id":"q","from":{"id":1},"message":screen,"data":key})
+        with patch.object(b,"tg",side_effect=fake), patch.object(b,"_answer"), \
+                patch.object(b,"podbor_allowed",return_value=True), patch.object(b,"member",return_value=True), \
+                patch.object(b.RC,"MODE","on"):
+            screen["reply_markup"]=b.home_kb(self.db,1)
+            for action in ("salary:start","p:barista","r:barista:msk","e:barista:msk:lt1",
+                           "rc:start:barista:msk:lt1","hour"):
+                tap(action)
+            b.RC.message(b,self.db,1,"350",52)
+            for action in ("12","15","skip","jobs","result","jobs","pb:start","home:start","emp","home:start"):
+                tap(action)
+            self.assertEqual(screen["text"],b.welcome(self.db,1))
+            self.assertEqual(b.RC.last(self.db,1)["rate"],350)
+
+    def test_referral_uses_menu_but_preserves_announcement(self):
+        iv = b.IV
+        with patch.object(iv,"MODE","on"), patch.object(iv,"month_closed",return_value=False), \
+                patch.object(b,"edit") as edit, patch.object(b,"send") as send:
+            for source in ("menu","salary","jobs"):
+                for action in ("open","terms","back"):
+                    iv.callback(self.db,1,1,13,"iv:"+action+":"+source)
+                    self.assertEqual(edit.call_args.args[:2],(1,13))
+                self.assertIn("iv:home",str(edit.call_args))
+            send.assert_not_called()
+            iv.callback(self.db,1,1,13,"iv:open:ann")
+            send.assert_called_once()
+
+    def test_application_manual_entries_and_preview(self):
+        an = b.AN
+        def tap(action):
+            an.callback(self.db, {"from":{"id":1,"username":"example"}},1,1,7,"an:"+action)
+        def enter(text):
+            self.assertTrue(an.on_message(self.db, {"chat":{"id":1},"from":{"id":1},"text":text}))
+        with patch.object(an,"MODE","on"), patch.object(b,"send") as send, \
+                patch.object(b,"edit",return_value={"message_id":7}) as edit:
+            an.start(self.db,1,1,7)
+            tap("ok")
+            enter("123")
+            enter("Анна")
+            tap("p:other")
+            enter("Сушист")
+            tap("e:lt1")
+            tap("w:mo")
+            enter("???")
+            enter("Химки")
+            tap("s:4000")
+            tap("g:"+next(iter(an.SCHED_NAMES)))
+            enter("Люблю готовить")
+            tap("skip:photo")
+            tap("c:tg")
+            self.assertIn("Проверь анкету",edit.call_args.args[2])
+            self.assertIn("Химки",edit.call_args.args[2])
+            tap("restart")
+            self.assertEqual(an.st_get(self.db,"an:1")["wait"],"name")
+            tap("cancel")
+            self.assertFalse(an.waiting(self.db,1))
+            self.assertTrue(all(c.args[:2]==(1,7) for c in edit.call_args_list))
+            send.assert_not_called()
+
+    def test_employer_city(self):
+        an = b.AN
+        with patch.object(b,"edit",return_value={"message_id":15}) as edit, patch.object(b,"send") as send:
+            for action in ("ae:start","ae:p:bar","ae:w:mo"):
+                an.emp_callback(self.db,1,1,15,action)
+            for city in ("???","Химки"):
+                an.emp_city(self.db,{"chat":{"id":1},"from":{"id":1},"text":city})
+            self.assertEqual(an.st_get(self.db,"ae:1")["place"],"Химки")
+            self.assertTrue(all(c.args[:2]==(1,15) for c in edit.call_args_list))
+            send.assert_not_called()
+
+    def setUp(self):
+        self.db = b.db_connect(":memory:")
+        self.addCleanup(self.db.close)
+        for mod in (b.AN, b.IV, b.RM, b.PO, b.ZP):
+            mod.init(b)
+        b.touch_user(self.db, 1)
+
+    def test_search_from_menu_and_manual_city(self):
+        cq = {"id":"q", "from":{"id":1}, "data":"pb:start",
+              "message":{"message_id":30, "text":"Меню", "chat":{"id":1},
+                         "reply_markup":b.kb([[b.PODBOR_BTN],[("Меню","home:start")]])}}
+        msg = {"chat":{"id":1},"from":{"id":1},"message_id":31}
+        with patch.object(b,"_answer"), patch.object(b,"podbor_allowed",return_value=True), \
+                patch.object(b,"send") as send, patch.object(b,"edit",return_value={"message_id":30}) as edit:
+            b.on_callback(self.db,cq)
+            self.assertEqual(edit.call_args.args[:2],(1,30))
+            b.pb_callback(self.db,1,1,30,"pb:p:bar")
+            b.pb_callback(self.db,1,1,30,"pb:w:mo")
+            b.pb_city_text(self.db,msg,"???")
+            self.assertIn("pb:b:w", str(edit.call_args))
+            b.pb_city_text(self.db,msg,"Химки")
+            self.assertIn("3/5", edit.call_args.args[2])
+            self.assertTrue(all(c.args[:2]==(1,30) for c in edit.call_args_list))
+            self.assertNotIn("city_mid", b.pb_get(self.db,1))
+            send.assert_not_called()
+

@@ -215,9 +215,12 @@ def announcement(price=PRICE):
 
 
 def ann_kb(src="ann"):
-    return B.kb([[("💸 Хочу участвовать", "iv:get:" + src)],
-                 [("ℹ️ Условия и выплаты", "iv:terms:" + src)],
-                 [("Не интересно", "iv:no")]])
+    rows = [[("💸 Хочу участвовать", "iv:get:" + src)],
+            [("ℹ️ Условия и выплаты", "iv:terms:" + src)],
+            [("Не интересно", "iv:no")]]
+    if src in ("menu", "salary", "jobs"):
+        rows.append([("🏠 В меню", "iv:home")])
+    return B.kb(rows)
 
 
 def post_preview_allowed(uid, chat_id):
@@ -364,7 +367,7 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
     else:
         t, markup = screen(con, ln), screen_kb(ln)
     if mid:
-        B.edit(chat_id, mid, t, markup)
+        B.edit(chat_id, mid, t, markup or B.kb([[("🏠 В меню", "iv:home")]]))
     else:
         B.send(chat_id, t, markup)
 
@@ -402,7 +405,7 @@ def callback(con, uid, chat_id, mid, data):
     if action == "no":
         _ann_mark(con, uid, "no")
         B.event(con, uid, "invite_ann_no")
-        B.edit(chat_id, mid, "Понял, больше не напомню 👍")
+        B.edit(chat_id, mid, "Понял, больше не напомню 👍", B.kb([[("🏠 В меню", "iv:home")]]))
     elif action == "home":
         B.edit(chat_id, mid, "Главное меню", B.home_kb(con, uid))
     elif action == "terms":
@@ -438,7 +441,8 @@ def callback(con, uid, chat_id, mid, data):
         if action in ("open", "more", "index_more"):
             B.event(con, uid, "invite_ann_more" if action == "more" else "invite_open", src)
         view = "wallet" if src == "wallet" else action
-        open_screen(con, uid, chat_id, None if action == "open" else mid, source=src, view=view)
+        separate = action == "open" and src not in ("menu", "salary", "jobs")
+        open_screen(con, uid, chat_id, None if separate else mid, source=src, view=view)
 
 
 def _notify(uid, text, markup=None):

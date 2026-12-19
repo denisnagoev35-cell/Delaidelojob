@@ -8,6 +8,42 @@ import salary_compare as rc
 
 
 class RateTests(unittest.TestCase):
+    def test_edit_fallback_and_input_replay(self):
+        with patch.object(b,"member",return_value=True), patch.object(b,"tg") as tg:
+            tg.side_effect = [b.TgError("Bad Request: message to edit not found"), {"message_id":51}]
+            rc.callback(b,self.db,1,1,"rc:start:cook:msk:1to3",41)
+            self.assertEqual([x.args[0] for x in tg.call_args_list], ["editMessageText","sendMessage"])
+            tg.side_effect = None
+            tg.return_value = {"message_id":51}
+            old = rc.sessions[1]["token"]
+            rc.callback(b,self.db,1,1,"rc:"+old+":shift",51)
+            rc.message(b,self.db,1,"4000",52)
+            rc.message(b,self.db,1,"4000",52)
+            rc.callback(b,self.db,1,1,"rc:"+old+":shift",51)
+            self.assertEqual(tg.call_count,4)
+            self.assertEqual(tg.call_args.kwargs["message_id"],51)
+            tg.side_effect=b.TgError("timeout")
+            with self.assertRaises(b.TgError):
+                rc.message(b,self.db,1,"12",53)
+            self.assertEqual(rc.sessions[1]["step"],"hours")
+            self.assertEqual(tg.call_count,5)
+            tg.side_effect=b.TgError("message is not modified")
+            rc.message(b,self.db,1,"12",54)
+            self.assertEqual(rc.sessions[1]["step"],"shifts")
+            self.assertEqual(tg.call_count,6)
+
+    def test_full_and_subscription_resume_edit_same_screen(self):
+        with patch.object(b,"member",return_value=False) as member, patch.object(b,"edit") as edit, \
+                patch.object(b,"send") as send, patch.object(b,"_answer"), patch.object(b,"full_text",return_value="FULL"):
+            rc.callback(b,self.db,1,1,"rc:start:cook:msk:1to3",43)
+            member.return_value=True
+            rc.resume(b,self.db,1)
+            self.assertEqual(rc.sessions[1]["screen_id"],43)
+            b.on_callback(self.db,{"id":"q","from":{"id":1},"data":"f:cook",
+                "message":{"message_id":43,"text":"Сравнение","chat":{"id":1},"reply_markup":edit.call_args.args[3]}})
+            self.assertEqual(edit.call_args.args[:3],(1,43,"FULL"))
+            send.assert_not_called()
+
     def test_jobs_navigation(self):
         def tap(data):
             b.on_callback(self.db, {"id":"q", "from":{"id":1}, "data":data,
@@ -21,7 +57,7 @@ class RateTests(unittest.TestCase):
             for matches in ([], ["Вакансия"], ["Вакансия"]*5, None):
                 jobs.return_value = matches
                 tap("rc:jobs:" + s["revision"])
-                rows = send.call_args.args[2]["inline_keyboard"]
+                rows = edit.call_args.args[3]["inline_keyboard"]
                 self.assertEqual([[x["text"] for x in row] for row in rows],
                                  [[b.PODBOR_BTN[0]], ["⬅️ К расчёту", "🏠 В меню"]])
                 self.assertEqual(rows[0][0]["callback_data"], "pb:start")
@@ -29,23 +65,24 @@ class RateTests(unittest.TestCase):
                 rc.clear(1)
                 tap(back)
                 self.assertEqual(rc.sessions[1]["step"], "done")
-                self.assertIn("3 000 ₽ за смену", send.call_args.args[1])
-                self.assertIn("Изменить ставку", str(send.call_args))
-                self.assertNotIn("Добавить мои данные", str(send.call_args))
+                self.assertIn("3 000 ₽ за смену", edit.call_args.args[2])
+                self.assertIn("Изменить ставку", str(edit.call_args))
+                self.assertNotIn("Добавить мои данные", str(edit.call_args))
+                send.assert_not_called()
                 tap(home)
                 edit.assert_called_with(1, 21, b.welcome(self.db, 1), b.home_kb(self.db, 1))
                 self.assertNotIn(1, rc.sessions)
                 self.assertEqual(rc.last(self.db, 1)["revision"], s["revision"])
             member.return_value = False
             tap(back)
-            self.assertIn("Подпишись", send.call_args.args[1])
+            self.assertIn("Подпишись", edit.call_args.args[2])
             member.return_value = True
             rc.remember(self.db, 1, dict(s, revision="b"*16))
             tap(back)
-            self.assertIn("заменён", send.call_args.args[1])
+            self.assertIn("заменён", edit.call_args.args[2])
             tap("rc:forget:" + "b"*16)
             tap(back)
-            self.assertIn("удалён", send.call_args.args[1])
+            self.assertIn("удалён", edit.call_args.args[2])
 
     def click(self, action):
         rc.callback(b, self.db, 1, 1, "rc:" + rc.sessions[1]["token"] + ":" + action)
@@ -220,14 +257,16 @@ class RateTests(unittest.TestCase):
             msg("20")
             token=rc.sessions[1]["token"]
             cb("rc:"+token+":skip")
-            self.assertIn("3 500 ₽ за смену",send.call_args.args[1])
-            self.assertNotIn("Сравнить по твоему графику",str(send.call_args))
+            self.assertIn("3 500 ₽ за смену",edit.call_args.args[2])
+            self.assertNotIn("Сравнить по твоему графику",str(edit.call_args))
             self.assertIsNone(self.db.execute("select 1 from sqlite_master where name='rate_answers'").fetchone())
             save = "rc:"+rc.sessions[1]["token"]+":save"
             cb(save)
             cb(save)
             self.assertEqual(self.db.execute("select count(*) from rate_answers").fetchone()[0],1)
             self.assertNotIn("3500",str([tuple(x) for x in self.db.execute("select * from events")]))
+            send.assert_not_called()
+            self.assertTrue(all(call.args[:2] == (1, 1) for call in edit.call_args_list))
             cb("home:start")
             self.assertNotIn(1,rc.sessions)
 

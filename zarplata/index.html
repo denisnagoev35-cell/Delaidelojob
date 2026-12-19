@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,500;0,700;1,800;1,900&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700;800;900&amp;display=swap" rel="stylesheet">
 <style>
 :root{--y:#FFC603;--y2:#FFD84D;--bk:#0B0B0B;--bk2:#151515;--ln:#262626;--tx:#F5F5F5;--mut:#B5B5B5}
 *{box-sizing:border-box}
@@ -116,16 +116,18 @@ function ddGo(ev, a, g){
 </script>
 <noscript><div><img src="https://top-fwz1.mail.ru/counter?id=3809428;js=na" style="position:absolute;left:-9999px;" alt="Top.Mail.Ru" /></div></noscript>
 <!-- /Top.Mail.Ru counter -->
+<link rel="stylesheet" href="/design.css">
 </head>
-<body>
+<body class="calc">
+<header class="mast"><a href="/" class="brand"><strong class="mark">ДЕЛАЙ<br><span>ДЕЛО <b>JOB</b></span></strong></a><nav aria-label="Разделы сайта"><a href="/rabota/">По городам</a><a href="/zarplata/">Калькулятор зарплат</a><a href="/schools/">Для школ</a></nav><a class="open" href="https://t.me/delaidelo24bot?start=site_main">Открыть бота <span aria-hidden="true">↗</span></a></header>
 <main>
-  <div class="top"><img src="/favicon-120.png" alt="" width="44" height="44"><div><b>ЗАРПЛАТЫ HORECA</b><span>МОСКВА И МО · ДЕЛАЙ ДЕЛО JOB</span></div></div>
 
-  <h1>Сколько тебе <em>должны платить?</em></h1>
+
+  <div class="calc-grid"><div class="calc-head"><p class="kicker">Москва и Подмосковье</p><h1>Сколько тебе <em>должны платить?</em></h1>
   <p class="lead">Узнай реальную зарплату по своей профессии и найди свежие вакансии в Москве и МО. Бесплатно.</p>
   <p class="live" id="live" hidden><i></i><span id="live-t"></span></p>
 
-  <p class="step"><i>1</i> Нажми на свою профессию 👇</p>
+  <img class="crew" src="/img/team-a.jpg" alt="" width="1774" height="887"></div><div class="picker"><p class="step"><i>1</i> Нажми на свою профессию 👇</p>
 
   <div class="chips hint" role="group" aria-label="Профессия" id="profs"></div>
 
@@ -153,7 +155,7 @@ function ddGo(ev, a, g){
     <a class="btn btn-sec" id="ch-btn" href="https://t.me/+akMUlEWleh45ZWEy" onclick="return ddGo(event,this,'channel_click')">Смотреть все вакансии в канале →</a>
   </div>
 
-  <footer><span id="f-src">Цифры — по вакансиям канала @delaidelojob за ноябрь 2026.</span> Точная оплата указана в каждой вакансии.<br><a href="/privacy.html">Политика конфиденциальности</a> · ИНН 712701088690</footer>
+  </div></div><footer><span id="f-src">Цифры — по вакансиям канала @delaidelojob за ноябрь 2026.</span> Точная оплата указана в каждой вакансии.<br><a href="/privacy.html">Политика конфиденциальности</a> · ИНН 712701088690</footer>
 </main>
 <script>
 var P=[

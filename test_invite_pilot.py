@@ -15,7 +15,9 @@ class InvitePilotTest(unittest.TestCase):
     def setUp(self):
         self.db = bot.db_connect(":memory:")
         self.addCleanup(self.db.close)
-        self.enterContext(patch.object(posting, "_qcols", set()))
+        cols = patch.object(posting, "_qcols", set())
+        cols.start()
+        self.addCleanup(cols.stop)
         invite.init(bot)
 
     def test_index_preview_is_private_and_opens_the_program(self):

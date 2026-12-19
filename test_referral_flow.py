@@ -1,5 +1,6 @@
 """Private in-memory scenarios. No Telegram requests or live payouts."""
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 import bot
 import invite as iv
@@ -10,16 +11,18 @@ class Flow(unittest.TestCase):
     def setUp(self):
         self.db = bot.db_connect(":memory:")
         self.addCleanup(self.db.close)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         self.t = 1800000000
         for obj, key, value in [(iv, "B", bot), (iv, "MODE", "on"), (iv, "_con", self.db),
                                 (bot, "ADMIN_IDS", {99}), (bot, "CHANNEL", "@delaidelojob")]:
-            self.enterContext(patch.object(obj, key, value))
-        self.send = self.enterContext(patch.object(bot, "send"))
-        self.edit = self.enterContext(patch.object(bot, "edit"))
-        self.tg = self.enterContext(patch.object(bot, "tg", return_value={"invite_link":"https://t.me/+first"}))
-        self.member = self.enterContext(patch.object(bot, "member", return_value=True))
-        self.enterContext(patch.object(iv, "_now", return_value=self.t))
-        self.clock = self.enterContext(patch.object(bot, "msk_now"))
+            stack.enter_context(patch.object(obj, key, value))
+        self.send = stack.enter_context(patch.object(bot, "send"))
+        self.edit = stack.enter_context(patch.object(bot, "edit"))
+        self.tg = stack.enter_context(patch.object(bot, "tg", return_value={"invite_link":"https://t.me/+first"}))
+        self.member = stack.enter_context(patch.object(bot, "member", return_value=True))
+        stack.enter_context(patch.object(iv, "_now", return_value=self.t))
+        self.clock = stack.enter_context(patch.object(bot, "msk_now"))
         self.clock.return_value.tm_hour = 14
         iv.start_immediate(self.db)
         self.add(1)

@@ -225,6 +225,12 @@ def window(snap, key):
     return f"{days} дней" if days else "весь архив"
 
 
+def period_label(s, snap):
+    date = time.strftime("%d.%m.%Y", time.gmtime(snap["stamp"] + 10800))
+    period = window(snap, f"{s['prof']}:msk:{s['unit']}")
+    return f"весь архив на {date}" if period == "весь архив" else f"{period} на {date}"
+
+
 def report(s, snap):
     rate, hours, shifts = s["rate"], s["hours"], s["shifts"]
     unit = s["unit"]
@@ -252,25 +258,24 @@ def report(s, snap):
         higher_count = sum(round(v - rate, 8) > 0 for v in values)
         lines += [f"Медиана по Москве — <b>{number(med)} ₽ {ZP.UNIT_TXT[unit]}</b>",
                   f"Твоя ставка {verdict}.",
-                  f"Ставок выше твоей — {higher_count} из {n} ({higher_count/n:.0%})."]
+                  f"Ставки выше твоей в архиве — {higher_count} из {n} ({higher_count/n:.0%})."]
         if diff:
             lines.append(f"Разница — ≈ {number(abs(diff))} ₽ {ZP.UNIT_TXT[unit]}.")
-        lines += ["", f"Выборка — {n} объявлений, {level}.",
+        lines += ["", f"Москва · {period_label(s, snap)} · {level}.",
+                  "В статистику входят и закрытые вакансии.",
                   "Сравниваем предложения без чаевых и процентов. Для вилки берём середину, для одной границы — её значение."]
         if unit == "shift":
             lines.append("Смены у работодателей могут отличаться по длительности.")
         elif unit == "month":
             lines.append("Графики у работодателей могут отличаться.")
         share = f"Моя ставка {verdict} по вакансиям Москвы ({name}). А твоя?"
-    if snap:
-        date = time.strftime("%d.%m.%Y", time.gmtime(snap["stamp"] + 10800))
-        period = window(snap, f"{s['prof']}:msk:{unit}")
-        lines.append(f"Вакансии Москвы · {period} на {date}.")
+    if snap and n < max(5, ZP.MIN):
+        lines.append(f"Москва · {period_label(s, snap)}.")
     lines.append("Сумму твоей ставки в сообщение для друзей не включаем.")
     return "\n".join(lines), share
 
 
-def higher(bot, con, s):
+def matching_jobs(bot, con, s):
     q = dict(prof=s["prof"], place="msk" if s["reg"] == "msk" else "any",
              exp=s["exp"], schedule="any", salary=0)
     exact, _ = PB.match(con, q)
@@ -292,8 +297,37 @@ def higher(bot, con, s):
         out.append(f'<a href="{bot.post_link(r["message_id"])}">{title}</a> · {html.escape(PB.salary_str(r))}')
         if len(out) == 5:
             break
-    return "🔎 <b>Ставки выше твоей за последние 7 дней</b>\n\n" + (
-        "\n\n".join(out) or "Пока нет открытых вакансий с подтверждённой ставкой выше твоей по этим условиям.")
+    return out
+
+
+def check_jobs(bot, con, s):
+    try:
+        return matching_jobs(bot, con, s)
+    except Exception:
+        log.exception("Could not check current vacancies")
+        return None
+
+
+def jobs_status(s, jobs):
+    if jobs is None:
+        return "Не удалось проверить открытые вакансии. Попробуй ещё раз чуть позже."
+    return ("🔎 За последние 7 дней открытых вакансий под твои условия "
+            f"с подтверждённой ставкой выше {number(s['rate'])} ₽ {ZP.UNIT_TXT[s['unit']]} пока не нашлось. "
+            "Следи за новыми предложениями в канале.")
+
+
+def higher(bot, con, s):
+    jobs = check_jobs(bot, con, s)
+    if jobs:
+        return "🔎 <b>Ставки выше твоей за последние 7 дней</b>\n\n" + "\n\n".join(jobs)
+    snap = current(con)
+    observations, _ = sample(snap, s)
+    title = f"{T.PROFESSIONS[s['prof']]['name']} · {T.REGIONS[s['reg']]}"
+    if len(observations) >= max(5, ZP.MIN):
+        med = ZP._q([r[0] for r in observations], .5)
+        title += (f"\n\n{number(med)} ₽ {ZP.UNIT_TXT[s['unit']]} — медиана по Москве "
+                  f"({period_label(s, snap)}). В расчёт входят и закрытые вакансии.")
+    return title + "\n\n" + jobs_status(s, jobs)
 
 
 def clear(uid):
@@ -348,7 +382,8 @@ def access(bot, con, uid, s):
     if member is True:
         return True
     # Forget any entered financial data. Keep only the route for a fresh start.
-    retry = "rc:last" if s.get("revision") else f"rc:start:{s['prof']}:{s['reg']}:{s['exp']}"
+    action = "new" if s.get("restart") else "start"
+    retry = "rc:last" if s.get("revision") else f"rc:{action}:{s['prof']}:{s['reg']}:{s['exp']}"
     clear(uid)
     rows = []
     if member is False:
@@ -380,7 +415,20 @@ def prompt(bot, con, uid, s):
     def cb(arg):
         return f"rc:{s['token']}:{arg}"
     rows = []
-    if step == "unit":
+    if step == "prof":
+        p, r, e = s["restart"]
+        text = (f"Последний выбор — {T.PROFESSIONS[p]['name']} · {T.REGIONS[r]} · {T.EXPERIENCE[e]}.\n\n"
+                "Оставить эти условия или выбрать профессию заново?")
+        rows.append([("✅ Оставить эти условия", cb("keep"))])
+        options = [(v["emoji"] + " " + v["name"], cb(k))
+                   for k, v in T.PROFESSIONS.items() if k in ZP.EXTRA]
+        rows.extend(options[i:i+2] for i in range(0, len(options), 2))
+    elif step in ("reg", "exp"):
+        text = T.PROFESSIONS[s["prof"]]["name"] + "\n\n"
+        text += "Где ищешь работу?" if step == "reg" else "Какой у тебя опыт в этой профессии?"
+        choices = T.REGIONS if step == "reg" else T.EXPERIENCE
+        rows.extend([(title, cb(k))] for k, title in choices.items())
+    elif step == "unit":
         text = "📊 <b>Сравним ставку с вакансиями канала</b>\n\nКак тебе платят? Указывай только фиксированную часть."
         text += "\n\nПоследний расчёт сохранится в твоём профиле. Его можно удалить в любой момент."
         rows.append([(title, cb(k)) for k, title in UNITS.items()])
@@ -398,7 +446,11 @@ def prompt(bot, con, uid, s):
         text, share = report(s, snap)
         url = "https://t.me/share/url?" + urlencode({"url": f"https://t.me/{bot.BOT_USERNAME}?start=salary_compare", "text": share})
         if bot.podbor_allowed(uid):
-            rows.append([("🔥 Вакансии со ставкой выше", cb("jobs"))])
+            jobs = check_jobs(bot, con, s)
+            if not jobs:
+                text += "\n\n" + jobs_status(s, jobs)
+            rows.append([("🔥 Вакансии со ставкой выше" if jobs else "🔄 Проверить новые вакансии",
+                          "rc:jobs:" + s["revision"])])
         rows.append([("📤 Поделиться результатом", url)])
         if not s.get("saved"):
             text += "\n\nПо желанию добавь в статистику профессию, регион, опыт, ставку, график и доплаты без имени и Telegram ID."
@@ -408,7 +460,7 @@ def prompt(bot, con, uid, s):
         rows.append([("✏️ Изменить ставку", cb("change")), ("🔄 Заново", f"rc:new:{s['prof']}:{s['reg']}:{s['exp']}")])
         rows.append([("🗑 Удалить мой расчёт", "rc:forget:" + s["revision"])])
         rows.append([("🔓 Полный разбор", "f:" + s["prof"])])
-    if step != "done" and step != "unit":
+    if step not in ("done", "prof") and (step != "unit" or s.get("restart")):
         rows.append([("⬅️ Назад", cb("back"))])
     rows.append([("🏠 В меню" if step == "done" else "Отмена", cb("cancel"))])
     sent = bot.send(uid, text, bot.kb(rows))
@@ -416,7 +468,7 @@ def prompt(bot, con, uid, s):
         s["last_id"] = sent["message_id"]
 
 
-STEPS = ("unit", "rate", "hours", "shifts", "tips", "done")
+STEPS = ("prof", "reg", "exp", "unit", "rate", "hours", "shifts", "tips", "done")
 
 
 def advance(bot, con, uid, s, value):
@@ -425,11 +477,21 @@ def advance(bot, con, uid, s, value):
     if step != "done":
         s = s.copy()
     i = STEPS.index(step)
-    if value == "back" and 0 < i < 5:
+    if value == "back" and 0 < i < len(STEPS)-1:
         if s.pop("changing", False):
             callback(bot, con, uid, uid, "rc:last")
             return
-        s["step"] = STEPS[i-1]
+        if step == "unit" and not s.get("restart"):
+            return
+        s["step"] = "prof" if step == "unit" and s.pop("kept", False) else STEPS[i-1]
+    elif step == "prof" and value == "keep":
+        s.update(zip(FIELDS[:3], s["restart"]))
+        s.update(step="unit", kept=True)
+    elif step in ("prof", "reg", "exp"):
+        if value not in {"prof": ZP.EXTRA, "reg": T.REGIONS, "exp": T.EXPERIENCE}[step]:
+            return
+        s[step] = value
+        s["step"] = STEPS[i+1]
     elif step == "unit":
         if value not in UNITS:
             return
@@ -488,6 +550,13 @@ def callback(bot, con, uid, chat, data):
         return
     expire()
     parts = data.split(":")
+    if len(parts) == 3 and parts[1] == "jobs" and bot.podbor_allowed(uid):
+        saved = last(con, uid)
+        if not saved or saved["revision"] != parts[2]:
+            bot.send(uid, "Этот расчёт уже удалён или заменён.", bot.home_kb(con, uid))
+        elif access(bot, con, uid, saved):
+            advance(bot, con, uid, saved, "jobs")
+        return
     if len(parts) == 3 and parts[1] == "forget":
         saved = last(con, uid)
         if saved and saved["revision"] == parts[2]:
@@ -507,6 +576,8 @@ def callback(bot, con, uid, chat, data):
         reopen = data == "rc:last" or (parts[1] == "start" and previous and
                    [previous[k] for k in FIELDS[:3]] == parts[2:])
         s = previous if reopen else dict(zip(FIELDS[:3], parts[2:]), step="unit")
+        if parts[1] == "new":
+            s.update(step="prof", restart=tuple(parts[2:]))
         if not s:
             bot.send(uid, "Сохранённого расчёта пока нет.", bot.home_kb(con, uid))
             return
@@ -531,7 +602,7 @@ def callback(bot, con, uid, chat, data):
 def message(bot, con, uid, text, message_id=None):
     expire()
     s = sessions.get(uid)
-    if not s or s["step"] in ("locked", "done", "unit") or not text:
+    if not s or s["step"] in ("locked", "done", "unit", "prof", "reg", "exp") or not text:
         return False
     if not allowed(bot, uid):
         clear(uid)

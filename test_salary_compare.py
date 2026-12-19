@@ -8,6 +8,74 @@ import salary_compare as rc
 
 
 class RateTests(unittest.TestCase):
+    def click(self, action):
+        rc.callback(b, self.db, 1, 1, "rc:" + rc.sessions[1]["token"] + ":" + action)
+
+    def test_restart_switch_back_keep_cancel_and_replace(self):
+        rc.remember(self.db, 1, dict(self.s, revision="a"*16, saved=True))
+        with patch.object(b, "member", return_value=True), patch.object(b, "send") as send:
+            restart = "rc:new:cook:msk:1to3"
+            rc.callback(b, self.db, 1, 1, restart)
+            self.assertIn("Бариста", str(send.call_args))
+            self.assertNotIn("courier", str(send.call_args))
+            stale = rc.sessions[1]["token"]
+            self.click("keep")
+            self.assertEqual(rc.sessions[1]["step"], "unit")
+            self.click("back")
+            self.click("barista")
+            rc.callback(b, self.db, 1, 1, f"rc:{stale}:cook")
+            self.assertEqual(rc.sessions[1]["prof"], "barista")
+            self.click("mo")
+            self.click("cancel")
+            self.assertEqual(rc.last(self.db, 1)["prof"], "cook")
+            rc.callback(b, self.db, 1, 1, restart)
+            for action in ("barista", "mo", "none", "back", "back", "msk", "lt1", "hour"):
+                self.click(action)
+            rc.message(b, self.db, 1, "350")
+            for action in ("12", "15", "skip"):
+                self.click(action)
+            s = rc.last(self.db, 1)
+            self.assertEqual([s[k] for k in rc.FIELDS], ["barista","msk","lt1","hour",350,12,15,None])
+            self.assertFalse(s["saved"])
+
+    def test_archive_empty_then_open_closed_expired_session_and_revoked(self):
+        for i in range(1,7):
+            self.put(i, 4800, age=10)
+        self.put(7, 3000)
+        rc.bootstrap(self.db)
+        s = dict(self.s, step="done", revision="a"*16)
+        rc.remember(self.db, 1, s)
+        with patch.object(b, "podbor_allowed", return_value=True), patch.object(b, "send") as send, \
+                patch.object(b, "member", return_value=True) as member, patch.object(b, "post_link", return_value="https://t.me/test/8"):
+            rc.prompt(b, self.db, 1, s)
+            for term in ("весь архив", "закрытые вакансии", "7 дней", "выше 3 000", "Проверить новые вакансии"):
+                self.assertIn(term, str(send.call_args))
+            self.assertNotIn("🔥", str(send.call_args))
+            data = send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"]
+            self.put(8, 5100)
+            rc.callback(b, self.db, 1, 1, data)
+            self.assertIn("test/8", send.call_args.args[1])
+            rc.prompt(b, self.db, 1, s)
+            self.assertIn("🔥", str(send.call_args))
+            self.db.execute("UPDATE posts SET closed=1 WHERE message_id=8")
+            rc.callback(b, self.db, 1, 1, data)
+            self.assertNotIn("test/8", send.call_args.args[1])
+            self.assertIn("4 800 ₽ за смену — медиана", send.call_args.args[1])
+            member.return_value = False
+            rc.callback(b, self.db, 1, 1, data)
+            self.assertIn("Подпишись", send.call_args.args[1])
+            member.return_value = True
+            rc.remember(self.db, 1, dict(s, revision="b"*16))
+            rc.callback(b, self.db, 1, 1, data)
+            self.assertIn("заменён", send.call_args.args[1])
+
+    def test_search_failure_is_not_no_vacancies(self):
+        with patch.object(b, "podbor_allowed", return_value=True), patch.object(b, "send") as send, \
+                patch.object(rc.PB, "match", side_effect=RuntimeError), self.assertLogs(rc.log):
+            rc.prompt(b, self.db, 1, dict(self.s, step="done", revision="a"*16))
+            self.assertIn("Не удалось проверить", send.call_args.args[1])
+            self.assertNotIn("не нашлось", send.call_args.args[1])
+
     def setUp(self):
         self.db = b.db_connect(":memory:")
         self.addCleanup(self.db.close)

@@ -8,6 +8,45 @@ import salary_compare as rc
 
 
 class RateTests(unittest.TestCase):
+    def test_jobs_navigation(self):
+        def tap(data):
+            b.on_callback(self.db, {"id":"q", "from":{"id":1}, "data":data,
+                                    "message":{"chat":{"id":1}, "message_id":21}})
+
+        s = dict(self.s, revision="a"*16, saved=True)
+        rc.remember(self.db, 1, s)
+        with patch.object(b, "podbor_allowed", return_value=True), patch.object(b, "_answer"), \
+                patch.object(b, "member", return_value=True) as member, patch.object(b, "send") as send, \
+                patch.object(b, "edit") as edit, patch.object(rc, "matching_jobs") as jobs:
+            for matches in ([], ["Вакансия"], ["Вакансия"]*5, None):
+                jobs.return_value = matches
+                tap("rc:jobs:" + s["revision"])
+                rows = send.call_args.args[2]["inline_keyboard"]
+                self.assertEqual([[x["text"] for x in row] for row in rows],
+                                 [[b.PODBOR_BTN[0]], ["⬅️ К расчёту", "🏠 В меню"]])
+                self.assertEqual(rows[0][0]["callback_data"], "pb:start")
+                back, home = [x["callback_data"] for x in rows[1]]
+                rc.clear(1)
+                tap(back)
+                self.assertEqual(rc.sessions[1]["step"], "done")
+                self.assertIn("3 000 ₽ за смену", send.call_args.args[1])
+                self.assertIn("Изменить ставку", str(send.call_args))
+                self.assertNotIn("Добавить мои данные", str(send.call_args))
+                tap(home)
+                edit.assert_called_with(1, 21, b.welcome(self.db, 1), b.home_kb(self.db, 1))
+                self.assertNotIn(1, rc.sessions)
+                self.assertEqual(rc.last(self.db, 1)["revision"], s["revision"])
+            member.return_value = False
+            tap(back)
+            self.assertIn("Подпишись", send.call_args.args[1])
+            member.return_value = True
+            rc.remember(self.db, 1, dict(s, revision="b"*16))
+            tap(back)
+            self.assertIn("заменён", send.call_args.args[1])
+            tap("rc:forget:" + "b"*16)
+            tap(back)
+            self.assertIn("удалён", send.call_args.args[1])
+
     def click(self, action):
         rc.callback(b, self.db, 1, 1, "rc:" + rc.sessions[1]["token"] + ":" + action)
 

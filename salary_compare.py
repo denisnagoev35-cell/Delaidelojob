@@ -502,7 +502,9 @@ def advance(bot, con, uid, s, value):
             prompt(bot, con, uid, changed)
             sessions[uid] = changed
         elif value == "jobs" and bot.podbor_allowed(uid):
-            bot.send(uid, higher(bot, con, s), bot.kb([[bot.PODBOR_BTN]]))
+            rows = [[bot.PODBOR_BTN],
+                    [("⬅️ К расчёту", "rc:result:" + s["revision"]), ("🏠 В меню", "home:start")]]
+            bot.send(uid, higher(bot, con, s), bot.kb(rows))
         elif value == "save" and not s.get("saved"):
             record = [s[k] for k in FIELDS]
             con.execute("CREATE TABLE IF NOT EXISTS rate_answers(month TEXT, prof TEXT, region TEXT,"
@@ -567,13 +569,17 @@ def callback(bot, con, uid, chat, data):
         else:
             bot.send(uid, "Этот расчёт уже удалён или заменён.")
         return
-    if data == "rc:last" or (len(parts) == 5 and parts[1] in ("start", "new") and button(bot, uid, *parts[2:])):
+    result = len(parts) == 3 and parts[1] == "result"
+    if result or data == "rc:last" or (len(parts) == 5 and parts[1] in ("start", "new") and button(bot, uid, *parts[2:])):
         if (bot.AN.waiting(con, uid) or bot.IV.waiting(con, uid) or bot.PO._get(con, uid).get("wait")
                 or bot.pb_get(con, uid).get("wait") == "city"):
             bot.send(uid, "Сначала заверши текущий ввод, затем вернись к сравнению.")
             return
         previous = last(con, uid)
-        reopen = data == "rc:last" or (parts[1] == "start" and previous and
+        if result and (not previous or previous["revision"] != parts[2]):
+            bot.send(uid, "Этот расчёт уже удалён или заменён.", bot.home_kb(con, uid))
+            return
+        reopen = result or data == "rc:last" or (parts[1] == "start" and previous and
                    [previous[k] for k in FIELDS[:3]] == parts[2:])
         s = previous if reopen else dict(zip(FIELDS[:3], parts[2:]), step="unit")
         if parts[1] == "new":

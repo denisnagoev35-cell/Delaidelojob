@@ -692,6 +692,9 @@ def on_start(con, msg):
         return
     if preset:   # профессия и опыт уже выбраны на сайте — один вопрос про район
         prof, exp = preset
+        if prof == "courier":
+            event(con, uid, "preset", f"{prof}:{exp}")
+            return salary_courier(con, uid, chat, None)
         p = T.PROFESSIONS[prof]
         set_user(con, uid, profession=prof, exp=exp)
         event(con, uid, "profession", prof)
@@ -859,6 +862,10 @@ def on_callback(con, cq):
     if not data.startswith("rc:"):
         RC.clear(uid)
         RM.record_action(con, uid, data)
+    if data in ("p:courier", "f:courier") or data.startswith(("r:courier:", "e:courier:")):
+        # Also handle region, experience and full-report buttons on older cards.
+        _answer(cq["id"])
+        return salary_courier(con, uid, chat_id, mid)
     if data.startswith("f:") and data[2:] in T.PROFESSIONS:
         con.execute("DELETE FROM state WHERE key IN (?,?)", (f"rm_pending:{uid}",f"full_sending:{uid}"))
         con.commit()
@@ -1340,6 +1347,14 @@ COURIER_TEXT = (
     "• график выбираешь сам — подходит и как подработка\n\n"
     "Условия, доход и заявка — по кнопке 👇"
 )
+
+
+def salary_courier(con, uid, chat_id, mid):
+    set_user(con, uid, profession="courier")
+    event(con, uid, "profession", "courier")
+    RM.record_flow(con, uid, "other")
+    edit(chat_id, mid, COURIER_TEXT, kb([[("🛵 Стать курьером", T.COURIER_URL)],
+                                        [("🔁 Другая профессия", "restart"), ("🏠 В меню", "home:start")]]))
 
 
 def pb_courier(chat_id, mid):

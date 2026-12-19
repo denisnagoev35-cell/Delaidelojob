@@ -226,9 +226,9 @@ GPT_SYSTEM = (
     ' "perks": ["до 4 общих плюсов, только те, что есть в тексте: такси, выплаты раз в 2 недели, скидки, обучение '
     '— до 60 знаков"],\n'
     ' "highlight": ["1–2 самых цепляющих для соискателя плюса из текста, до 30 знаков каждый: «такси после '
-    'закрытия», «рост до кальянного мастера», «бесплатное питание», «научим с нуля», «высокие чаевые», «оформление '
+    'закрытия», «рост до кальянного мастера», «бесплатное питание», «научим с нуля», «еженедельные выплаты», «оформление '
     'по ТК». Про опыт — только «научим с нуля» или «можно без опыта» и только если так в тексте. '
-    'НЕ ставка и НЕ график. Ничего особенного нет — пустой список []"],\n'
+    'Сохраняй лимиты и условия. Для нескольких должностей только общие плюсы, остальные в details своей должности. НЕ ставка и НЕ график. Ничего особенного нет — пустой список []"],\n'
     ' "contact_note": "как откликаться БЕЗ номеров и ников: что прислать (о себе, опыт, фото), мессенджер, имя, '
     'пометка — если в тексте это есть" или null}\n'
     "Никогда не пиши «не указано», «нет данных» и т. п. — чего нет в тексте, того просто нет. "
@@ -813,7 +813,6 @@ TAIL_WORDS = {"и", "а", "в", "во", "на", "с", "со", "к", "ко", "у"
               "как", "если", "чем", "до", "между", "около", "весь", "всю", "все", "каждую", "каждый"}
 
 
-NO_CUT_BEFORE = {"не", "же", "так", "также", "тоже", "что", "как", "чем", "если"}   # дальше идёт сказуемое/отрицание
 PREMIUM_RE = re.compile(r"^(?:премиальн\w*\s+част\w*|преми\w*|бонус\w*)\s+(?:(?:так\s*же|также|тоже)\s+)?"
                         r"(?:присутству\w*|есть|име\w*|предусмотрен\w*|выплачива\w*)\.?$", re.I)
 
@@ -824,57 +823,29 @@ def sch_tidy(x):
     return re.sub(r"\b(Пн|Вт|Ср|Чт|Пт|Сб|Вс)\s*-\s*(Пн|Вт|Ср|Чт|Пт|Сб|Вс)\b", r"\1–\2", x, flags=re.I)
 
 
-def short_hl(x, limit=34):
-    """Фишку короче limit — по целым словам и без висячего хвоста: «…такси при вечерней смене» → «…такси»."""
-    x = x.rstrip("…").strip(" ,;—-")
-    if PREMIUM_RE.match(x) or re.match(r"^премиальн\w*\s+част\w*$", x, re.I):
-        return "Премии"                     # «Премиальная часть так же присутствует» → «Премии»
-    if len(x) <= limit:
-        return x
-    x = re.sub(r"\s*\([^)]*\)?\s*$", "", x).strip(" ,;—-") or x   # пояснение в скобках — убираем целиком
-    x = re.sub(r"\s*\([^)]*\)", "", x).strip(" ,;—-") if len(x) > limit else x
-    if len(x) <= limit:
-        return x
-    full = x.split()
-    w = full[:]
-    while w and len(" ".join(w)) > limit:
-        w.pop()
-    # режем по смысловой границе: перед «при», «и», «за»… или после запятой — без висячего «при вечерней»
-    cut = [k for k in range(2, len(w) + 1)
-           if (full[k].lower().strip(",;:(") in TAIL_WORDS and full[k].lower().strip(",;:(") not in NO_CUT_BEFORE)
-           or full[k - 1].endswith((",", ";"))]
-    if cut and len(full) - cut[-1] <= 2 and len(x) <= limit + 12:
-        return x            # срезали бы 1–2 слова («…расти вместе | с проектом») — смысл рвётся, берём целиком
-    if cut:
-        w = full[:cut[-1]]
-    elif len(x) <= limit + 12:
-        return x            # смысловой границы нет — фразу не рвём («…увеличить свой» без «доход»): чуть длиннее, но целиком
-    else:
-        return ""           # длинная фраза без границы — лучше без фишки, чем обрубок
-    while w and (w[-1].lower().strip(",;:—-(") in TAIL_WORDS or len(w[-1]) <= 1 or w[-1].startswith("(")
-                 or w[-1].count("(") > w[-1].count(")")):
-        w.pop()
-    return " ".join(w).strip(" ,;—-") if len(w) >= 2 else ""
-
-
 def highlights(g, pos):
-    """Фишка: 1–2 коротких плюса от нейросети; без денег и графика, итог ≤ 50 знаков."""
+    """До двух проверенных фраз целиком, дата разовой смены имеет приоритет."""
     pays = " ".join(_s(p.get("pay"), 400) + " " + _s(p.get("schedule"), 400) for p in pos)
     out = []
-    for x in (short_hl(y) for y in _list(g.get("highlight"), 3, 120)):
-        if not x or "₽" in x or re.search(r"\d\s*/\s*\d|\d{1,2}:\d{2}|^\W*(?:график|смены?\b)|за\s+смену", x, re.I) or _dup(x, pays) or \
-                any(_dup(x, y) for y in out):
+    for x in _list(g.get("highlight"), 8, 120):
+        dated = x.startswith(("Подмена · ", "Разовая смена · "))
+        if not dated and (_dup(x, pays) or any(_dup(x, y) for y in out)):
             continue
         if len(" · ".join(out + [x])) > 50:
-            break
+            continue
         out.append(x.rstrip("…") if not out or re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:].rstrip("…"))
     return out[:2]
 
 
 def _same(x, hl):
     """Пункт повторяет фишку: по словам или оба про «без опыта / научим»."""
-    return any(_dup(x, y) or (HAS_NOEXP_RE.search(x) and HAS_NOEXP_RE.search(y))
-               or (re.search(r"\bпреми", x, re.I) and re.search(r"\bпреми", y, re.I)) for y in hl)
+    for y in hl:
+        if HAS_NOEXP_RE.search(x) and HAS_NOEXP_RE.search(y) and not re.search(r"\d|₽|%|при |если ", x, re.I):
+            return True
+        if _dup(x, y) and not (set(re.findall(r"\d+", x)) - set(re.findall(r"\d+", y))):
+            if not (re.search(r"\b(?:при|если|только|после|кроме)\b", x, re.I) and x.lower() not in y.lower()):
+                return True
+    return False
 
 
 def plain_len(h):
@@ -1569,14 +1540,12 @@ def _save_original_preview(con, uid, chat, draft):
         _markup(chat, old_mid, None)
 
 
-NOEXP_RE = re.compile(r"опыт\w*\s+(?:работы\s+)?не\s+(?:обязател|нуж|требу|важ)|без\s+опыта|#безопыта", re.I)
-TEACH_RE = re.compile(r"научим|обучим|всему науч|обучение\s+с\s+нуля|с\s+нуля", re.I)
-HAS_NOEXP_RE = re.compile(r"опыт\w*\s+не|без\s+опыта|науч|обуч|с\s+нуля", re.I)
+HAS_NOEXP_RE = re.compile(r"опыт\w*\s+(?:работы\s+)?не\s+(?:обязател|требу|нуж|важ)|без\s+опыта|научим|обучим|обучение с нуля", re.I)
 
 
 def ensure_noexp(g, src):
     """Если в исходнике «опыт не нужен / научим», а нейросеть это потеряла — ставим первым требованием."""
-    note = "научим с нуля" if TEACH_RE.search(src) else ("опыт не обязателен" if NOEXP_RE.search(src) else None)
+    note = _beginner_note(src).lower()
     pos = [p for p in g.get("positions", []) if isinstance(p, dict)]
     if not note or not pos:
         return g
@@ -1633,45 +1602,206 @@ def keep_nocall(g, src):
     return g
 
 
-EVAL_RE = re.compile(r"\b(?:высок|хорош|отличн|лучш|топов|достойн|щедр|огромн|крут|выгодн|приятн)\w*", re.I)
-STAJ_RE = re.compile(r"стажир|стажёр|стажер|испытательн|до\s+(?:полной\s+)?сдачи", re.I)
+def _benefit_lines(src):
+    for line in src.splitlines():
+        line = re.sub(r"\s+", " ", line).strip()
+        line = re.sub(r"^[^\w]+(?:\d[.)]\s+)?|^\d[.)]\s+", "", line).rstrip(" .;,!✅❗️")
+        line = re.sub(r"(?i)^зп\b", "Зарплата", line)
+        line = re.sub(r"(?i)\s+зп\b", " зарплаты", line)
+        line = re.sub(r"(?i)\s+— без задержек$", " без задержек", line)
+        if line:
+            yield line
+
+
+def _beginner_note(src):
+    """Обучение сотрудников само по себе не означает приём без опыта."""
+    explicit = taught = False
+    for line in _benefit_lines(src):
+        if re.search(r"без опыта.{0,12}не (?:бер|рассматр|приним)|не (?:бер[её]м|рассматриваем|принимаем) без опыта", line, re.I):
+            return ""
+        if re.search(r"\bопыт\b(?! (?:работы )?не (?:обязателен|нужен|требуется|важен))"
+                     r"(?:(?: работы)?$|.{0,45}\b(?:от \d|обязателен|не менее|не меньше|\d+ (?:лет|год|мес)))", line, re.I):
+            return ""
+        if re.fullmatch(r"(?:(?:можно|бер[её]м|рассмотрим|рассматриваем|принимаем) )?без опыта(?: работы)?"
+                        r"|опыт(?: работы)? не (?:обязателен|нужен|требуется|важен)", line, re.I):
+            explicit = True
+        elif re.fullmatch(r"(?:можно без опыта|опыт(?: работы)? не (?:требуется|обязателен))"
+                          r"[\s.,!❗️;–—-]+(?:всему )?(?:научим|обучим)(?: с нуля)?", line, re.I):
+            explicit = taught = True
+        elif re.fullmatch(r"(?:обучение(?: профессии [а-яё-]+)?|научим|обучим) с нуля", line, re.I):
+            taught = True
+    if taught and explicit:
+        return "Можно без опыта, всему научим"
+    return "Научим с нуля" if taught else ("Можно без опыта" if explicit else "")
+
+
+def _taxi_offer(line):
+    """Сохраняем вместе лимит, географию и время. Не копируем произвольный хвост строки."""
+    line = re.split(r"\.\s+(?=такси\b)|\s+\+\s+(?=частичная компенсация такси)", line, flags=re.I)[-1]
+    line = re.split(r"\s*,\s*(?=стафф? |\d-х разовое питание)", line, flags=re.I)[0].strip()
+    if re.fullmatch(r"если смена закончилась поздно, то оплачиваем такси", line, re.I):
+        return "Оплата такси при позднем окончании смены"
+    m = re.fullmatch(r"такси за сч[её]т заведения в пределах МКАД \(до (\d[\d ]*)\s*₽\)", line, re.I)
+    if m:
+        return f"Такси до {m[1].strip()} ₽ в МКАД"
+    if re.search(r"\(такси после смены в пят\. и субб\. оплачивается\)$", line, re.I):
+        return "Оплата такси после смены в пт и сб"
+    line = re.sub(r"(?i)такси- +", "такси ", line)
+    line = re.sub(r"(?i)\bмкад\b", "МКАД", line)
+    line = re.sub(r"(?i)(\d+)%, если уезжаете после", r"\1% после", line)
+    line = re.sub(r"(?i)(\d)\s*(?:₽|р(?:уб)?\b)", r"\1 ₽", line)
+    line = re.sub(r"(?i)(такси \d{3,4})$", r"\1 ₽", line)
+    if re.fullmatch(r"(?:(?:частичная )?компенсация (?:за |\d+% стоимости )?такси|(?:частичная )?оплата такси|оплачиваемое такси"
+                    r"|корпоративное такси|такси (?:в пределах мкад в ночное время|оплачивается|за сч[её]т заведения))"
+                    r"(?: ?(?:\(\d[\d ]* ₽\)|(?:до )?\d[\d ]* ₽|\d+%(?: после \d\d:\d\d)?|при задержках|\(при задержках\)"
+                    r"|при закрытии смены после \d\d:\d\d|после \d\d:\d\d|в пятницу и субботу — \d+%))?", line, re.I):
+        return line
+    return ""
+
+
+# Берём целые условия из исходника. Ответ модели задаёт порядок, но не обещания.
+_BENEFITS = (
+    ("food", r"вкусное питание два раза в день|бесплатное полноценное питание|еда и напитки по себестоимости|"
+             r"(?:(?:бесплатное|горячее|двухразовое|тр[её]хразовое|[23](?:-х)?[ -]разовое|стафф?)[ -]){1,3}"
+             r"питание(?: (?:для сотрудников|от ресторана|[23] раза в день|в смену))?"
+             r"|питание (?:и форма|для сотрудников|[23] раза(?: в день)?(?: \(по выходным [23] раза\))?)"),
+    ("contract", r"(?:официальное )?(?:оформление|трудоустройство) (?:по )?тк(?: рф)?(?: с первого рабочего дня)?"
+                 r"|официальное (?:оформление|трудоустройство)"),
+    ("pay", r"(?:(?:стабильные|еженедельные|ежедневные) )?(?:выплат[аы](?: зп| зарплаты| заработной платы)?"
+            r"|оплата|зарплата|зп|заработная плата) (?:без задержек|ежедневно|еженедельно|каждую неделю"
+            r"|кажды[ей] \d+ дней|каждые две недели|(?:2|два) раза в месяц|(?:сразу )?(?:после|в конце) смены)"
+            r"(?: (?:строго )?без задержек)?|(?:ежедневные|еженедельные) выплаты"),
+    ("home", r"(?:бесплатное (?:жиль[её]|проживание)|жиль[её] за сч[её]т компании)"),
+    ("start", r"(?:быстрый )?выход на работу в день обращения"),
+    ("combine", r"можно совмещать(?: с (?:уч[её]бой|другой работой))?|гибкий график(?: работы)?"),
+    ("support", r"на смене есть помощник|оплачиваем профильные курсы по кофейной индустрии и латте-арту"),
+    ("bonus", r"премии(?: за качественную работу)?|медкнижка за сч[её]т (?:компании|заведения)"
+              r"|униформа за сч[её]т организации|корпоративное обучение|бесплатное обучение"),
+)
+_COMMON = re.compile(r"^(?:общие условия|для всех(?: сотрудников)?|условия для всех|для обеих должностей)(?:$| *[:—-] *)", re.I)
+
+
+def _shared_lines(lines, pos):
+    """Только явный общий раздел или та же строка в каждой из разных должностей."""
+    titles = {re.sub(r"[-\s]+", " ", _s(p.get("title")).casefold()) for p in pos}
+    titles.discard("")
+    shared, owners, seen = [], {}, set()
+    common, role = False, None
+    for line in lines:
+        low = re.sub(r"[-\s]+", " ", line.casefold())
+        if _COMMON.match(line):
+            common, role = True, None
+            line = _COMMON.sub("", line)
+        elif len(titles) == len(pos) and all(t in low.split(", ") for t in titles):
+            seen.update(titles)
+            common, role = True, None
+            continue
+        elif low.translate(str.maketrans("aeop", "аеор")).rstrip(":") in (
+                "мы предлагаем", "что мы предлагаем", "предоставляем") and len(seen) == len(pos):
+            common, role = True, None
+            continue
+        else:
+            title = next((t for t in sorted(titles, key=len, reverse=True)
+                          if low == t or low.startswith((t + " ", t + ":"))), None)
+            if title or line.endswith(":"):
+                common, role = False, title
+                if title:
+                    seen.add(title)
+                continue
+        if common:
+            shared.append(line)
+        elif role:
+            owners.setdefault(line, set()).add(role)
+    shared.extend(x for x, roles in owners.items() if len(roles) == len(pos))
+    return shared
 
 
 def fix_highlight(g, src):
-    """Фишка про опыт — ровной фразой и только если это есть в исходнике («опыт научим» → «научим с нуля»)."""
-    hl = g.get("highlight") if isinstance(g.get("highlight"), list) else []
-    out = []
-    low = (src or "").lower()
-    for x in hl:
-        if isinstance(x, str):
-            m = EVAL_RE.search(x)
-            rich = re.search(r"доход|оплат|заработ|зарплат|ставк", x, re.I) and \
-                any(n >= 6000 and (n < 20000 or n >= 120000) for n in _nums(src))   # «высокий доход» при 7 500 за смену — ок
-            if m and m.group(0).lower()[:5] not in low and not rich:   # «высокие чаевые» — оценка нейросети
-                continue
-            if STAJ_RE.search(x):                          # стажировка — условие, а не плюс
-                continue
-        if isinstance(x, str) and HAS_NOEXP_RE.search(x):
-            x = "научим с нуля" if TEACH_RE.search(src) else ("можно без опыта" if NOEXP_RE.search(src) else None)
-        if x and len(x.split()) == 1:   # «Питание» — непонятно; берём полную фразу из пунктов или исходника
-            x = _expand_hl(x, g, src) or x
-        if x:
-            out.append(mend(x, src))
-    g["highlight"] = out
+    pos = [p for p in g.get("positions", []) if isinstance(p, dict)]
+    hints = [s.lower() for s in g["highlight"] if isinstance(s, str) and s.strip()] if isinstance(g.get("highlight"), list) else []
+    multi = len(pos) > 1
+    offers = {}
+    taxi = []
+    lines = list(_benefit_lines(src))
+    if multi:
+        lines = _shared_lines(lines, pos)
+    for line in lines:
+        if re.search(r"(?i)(?:^|\. )(?:различные )?конкурсы с вознаграждением(?: 💸)?$", line):
+            offers["bonus"] = "Конкурсы с вознаграждением"
+            continue
+        if re.fullmatch(r"(?i)гибкий график *\( *есть возможность со[а-яё]+ с уч[её]бой *\)", line):
+            line = "Гибкий график"
+        if re.search(r"(?i)(?:^|\. )еда и напитки по себестоимости$", line):
+            line = "Еда и напитки по себестоимости"
+        if re.fullmatch(r"(?i)бесплатное питание, дружный коллектив", line):
+            line = "Бесплатное питание"
+        if re.fullmatch(r"(?i)быстрый выход на работу в день обращения", line):
+            offers["start"] = "Выход в день обращения"
+            continue
+        if re.fullmatch(r"(?i)комфортная обстановка в коллективе, стабильные выплаты без задержек", line):
+            line = "Стабильные выплаты без задержек"
+        if re.fullmatch(r"(?i)оплата ежедневно", line):
+            line = "Ежедневные выплаты"
+        if re.fullmatch(r"(?i)(?:зарплата|за|выплаты) сразу после смены", line):
+            line = "Выплаты сразу после смены"
+        if re.fullmatch(r"(?i)вкусное питание два раза в день", line):
+            line = "Питание 2 раза в день"
+        if re.fullmatch(r"(?i)стафф? питание", line):
+            line = "Стафф-питание"
+        if re.fullmatch(r"(?i)(?:поддерживаем профессиональное развитие и )?оплачиваем (?:профильные )?курсы по кофейной индустрии и латте-арту", line):
+            offers["support"] = "Оплата курсов по кофе и латте-арту"
+            continue
+        if re.search(r"\bтакси\b", line, re.I):
+            taxi.append(_taxi_offer(line))
+            continue
+        if PREMIUM_RE.fullmatch(line):
+            offers["bonus"] = "Премии"
+        for kind, pattern in _BENEFITS:
+            if re.fullmatch(pattern, line, re.I):
+                offers.setdefault(kind, line)
+                break
+    perks = [x for x in g["perks"] if isinstance(x, str)] if isinstance(g.get("perks"), list) else []
+    if not multi and (note := _beginner_note(src)):
+        offers["experience"] = note
+    elif not multi:
+        perks = [x for x in perks if not re.fullmatch(r"без опыта|можно без опыта|опыт(?: работы)? не (?:нужен|обязателен|требуется)", x, re.I)]
+    if len(taxi) == 1 and taxi[0] and len(taxi[0]) <= 70:
+        value = taxi[0]
+        if not any("такси" in str(p.get("pay")).lower() for p in pos):
+            offers["taxi"] = value
+            perks = [value] + [x for x in perks if "такси" not in x.lower()
+                               or re.search(r"питани|скидк|выплат|преми", x, re.I)]
+    if "taxi" not in offers and len(pos) == 1:
+        pay = _s(pos[0].get("pay"), 400).lower()
+        perks = [x for x in perks if not ("такси" in x.lower() and x.lower() in pay)]
+    if "combine" in offers and "гибкий график" in offers["combine"].lower():
+        if not any("гибкий график" in str(p.get("details")).lower() for p in pos):
+            perks.append(offers["combine"])
+    if "start" in offers:
+        perks = [offers["start"] if x.lower() == "быстрый выход на работу" else x for x in perks]
+    if multi:
+        # Не дублируем локальное условие одной роли в общих плюсах.
+        perks = [x for x in perks if not any(x.casefold() == str(d).casefold()
+                 for p in pos for d in (p.get("details") or []))]
+    if not multi and "food" in offers and "бесплат" not in offers["food"].lower() and not re.search(
+            r"бесплат\w*.{0,30}питани|питани.{0,30}бесплат", src, re.I):
+        def food_detail(x):
+            if isinstance(x, str) and re.fullmatch(r"бесплатное питание(?: для стафф?а)?", x, re.I):
+                return offers["food"]
+            return x
+        perks = [food_detail(x) for x in perks]
+        for p in pos:
+            if isinstance(p.get("details"), list):
+                p["details"] = [food_detail(x) for x in p["details"]]
+    g["perks"] = list(dict.fromkeys(perks))
+
+    def rank(k):
+        for i, hint in enumerate(hints):
+            if (k == "taxi" and "такси" in hint) or hint in offers[k].lower():
+                return i
+        return len(hints)
+    g["highlight"] = [offers[k] for k in sorted(offers, key=rank) if len(offers[k]) <= 50]
     return g
-
-
-def _expand_hl(word, g, src):
-    w = word.lower().strip(" .,")
-    pool = [y for p in [g] + [q for q in (g.get("positions") or []) if isinstance(q, dict)]
-            for k in ("perks", "details") for y in (p.get(k) or []) if isinstance(y, str)]
-    pool += [re.sub(r"^[\W\d_]+", "", l).strip() for l in (src or "").splitlines()]
-    for y in pool:
-        if y.lower().startswith(w) and len(y.split()) > 1:
-            y = short_hl(y)
-            if len(y.split()) > 1:
-                return y
-    return None
 
 
 MONTHS_RE = r"(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр)\w*"
@@ -1773,6 +1903,10 @@ def _local_summary(base, tags, contacts_found):
     head = ([" ".join(tags), ""] if tags else []) + [f"<b>{title} — {e(wages[0])}</b>"]
     if where:
         head.append("📍 " + e(where))
+    combine = next((x for x in details if x.rstrip(".").lower() == "можно совмещать с другой работой"), None)
+    if combine and len(details) > 1:
+        head.append("⭐ Можно совмещать с другой работой")
+        details.remove(combine)
     head += ["", "<blockquote expandable>" + "\n".join("• " + e(x) for x in dict.fromkeys(details)) + "</blockquote>"]
     if contacts_found:
         note = next((s for s in lines if re.search(r"(?i)резюме|фото", s) and "отклик" in s.lower()), "")

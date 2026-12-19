@@ -2050,13 +2050,13 @@ def sample_final(con, sid, text, status, msg_id=None):
         log.exception("posting: sample_final")
 
 
-def _send_doc(chat, name, data, caption=""):
+def _send_doc(chat, name, data, caption="", *, mime="application/json"):
     import uuid
     bd = "----ddsmp" + uuid.uuid4().hex
     body = b"".join(f"--{bd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode()
                     for k, v in {"chat_id": str(chat), "caption": caption}.items())
     body += (f"--{bd}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{name}\"\r\n"
-             f"Content-Type: application/json\r\n\r\n").encode() + data + f"\r\n--{bd}--\r\n".encode()
+             f"Content-Type: {mime}\r\n\r\n").encode() + data + f"\r\n--{bd}--\r\n".encode()
     c = B.FastHTTPS("api.telegram.org", timeout=120)
     try:
         c.request("POST", f"/bot{B.TOKEN}/sendDocument", body=body,

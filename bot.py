@@ -24,6 +24,7 @@ import posting as PO
 import remind as RM
 import zp as ZP
 import salary_compare as RC
+import schools as SC
 import texts as T
 import ymconv as YM
 import membership as MB
@@ -232,6 +233,7 @@ def db_connect(path=None):
     con.executescript(PO.SCHEMA)
     con.executescript(IV.SCHEMA)
     con.executescript(MB.SCHEMA)
+    con.executescript(SC.SCHEMA)
     # Keep channel-only events out of referral and reminder eligibility queries.
     con.execute("""CREATE TABLE IF NOT EXISTS channel_only_events(
         ts INTEGER, user_id INTEGER, member INTEGER, PRIMARY KEY(ts,user_id,member))""")
@@ -646,6 +648,14 @@ def on_start(con, msg):
     uid = msg["from"]["id"]
     parts = (msg.get("text") or "").split(maxsplit=1)
     payload = parts[1] if len(parts) > 1 else ""
+    school = None
+    if payload.startswith("sch_"):
+        school = SC.resolve(con, payload)
+        if not school:
+            send(msg["chat"]["id"], "Эта ссылка больше не действует. Попроси новую у школы или нажми /start.")
+            return
+        # Never put the private invitation token in general analytics.
+        payload = "school_partner-" + school["prof"] + "-none"
     site_entry = SITE_ENTRY_RE.fullmatch(payload)
     if site_entry:
         payload = site_entry[1]
@@ -657,6 +667,8 @@ def on_start(con, msg):
     source = src if SOURCE_RE.match(src or "") else None
     new_user = get_user(con, uid) is None
     touch_user(con, uid, source)
+    if school:
+        SC.record(con, school["id"], uid, new_user)
     if new_user:
         member(con, uid, 0, initial=True)
     event(con, uid, "start", source or "")
@@ -1948,6 +1960,9 @@ def handle(con, upd):
         return
     text = msg.get("text") or ""
     uid = msg["from"]["id"]
+    if text.split()[:1] == ["/schools"]:
+        SC.command(sys.modules[__name__], con, msg)
+        return
     if pending_blocked(con, uid):
         set_pending_blocked(con, uid, False)
     if text.startswith("/"):

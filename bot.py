@@ -23,6 +23,7 @@ import podbor as PB
 import posting as PO
 import remind as RM
 import zp as ZP
+import salary_compare as RC
 import texts as T
 import ymconv as YM
 import membership as MB
@@ -399,6 +400,7 @@ def complete_pending(con, uid):
         return
     try:
         _complete_pending(con, uid)
+        RC.resume(sys.modules[__name__], con, uid)
     except TgBlocked:
         set_pending_blocked(con, uid, True)
         log.info("pending membership %s: paused until bot is unblocked", uid)
@@ -418,7 +420,7 @@ def _complete_pending(con, uid):
             con.commit()
         else:
             body=full_text(con,pending["profession"])
-            markup=final_kb(uid)
+            markup=final_kb(uid, con, pending["profession"])
             con.execute("INSERT INTO state(key,value) VALUES(?,?)",(key,pending["profession"]))
             con.commit()
             try:
@@ -472,6 +474,8 @@ def membership_update(con, cm):
     latest = con.execute("SELECT current, observed_at FROM membership WHERE user_id=?", (uid,)).fetchone()
     if state and latest and latest["current"] == 1:
         complete_pending(con, uid)
+    elif not state and latest and latest["current"] == 0:
+        RC.clear(uid)
 
 
 _next_membership = 0
@@ -567,8 +571,11 @@ def share_url():
     return "https://t.me/share/url?" + urllib.parse.urlencode({"url": link, "text": SHARE_TEXT})
 
 
-def final_kb(uid=None):
+def final_kb(uid=None, con=None, prof=None):
     top = [[PODBOR_BTN]] if uid is not None and podbor_allowed(uid) else []
+    user = get_user(con, uid) if con is not None else None
+    if user and user["profession"] == prof:
+        top += RC.button(sys.modules[__name__], uid, prof, user["region"], user["exp"])
     anketa_btn = ("📝 Оставить анкету", "an:start") if uid is not None and AN.allowed(uid) \
         else ("📝 Оставить анкету", T.ANKETA_URL)
     invite = [[IV.menu_btn(uid, source="salary")]] if uid is not None and IV.enabled() and IV.allowed(uid) else []
@@ -830,7 +837,9 @@ def on_callback(con, cq):
         member(con, uid, 0, initial=True)
     if data in ("sb:on", "rm:mail"):
         event(con, uid, "mail_click", data)
-    RM.record_action(con, uid, data)
+    if not data.startswith("rc:"):
+        RC.clear(uid)
+        RM.record_action(con, uid, data)
     if data.startswith("f:") and data[2:] in T.PROFESSIONS:
         con.execute("DELETE FROM state WHERE key IN (?,?)", (f"rm_pending:{uid}",f"full_sending:{uid}"))
         con.commit()
@@ -841,6 +850,9 @@ def on_callback(con, cq):
         _answer(cq["id"])
         answered = True
 
+    if data.startswith("rc:"):
+        RC.callback(sys.modules[__name__], con, uid, chat_id, data)
+        return
     if data.startswith("po:"):
         PO.callback(con, uid, chat_id, mid, data)
         return
@@ -897,13 +909,14 @@ def on_callback(con, cq):
     elif data.startswith("e:"):
         _, prof, reg, exp = (data.split(":") + ["", "", "", ""])[:4]
         if prof in T.PROFESSIONS and reg in T.REGIONS and exp in T.EXPERIENCE:
-            set_user(con, uid, exp=exp, region=reg)
+            set_user(con, uid, profession=prof, exp=exp, region=reg)
             event(con, uid, "salary_region", reg)
             event(con, uid, "salary_experience", exp)
             event(con, uid, "result", f"{prof}:{reg}:{exp}")
             edit(chat_id, mid, result_text(prof, reg, exp, con, uid),
-                 kb([[("🔓 Открыть полный разбор", f"f:{prof}")],
-                     [("🔁 Другая профессия", "restart")]]))
+                 kb([[("🔓 Открыть полный разбор", f"f:{prof}")]]
+                    + RC.button(sys.modules[__name__], uid, prof, reg, exp)
+                    + [[("🔁 Другая профессия", "restart")]]))
     elif data.startswith("f:") and data[2:] in T.PROFESSIONS:
         prof = data[2:]
         event(con, uid, "salary_open", prof)
@@ -913,7 +926,7 @@ def on_callback(con, cq):
                 complete_pending(con, uid)
             elif not ((msg.get("text") or "").startswith(("🔒", "👋")) and
                       con.execute("SELECT 1 FROM state WHERE key=? AND value=?", (f"full_auto:{uid}", prof)).fetchone()):
-                send(chat_id, full_text(con, prof), final_kb(uid))
+                send(chat_id, full_text(con, prof), final_kb(uid, con, prof))
                 con.execute("DELETE FROM pending_full WHERE user_id=?", (uid,))
                 con.commit()
                 event(con, uid, "full", prof)
@@ -1004,6 +1017,7 @@ ADMIN_HELP = (
     "/obrazcy [дни] — файл с образцами постов для проверки правок (переслать Claude)\n\n"
     "💰 <b>Зарплаты</b>\n"
     "/zp — таблица зарплат по живым вакансиям\n"
+    "/rate_stats — сравнение ставок, выборки и статистика\n"
     "/zp_why проф ступень — из каких постов зарплата (<code>/zp_why kalyan 1to3</code>)\n"
     "/zp_post — индекс зарплат: превью, в канал по кнопке\n"
     "/zp_push — отправить zp.json для сайта сейчас\n"
@@ -1063,6 +1077,9 @@ def on_admin(con, msg, text):
             own = con.execute("SELECT 1 FROM state WHERE key=?", (f"own_post:{n}",)).fetchone()
             send(chat, f"Пост №{n} · {t} МСК · {'через бота' if own else 'вручную/из канала'}\n\n"
                        f"{html.escape((r['text'] or '')[:900])}")
+        return
+    if cmd == "/rate_stats":
+        send(chat, RC.stats(con))
         return
     if cmd == "/zp":
         send(chat, ZP.table(con))
@@ -1843,7 +1860,7 @@ def handle(con, upd):
     if kind == "callback_query":
         log.info("update %s callback %s", upd.get("update_id"), upd["callback_query"].get("data"))
     elif kind == "message":
-        log.info("update %s message %r", upd.get("update_id"), (upd["message"].get("text") or "")[:30])
+        log.info("update %s message", upd.get("update_id"))
     else:
         log.info("update %s %s", upd.get("update_id"), kind)
     if "channel_post" in upd or "edited_channel_post" in upd:
@@ -1889,6 +1906,8 @@ def handle(con, upd):
     uid = msg["from"]["id"]
     if pending_blocked(con, uid):
         set_pending_blocked(con, uid, False)
+    if text.startswith("/"):
+        RC.clear(uid)
     if text.startswith("/start"):
         on_start(con, msg)
     elif text.split()[:1] == ["/anketa"] and AN.enabled():
@@ -1901,6 +1920,8 @@ def handle(con, upd):
             touch_user(con, uid)
             RM.record_flow(con, uid, "other")
     elif IV.waiting(con, uid) and not text.startswith("/") and IV.on_message(con, msg):
+        pass
+    elif RC.message(sys.modules[__name__], con, uid, text, msg.get("message_id")):
         pass
     elif PO.allowed(uid) and PO.on_message(con, msg):
         pass
@@ -1935,6 +1956,7 @@ def main():
     PO.init(sys.modules[__name__])
     IV.init(sys.modules[__name__])
     IV.start_immediate(con)
+    RC.bootstrap(con)
     try:   # меню команд у кнопки «/» в Telegram
         cmds = [{"command": "start", "description": "Главное меню"}]
         if AN.enabled():
@@ -1949,6 +1971,7 @@ def main():
     allowed = ["message", "callback_query", "channel_post", "edited_channel_post", "chat_member", "my_chat_member"]
     while True:
         try:
+            RC.expire()
             # 25 с: запланированные посты выходят не позже чем через ~25 с после своей минуты
             updates = tg("getUpdates", offset=offset, timeout=25, allowed_updates=allowed)
         except TgError as e:

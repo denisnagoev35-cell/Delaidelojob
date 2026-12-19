@@ -55,7 +55,7 @@ def is_entry(r):
 
 def rows(con, prof, region=None, noexp=None, days=DAYS, level=None):
     """level: None — все; 'entry' — начальный уровень (помощник, стажёр, без опыта); 'senior' — без них."""
-    since = int(time.time()) - days * 86400
+    since = 0 if days is None else int(time.time()) - days * 86400
     out, seen = [], set()
     for r in con.execute(
             "SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "

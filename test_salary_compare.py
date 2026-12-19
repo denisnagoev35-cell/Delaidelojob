@@ -1,0 +1,305 @@
+import json
+import random
+import time
+import unittest
+from unittest.mock import patch
+import bot as b
+import salary_compare as rc
+
+
+class RateTests(unittest.TestCase):
+    def setUp(self):
+        self.db = b.db_connect(":memory:")
+        self.addCleanup(self.db.close)
+        rc.sessions.clear()
+        self.addCleanup(rc.sessions.clear)
+        for mod in (b.PO, b.RM, b.IV, b.ZP, b.AN):
+            mod.init(b)
+        for obj, attr, value in [(rc, "MODE", "on"), (b.ZP, "MIN", 5)]:
+            p = patch.object(obj, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.s = dict(prof="cook", reg="msk", exp="1to3", rate=3000, hours=12, shifts=20,
+                      unit="shift", tips=500)
+        b.touch_user(self.db, 1)
+
+    def put(self, i, rate, age=0, unit="shift", body="⏰ 10:00–22:00", city="Москва"):
+        date = int(time.time()) - age * 86400
+        b.save_post(self.db, dict(message_id=i, date=date, text=f"Кафе номер {i}\n{body}"))
+        self.db.execute("INSERT INTO vac(message_id,date,prof,city,title,unit,sal_min,sal_max,noexp,kind)"
+                        " VALUES(?,?,?,?,?,?,?,?,0,'vacancy')",
+                        (i, date, "cook", city, f"Повар {i}", unit, rate, rate))
+        self.db.commit()
+
+    def test_hours(self):
+        for text, expected in [
+            ("⏰ 2/2 11:30–00:00",12.5),("⏰ С 14:15 до 00:00",9.75),("смена с 9 до 21",12),
+            ("смены по 12 часов",12),("за 10-часовую смену",10),("⏰ 12,5 ч",12.5),
+            ("⏰ 10:00-20:00 или 12:00-22:00",10),("⏰ 16:00–24:00",8),
+            ("⏰ 12:00–02:00/04:00",None), ("⏰ 10:00–22:00, пт до 02:00",None),
+            ("⏰ 5/2 10–12 часов",None),("⏰ по 12 часов, 10:00–20:00",None),
+            ("⏰ 11:00–02:00, пт 12:00–01:00", None), ("⏰ 24:80–00:00",None),
+            ("звонить с 10:00 до 22:00",None),("📍 дом 10:00–20:00",None),
+            ("⏰ 2/2, обед 12:00–13:00",None), ("⏰ график 5/2",None)]:
+            with self.subTest(text=text):
+                self.assertEqual(rc.duration(text), expected)
+
+    def test_rate_per_role(self):
+        text = ("🍸 Бармен — 4000 ₽ за смену\n🍽 Официант — 2000 ₽ за смену\n"
+                "Бармен · ⏰ с 13:00 до 02:00\nОфициант · ⏰ 10:00–22:00, 13:00–00:00")
+        b.save_post(self.db, dict(message_id=7,text=text))
+        b.analyze_post(self.db,7,use_gpt=False)
+        row = self.db.execute("SELECT v.*,p.text FROM vac v JOIN posts p USING(message_id)").fetchone()
+        self.assertEqual(rc.offer_hours(b.PB.for_query(row, {"prof":"bar"})),13)
+        self.assertIsNone(rc.offer_hours(b.PB.for_query(row, {"prof":"waiter"})))
+
+    def test_first_run_and_index(self):
+        self.put(1,4200,100)
+        self.put(2,450,unit="hour")
+        self.put(3,5000,body="⏰ 10–12 часов")
+        self.put(4,90000,unit="month")
+        self.put(5,3000,city="Химки")
+        rc.bootstrap(self.db)
+        first = rc.current(self.db)
+        self.assertEqual(sorted(x[0] for x in first["groups"]["cook:msk:hour"]), [350,450])
+        self.assertEqual(len(first["groups"]["cook:mo:hour"]), 1)
+        self.put(6,6000)
+        rc.bootstrap(self.db)
+        draft = dict(kind="index", rate_snapshot=rc.prepare(self.db, "2026-12"))
+        rc.activate(self.db, dict(draft,kind="vacancy"))
+        self.assertEqual(first,rc.current(self.db))
+        rc.activate(self.db,draft)
+        self.assertEqual(sorted(x[0] for x in rc.current(self.db)["groups"]["cook:msk:hour"]),[450,500])
+        rc.activate(self.db,dict(draft,rate_snapshot=first | {"issue":"2026-11"}))
+        self.assertEqual(rc.current(self.db)["issue"],"2026-12")
+
+    def test_tips_month_and_privacy(self):
+        for i in range(5):
+            self.put(i,4000+i*100)
+        z=rc.snapshot(self.db)
+        text, share=rc.report(self.s,z)
+        for part in ["4 200", "28,6%", "24 000", "70 000", "5 из 5"]:
+            self.assertIn(part,text)
+        self.assertNotIn("3000",share)
+        self.assertNotIn("3 000",share)
+        converted=rc.converted(self.s,"hour")
+        self.assertEqual(converted["rate"],250)
+        self.assertIn("графику вакансии — 5",rc.report(converted,z)[0])
+        self.assertEqual(rc.converted(dict(self.s,unit="month",rate=60000),"hour")["rate"],250)
+        self.assertIn("мало данных",rc.report(dict(self.s,reg="mo"),z)[0])
+        self.assertIn("hour",rc.alternatives(self.s,z))
+
+    def test_flow(self):
+        def cb(data):
+            b.on_callback(self.db,dict(id="1",data=data,message=dict(message_id=1,chat={"id":1}),**{"from":{"id":1}}))
+        def msg(text):
+            b.handle(self.db,{"message":{"chat":{"id":1,"type":"private"},"from":{"id":1},"text":text}})
+        with patch.object(b,"member",return_value=True),patch.object(b,"tg"),patch.object(b,"send") as send,patch.object(b,"edit") as edit:
+            cb("e:cook:msk:1to3")
+            self.assertIn("rc:start:cook:msk:1to3",str(edit.call_args))
+            cb("rc:start:cook:msk:1to3")
+            unit = "rc:"+rc.sessions[1]["token"]+":shift"
+            cb(unit)
+            msg("-10")
+            self.assertEqual(rc.sessions[1]["step"],"rate")
+            msg("3 500 ₽")
+            cb(unit)
+            self.assertEqual(rc.sessions[1]["step"],"hours")
+            msg("25")
+            msg("10,5")
+            msg("32")
+            msg("20")
+            token=rc.sessions[1]["token"]
+            cb("rc:"+token+":skip")
+            self.assertIn("70 000",send.call_args.args[1])
+            self.assertIsNone(self.db.execute("select 1 from sqlite_master where name='rate_answers'").fetchone())
+            save = "rc:"+rc.sessions[1]["token"]+":save"
+            cb(save)
+            cb(save)
+            self.assertEqual(self.db.execute("select count(*) from rate_answers").fetchone()[0],1)
+            self.assertNotIn("3500",str([tuple(x) for x in self.db.execute("select * from events")]))
+            cb("home:start")
+            self.assertNotIn(1,rc.sessions)
+
+    def test_no_consent_or_cross_user(self):
+        rc.sessions[1] = dict(self.s,step="hours",until=time.monotonic()-1)
+        self.assertFalse(rc.message(b,self.db,2,"8"))
+        self.assertFalse(rc.message(b,self.db,1,"8"))
+        self.assertFalse(rc.sessions)
+
+    def test_subscription_and_rejoin(self):
+        with patch.object(b,"send") as send,patch.object(b,"member",return_value=False) as member:
+            rc.callback(b,self.db,1,1,"rc:start:cook:msk:1to3")
+            self.assertEqual(rc.sessions[1]["step"],"locked")
+            self.assertIn(b.CHANNEL_INVITE,str(send.call_args))
+            self.assertFalse(rc.message(b,self.db,1,"3500"))
+            member.return_value=True
+            b.complete_pending(self.db,1)
+            self.assertEqual(rc.sessions[1]["step"],"unit")
+            calls=send.call_count
+            b.complete_pending(self.db,1)
+            self.assertEqual(send.call_count,calls)
+            s=rc.sessions[1]
+            s.update(self.s,step="tips")
+            member.return_value=False
+            rc.message(b,self.db,1,"1500")
+            self.assertNotIn("rate",rc.sessions[1])
+            self.assertNotIn("Медиана",send.call_args.args[1])
+            self.assertFalse(self.db.execute("select 1 from events where type='rate_result'").fetchone())
+            member.return_value=None
+            rc.callback(b,self.db,1,1,"rc:start:cook:msk:1to3")
+            self.assertNotIn(1,rc.sessions)
+            self.assertIn("не подтвердил",send.call_args.args[1])
+
+    def test_old_buttons_no_access(self):
+        with patch.object(b,"member",return_value=False),patch.object(b,"send"),patch.object(rc,"higher") as jobs:
+            for action in ("jobs","save","hour"):
+                rc.sessions[1]=dict(self.s,step="done",token="token",until=time.monotonic()+60)
+                rc.callback(b,self.db,1,1,"rc:token:"+action)
+                self.assertEqual(rc.sessions[1]["step"],"locked")
+            jobs.assert_not_called()
+            self.assertIsNone(self.db.execute("select 1 from sqlite_master where name='rate_answers'").fetchone())
+
+    def test_fresh_only(self):
+        self.put(1,4800)
+        self.put(2,6000,age=10)
+        self.put(3,7200,city="Химки")
+        self.put(4,3000)
+        with patch.object(b, "post_link", side_effect=lambda i:f"https://t.me/test/{i}"):
+            text=rc.higher(b,self.db,dict(self.s,unit="hour",rate=300))
+            self.assertIn("400 ₽/ч", text)
+            for i in [2,3,4]:
+                self.assertNotIn(f"test/{i}",text)
+
+    def test_publication_not_preview(self):
+        for i in range(6):
+            self.put(i, 4100+100*i)
+        rc.bootstrap(self.db)
+        with patch.object(b.PO,"preview"),patch.object(b,"send"),patch.dict("sys.modules", {"cover_gen":None}):
+            b.PO.zp_post(self.db,1,1)
+        d = b.PO._get(self.db,1)
+        self.assertIn("rate_snapshot", d)
+        self.assertIsNone(rc.current(self.db)["issue"])
+        with patch.object(b.PO,"_check_len",return_value=True),patch.object(b.PO,"guard",return_value=True), \
+                patch.object(b.PO,"_cover_file"),patch.object(b.PO,"_markup"),patch.object(b.PO,"_after"), \
+                patch.object(b.PO,"_to_channel",side_effect=[b.TgError("error"),{"message_id":50}]),patch.object(b,"send"):
+            b.PO.publish(self.db,1,1,1,d)
+            self.assertIsNone(rc.current(self.db)["issue"])
+            b.PO.publish(self.db,1,1,1,d)
+            self.assertEqual(rc.current(self.db)["issue"], b.PO._index_month()[0])
+            self.assertIn("Повар",rc.stats(self.db))
+
+    def test_queue_uses_values_from_draft(self):
+        self.put(1,4200)
+        d = dict(kind="index",rate_snapshot=rc.prepare(self.db,"2026-12"))
+        self.put(2,4500)
+        b.PO._queue_cols(self.db)
+        self.db.execute("insert into post_queue(uid,at,text,draft) values(1,1,'index',?)",(json.dumps(d),))
+        r=self.db.execute("select * from post_queue").fetchone()
+        with patch.object(b.PO,"_after"),patch.object(b.PO,"_to_channel",return_value={"message_id":90}):
+            b.PO._publish_q(self.db,r)
+        self.assertEqual(rc.current(self.db),d["rate_snapshot"])
+
+    def test_experience_and_region(self):
+        group=[[300,1,False]]*5 + [[500,0,False]]*5
+        z={"groups":{"cook:msk:hour":group}}
+        for exp, expected in [("none",300),("1to3",500),("gt3",500)]:
+            values, _ = rc.sample(z,dict(self.s,unit="hour",exp=exp))
+            self.assertEqual([x[0] for x in values],[expected]*5)
+        self.assertFalse(rc.sample(z,dict(self.s,unit="hour",reg="mo"))[0])
+
+    def test_delivery_failure_then_retry(self):
+        rc.sessions[1]=dict(self.s,step="tips",token="t",until=time.monotonic()+60)
+        with patch.object(b,"member",return_value=True), patch.object(b,"send") as send:
+            send.side_effect=b.TgError("timeout")
+            with self.assertRaises(b.TgError):
+                rc.message(b,self.db,1,"101",12)
+            self.assertEqual(rc.sessions[1]["step"],"tips")
+            self.assertFalse(self.db.execute("select 1 from events where type='rate_result'").fetchone())
+            send.side_effect=None
+            rc.message(b,self.db,1,"101",13)
+            token=rc.sessions[1]["token"]
+            send.side_effect=b.TgUncertain("lost confirmation")
+            with self.assertRaises(b.TgUncertain):
+                rc.callback(b,self.db,1,1,"rc:"+token+":save")
+            send.side_effect=None
+            rc.callback(b,self.db,1,1,"rc:"+token+":save")
+            self.assertEqual(self.db.execute("select count(*) from rate_answers").fetchone()[0],1)
+
+    def test_replay_and_cancel(self):
+        rc.sessions[1]=dict(self.s,step="hours",token="old",until=time.monotonic()+60)
+        with patch.object(b,"member",return_value=True), patch.object(b,"send",return_value={"message_id":21}):
+            rc.message(b,self.db,1,"10",20)
+            rc.message(b,self.db,1,"10",20)
+            rc.callback(b,self.db,1,1,"rc:old:cancel")
+            self.assertEqual(rc.sessions[1]["step"],"shifts")
+            rc.callback(b,self.db,1,1,"rc:"+rc.sessions[1]["token"]+":cancel")
+            self.assertNotIn(1,rc.sessions)
+
+    def test_malformed_snapshot_and_repair(self):
+        self.put(5,4000)
+        fresh=rc.prepare(self.db,"2026-12")
+        for bad in ["{","null","[]",'{"stamp":1,"groups":{}}',
+                    json.dumps(fresh | {"groups":{"cook:msk:hour":[[float("nan"),1,False]]}})]:
+            self.db.execute("insert or replace into state values(?,?)",(rc.KEY,bad))
+            with self.assertLogs("salary_compare",level="ERROR"):
+                self.assertIsNone(rc.current(self.db))
+                self.assertIn("Пока нет",rc.stats(self.db))
+                rc.activate(self.db,dict(kind="index",rate_snapshot=fresh))
+            self.assertEqual(rc.current(self.db),fresh)
+            rc.activate(self.db,dict(kind="index",rate_snapshot={"issue":"2027-01"}))
+            self.assertEqual(rc.current(self.db),fresh)
+
+    def test_ambiguous_intervals(self):
+        for line in ["с 10 до 22 или до 23","10:00–22:00, пт до 23","10 часов 90 минут",
+                     "11:00–22:00 или сутки","12:00–01:00/04:00","с 13 до 26"]:
+            self.assertIsNone(rc.duration("⏰ "+line),line)
+
+    def test_random_shift_lengths(self):
+        rng=random.Random(1912)
+        for _ in range(3000):
+            start=rng.randrange(1440)
+            length=rng.randrange(60,1440)
+            end=(start+length)%1440
+            sep=rng.choice(["–","-","—"," до "])
+            line=f"⏰ с {start//60}:{start%60:02}{sep}{end//60}:{end%60:02}"
+            self.assertAlmostEqual(rc.duration(line),length/60,msg=line)
+
+    def test_random_personal_rates(self):
+        rng=random.Random(1226)
+        for _ in range(2000):
+            unit=rng.choice(list(rc.UNITS))
+            s=dict(self.s,rate=rng.randint(1,999999),unit=unit,hours=rng.randint(1,48)/2,shifts=rng.randint(1,31))
+            for dest in rc.UNITS:
+                self.assertAlmostEqual(rc.converted(rc.converted(s,dest),unit)["rate"],s["rate"])
+            rows=[[s["rate"],0,False]]*5
+            z=dict(stamp=1700000000,issue=None,groups={"cook:msk:"+unit:rows})
+            text,_=rc.report(s,z)
+            self.assertIn("на уровне медианы",text)
+            self.assertIn("0 из 5",text)
+
+    def test_bad_values_and_independent_users(self):
+        with patch.object(b,"member",return_value=True),patch.object(b,"send"):
+            for uid in (1,2):
+                rc.sessions[uid]=dict(self.s,step="rate",token=str(uid),until=time.monotonic()+60)
+            for bad in ["-3","1₽5","0","8/2","3 00","  ","3000\n4000","1e4","9"*4096,"🍷","💵"]:
+                rc.message(b,self.db,1,bad)
+                self.assertEqual(rc.sessions[1]["step"],"rate",bad)
+            rc.message(b,self.db,1,"3\u202f500 ₽")
+            self.assertEqual(rc.sessions[1]["rate"],3500)
+            self.assertEqual(rc.sessions[2]["step"],"rate")
+            rc.callback(b,self.db,2,2,"rc:"+rc.sessions[1]["token"]+":12")
+            self.assertEqual(rc.sessions[1]["step"],"hours")
+
+    def test_admin_only_and_read_only(self):
+        self.put(1,4200)
+        rc.bootstrap(self.db)
+        m={"chat":{"type":"private","id":1},"from":{"id":1},"text":"/rate_stats"}
+        with patch.object(b,"ADMIN_IDS",{1}),patch.object(b,"send") as send:
+            count=self.db.total_changes
+            b.handle(self.db,{"message":m})
+            self.assertIn("Добровольных ответов",send.call_args.args[1])
+            self.assertEqual(count,self.db.total_changes)
+        with patch.object(b,"ADMIN_IDS",set()),patch.object(b,"send") as send,patch.object(rc,"stats") as stats:
+            b.handle(self.db,{"message":m})
+            stats.assert_not_called()

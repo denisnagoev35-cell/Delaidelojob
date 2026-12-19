@@ -1240,6 +1240,7 @@ def zp_post(con, uid, chat):
         fid = None
         B.send(chat, f"⚠️ Картинка не собралась: {html.escape(str(ex))[:200]} — индекс без картинки.")
     _set(con, uid, {"src": html.unescape(re.sub(r"<[^>]+>", "", text)), "text": text, "by": "manual", "kind": "index",
+                    "rate_snapshot": B.RC.prepare(con, key),
                     "tags": ["#индекс"], "contacts": [], "cover": "gen" if fid else None, "gen_fid": fid})
     preview(con, uid, chat)
 
@@ -2502,6 +2503,8 @@ def publish(con, uid, chat, mid, d):
     if d.get("kind") != "button" and is_salary_index(text):
         B.IV.attach_post_button(con, m["message_id"], B.IV.INDEX, "index")
     _after(con, uid, m, "Опубликовано")
+    if d.get("kind") == "index":
+        B.RC.activate(con, d)
     sample_final(con, d.get("sample_id"), text, "pub", m.get("message_id"))
 
 
@@ -2842,6 +2845,8 @@ def _publish_q(con, r):
     con.execute("UPDATE post_queue SET status='done', message_id=? WHERE id=?", (m["message_id"], r["id"]))
     con.commit()
     n = _after(con, r["uid"], m, "Вышел запланированный")
+    if draft.get("kind") == "index":
+        B.RC.activate(con, draft)
     sample_final(con, draft.get("sample_id"), r["text"], "pub", m["message_id"])   # текст с правками в очереди
     return n
 

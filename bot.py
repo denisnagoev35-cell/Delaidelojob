@@ -650,7 +650,7 @@ def on_start(con, msg):
     payload = parts[1] if len(parts) > 1 else ""
     school = None
     if payload.startswith("sch_"):
-        school = SC.resolve(con, payload)
+        school = SC.claim(con, payload, uid)
         if not school:
             send(msg["chat"]["id"], "Эта ссылка больше не действует. Попроси новую у школы или нажми /start.")
             return
@@ -859,6 +859,8 @@ def on_callback(con, cq):
     msg = cq.get("message") or {}
     chat_id = msg.get("chat", {}).get("id", uid)
     mid = msg.get("message_id")
+    if data.startswith("sc:"):
+        return SC.callback(sys.modules[__name__], con, cq)
     actions = [item.get("callback_data", "")
                for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []) for item in row]
     # Never replace separate notifications, shared posts or media with a menu.
@@ -1098,7 +1100,7 @@ def on_admin(con, msg, text):
     cmd, *args = text.split()
     cmd = cmd.split("@")[0].lower()
     if cmd == "/help":
-        send(chat, ADMIN_HELP)
+        send(chat, ADMIN_HELP + ("\n🎓 /schools — приглашения выпускников" if SC.owner(sys.modules[__name__], msg) else ""))
         return
     if cmd in IV.CMDS:
         IV.on_admin(con, chat, msg["from"]["id"], cmd, args)
@@ -1960,8 +1962,7 @@ def handle(con, upd):
         return
     text = msg.get("text") or ""
     uid = msg["from"]["id"]
-    if text.split()[:1] == ["/schools"]:
-        SC.command(sys.modules[__name__], con, msg)
+    if SC.message(sys.modules[__name__], con, msg):
         return
     if pending_blocked(con, uid):
         set_pending_blocked(con, uid, False)

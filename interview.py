@@ -9,9 +9,9 @@ import guide_waiter
 
 BOOKS = {"barista": guide_barista, "bar": guide_bar, "waiter": guide_waiter}
 INTRO = {
-    "barista": "Потренируй настройку эспрессо, работу с молоком и разговор с гостем в утренний пик.",
-    "bar": "Подготовься к вопросам по техкартам, работе с чеками и закрытию бара.",
-    "waiter": "Разбери путь от встречи гостей до оплаты, включая сложный заказ и задержку блюд.",
+    "barista": "Разберись, как настроить помол, взбить молоко и принять заказ, когда у стойки очередь.",
+    "bar": "Повтори рецепты по техкартам и узнай, как справиться с очередью заказов и закрыть смену.",
+    "waiter": "Разбери, как встретить гостей, принять сложный заказ и объяснить, почему задерживается горячее.",
 }
 SECTIONS = (
     "🙋 Что спросить у работодателя?",
@@ -62,11 +62,11 @@ def render(g, db, args, btn, show, heading):
                 link("🧠 Проверить свои знания", "quiz")]
         rows.extend(link(label, f"page:{2*i}") for i,label in enumerate(SECTIONS))
         text = ("📚 <b>Подготовка к собеседованию</b>\n"+INTRO[g["prof"]]+
-                "\n\n<b>Есть пять минут?</b> Выбери тему и ответь вслух до подсказки."
-                "\n\n<b>Хочешь проверить себя?</b> Реши 10 ситуаций. После каждой будет объяснение.")
+                "\n\n<b>Есть пять минут?</b> Выбери вопрос и попробуй ответить вслух. Затем сравни свой ответ с примером."
+                "\n\n<b>Хочешь проверить себя?</b> Пройди тест из 10 вопросов. После каждого ответа ты увидишь пояснение.")
         return screen(text, rows+[btn("← В кабинет выпускника", "home")])
     def topics():
-        return screen("💬 <b>Что могут спросить</b>\n\n5 тем · 15 вопросов\nВыбери тему. В каждой — три вопроса с примерами ответов.",
+        return screen("💬 <b>Что могут спросить</b>\n\nВыбери одну из пяти тем. В каждой — три вопроса с примерами ответов.",
                       [link(t, f"topic:{i}") for i,t in enumerate(book.TOPICS)]+[back])
     def topic(i):
         start = i*3
@@ -80,10 +80,10 @@ def render(g, db, args, btn, show, heading):
         q, example, note = book.CARDS[n][:3]
         text = f"💬 <b>{book.TOPICS[n//3]}</b> · {n%3+1}/3\n\n<b>{q}</b>"
         if not reveal:
-            return screen(text+"\n\nПопробуй ответить вслух за 30 секунд. Что ты сделаешь сначала и как проверишь результат?",
+            return screen(text+"\n\nПопробуй уложиться в 30 секунд. Если есть подходящий пример из практики, расскажи о нём.",
                           [link("💡 Показать пример ответа",f"answer:{n}"),
                            link("← К вопросам темы", f"topic:{n//3}")])
-        text += f"\n\n<b>Пример ответа</b>\n«{example}»\n\n💡 {note}"
+        text += f"\n\n<b>Пример ответа</b>\n{example}\n\n💡 {note}"
         if (g["prof"],n) in READING:
             label,url = READING[g["prof"],n]
             text += f'\n\n📖 <a href="{url}">{label}</a> (англ.)'
@@ -96,7 +96,7 @@ def render(g, db, args, btn, show, heading):
         return screen(text, rows)
     def page(i):
         title,body,tip = book.PAGES[i]
-        text = f"<b>{SECTIONS[i//2]}</b> · {i%2+1}/2\n\n<b>{title}</b>\n{body}\n\n💡 {tip}"
+        text = f"<b>{SECTIONS[i//2]}</b> · {i%2+1}/2\n\n<b>{title}</b>\n\n{body}\n\n💡 {tip}"
         if i==8:
             text += ('\n\nЕсли тебе поручают обычную работу в смене, заранее согласуй оформление и оплату. '
                      'На работников в период испытания распространяется '
@@ -126,21 +126,39 @@ def render(g, db, args, btn, show, heading):
     def read():
         return db.execute("SELECT attempt,plan,answers FROM graduate_practice WHERE pass_id=?",(pid,)).fetchone()
     state = read()
+    if state:
+        try:
+            saved=json.loads(state[1])
+            valid=(isinstance(saved,list) and len(saved)==SIZE and
+                   all(type(n) is int and 0<=n<len(book.CARDS) and isinstance(order,list)
+                       and all(type(x) is int for x in order) and sorted(order)==[0,1,2]
+                       for n,order in saved) and len({n for n,_ in saved})==SIZE
+                   and isinstance(state[2],str) and len(state[2])<=SIZE
+                   and all(x in "012" for x in state[2]))
+        except (ValueError,TypeError,RecursionError):
+            valid=False
+        if not valid:
+            with db:
+                db.execute("DELETE FROM graduate_practice WHERE pass_id=? AND attempt=?",(pid,state[0]))
+            return screen("Не удалось восстановить эту попытку. Можно начать тест заново.",
+                          [link("Начать заново","begin:first"),back])
     if op=="begin" and rest==[state[0] if state else "first"] and (not state or len(state[2])==SIZE):
         with db:
-            db.execute("INSERT OR REPLACE INTO graduate_practice(pass_id,attempt,plan) VALUES(?,?,?)",
-                       (pid,secrets.token_hex(4),json.dumps(new_plan())))
+            db.execute("""INSERT INTO graduate_practice(pass_id,attempt,plan) VALUES(?,?,?)
+                ON CONFLICT(pass_id) DO UPDATE SET attempt=excluded.attempt,plan=excluded.plan,answers=''
+                WHERE graduate_practice.attempt=? AND length(graduate_practice.answers)=?""",
+                       (pid,secrets.token_hex(4),json.dumps(new_plan()),rest[0],SIZE))
         state = read()
         op,rest = "play",[state[0]]
     if op=="quiz" or not state or not rest or rest[0]!=state[0]:
         rows = []
-        text = ("🧠 <b>Проверка знаний</b>\n\n10 ситуаций · по две на каждую тему. "
-                "Выбирай один вариант. Можно выйти и продолжить позже.\n\n"
-                "Это тренировка. Школе и работодателям ответы не отправляются.")
+        text = ("🧠 <b>Проверка знаний</b>\n\n10 рабочих ситуаций, по две на каждую тему. "
+                "Выбери один ответ на каждый вопрос. Если прервёшься, сможешь продолжить с того же места.\n\n"
+                "Школа и работодатели не увидят твои ответы.")
         if state and len(state[2])<SIZE:
             rows.append(link(f"Продолжить · {len(state[2])}/10",f"play:{state[0]}"))
             if state[2]:
-                rows.append(link("Последнее объяснение",f"why:{state[0]}:{len(state[2])-1}"))
+                rows.append(link("Разбор последнего ответа",f"why:{state[0]}:{len(state[2])-1}"))
         else:
             if state:
                 rows.append(link("Мой результат",f"score:{state[0]}"))
@@ -158,9 +176,9 @@ def render(g, db, args, btn, show, heading):
         chosen = order[int(answers[pos])]
         title = "✅ Верно" if chosen==0 else "💡 Разберём ответ"
         text = (f"<b>{title}</b> · {pos+1}/10\n\n{card[3]}\n\n"
-                f"Твой ответ — {card[4+chosen]}\n")
+                f"<b>Твой ответ</b>\n{card[4+chosen]}\n")
         if chosen:
-            text += f"<b>Лучший вариант</b> — {card[4]}\n"
+            text += f"\n<b>Лучший вариант</b>\n{card[4]}\n"
         text += "\n"+card[7]
         if review:
             rows=[link("💬 Как ответить на собеседовании",f"study:{token}:{pos}"),
@@ -170,13 +188,16 @@ def render(g, db, args, btn, show, heading):
                   link("← К вопросу",f"review:{token}:{pos}")]
         return screen(text,rows+[back])
 
+    if (op=="pick" and len(rest)==3 and answers and rest[1]==str(len(answers)-1)
+            and rest[2] in ("0","1","2")):
+        return explain(len(answers)-1)
     if op=="pick" and len(rest)==3 and rest[1]==str(len(answers)) and len(answers)<SIZE and rest[2] in ("0","1","2"):
         # A double tap, including one from another message, can only score once.
         with db:
             db.execute("UPDATE graduate_practice SET answers=answers||? WHERE pass_id=? AND attempt=? AND answers=?",
                        (rest[2],pid,token,answers))
         latest = read()
-        if not latest or latest[0]!=token:
+        if not latest or latest[0]!=token or len(latest[2])<=len(answers):
             return menu()
         pos = len(answers)
         answers = latest[2]
@@ -201,11 +222,11 @@ def render(g, db, args, btn, show, heading):
             errors = [i for i in wrong if plan[i][0]//3==t]
             text += f"\n{title} — {2-len(errors)}/2"
         if wrong:
-            text += "\n\n<b>Что повторить</b>\nВыбери ошибку для разбора. Затем попробуй ответить на вопросы этой темы вслух."
+            text += "\n\n<b>Что повторить</b>\nНажми на номер вопроса, чтобы разобрать ошибку и посмотреть пример ответа на собеседовании."
             for i in wrong:
                 rows.append(link(f"{i+1} · {book.TOPICS[plan[i][0]//3]}",f"why:{token}:{i}"))
         else:
-            text += "\n\nВсе ситуации решены верно. Попробуй теперь объяснить решение без вариантов ответа."
+            text += "\n\nВсе ответы верны! Теперь попробуй объяснить свой выбор вслух, как на собеседовании."
         rows += [link("💬 Вопросы на собеседовании","topics"),link("← К тесту","quiz"),back]
         return screen(text,rows)
 

@@ -198,18 +198,11 @@ def message(bot, con, msg):
     if not owner(bot,msg):
         return cmd
     uid=msg["from"]["id"]
-    st=session(con,uid)
     if cmd:
-        if st:
-            st["stack"]=[["list",0]]
-            try:
-                show(bot,con,uid,st)
-                return True
-            except bot.TgError as exc:
-                if not any(k in str(exc).lower() for k in ("message to edit not found","message can't be edited")):
-                    raise
+        # A typed command starts a visible card. Only callbacks reuse its message.
         show(bot,con,uid,{"stack":[["list",0]]})
         return True
+    st=session(con,uid)
     if not st or st["stack"][-1][0]!="name":
         return False
     if text.startswith("/"):

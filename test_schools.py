@@ -339,3 +339,20 @@ class Schools(unittest.TestCase):
         self.assertIn("Проверить подписку",str(edit.call_args.args[3]))
         self.call("/start",51)
         self.assertIn("Вакансии для начинающих",str(edit.call_args.args[3]))
+
+    def test_repeated_command_posts_fresh_card_then_edits_only_that_card(self):
+        self.call("/schools")
+        stale = self.action("add")
+        self.go("add")
+        self.go("name")
+        self.upload.return_value = {"message_id":19,"photo":[{"file_id":"logo"}]}
+        self.call("/schools")
+        self.assertEqual(self.upload.call_count,2)
+        self.assertIsNone(self.upload.call_args.args[-1])
+        self.assertEqual(sc.session(self.db,11)["mid"],19)
+        self.click(stale,mid=7)
+        self.assertEqual(sc.session(self.db,11)["stack"],[["list",0]])
+        self.click(self.action("add"),mid=19)
+        self.assertEqual(sc.session(self.db,11)["stack"][-1][0],"add")
+        self.assertEqual(self.upload.call_count,2)
+        self.assertEqual(self.tg.call_args.kwargs["message_id"],19)

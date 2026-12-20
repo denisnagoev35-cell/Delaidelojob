@@ -358,3 +358,125 @@ class Schools(unittest.TestCase):
         self.assertEqual(sc.session(self.db,11)["stack"][-1][0],"add")
         self.assertEqual(self.upload.call_count,2)
         self.assertEqual(self.tg.call_args.kwargs["message_id"],19)
+
+    def guide_screen(self, edit, g, action):
+        edit.reset_mock()
+        self.press(g, "tips" + (":" + action if action else ""))
+        edit.assert_called_once()
+        uid, mid, text, markup = edit.call_args.args
+        self.assertEqual((uid, mid), (51, 7))
+        self.assertLess(len(text.encode("utf-16-le"))//2, 4096)
+        actions = []
+        for row in markup["inline_keyboard"]:
+            for button in row:
+                cb = button["callback_data"]
+                self.assertTrue(cb.startswith(b.GR.key(g,"")))
+                self.assertLessEqual(len(cb.encode()),64)
+                actions.append(cb.split(":",2)[2])
+        return text, actions
+
+    @patch.object(b,"edit")
+    def test_interview_content_and_navigation(self,edit):
+        import interview
+        for role, book in interview.BOOKS.items():
+            g = self.graduate(role)
+            self.member.reset_mock()
+            self.member.return_value=False
+            def open_page(action):
+                return self.guide_screen(edit,g,action)
+            _,buttons = open_page("")
+            self.assertEqual(len(buttons),8)
+            self.assertEqual(buttons[-1],"home")
+            self.assertEqual(len(book.CARDS),15)
+            self.assertEqual(len(set(card[3] for card in book.CARDS)),15)
+            for i,card in enumerate(book.CARDS):
+                self.assertEqual(len(card),8)
+                self.assertEqual(len(set(card[4:7])),3)
+                topic=i//3
+                self.assertIn(f"tips:topic:{topic}", open_page("topics")[1])
+                self.assertIn(f"tips:ask:{i}", open_page(f"topic:{topic}")[1])
+                q,buttons = open_page(f"ask:{i}")
+                self.assertIn(card[0],q)
+                self.assertNotIn(card[1],q)
+                self.assertIn(f"tips:answer:{i}", buttons)
+                a,buttons = open_page(f"answer:{i}")
+                self.assertIn(card[1],a)
+                self.assertIn(f"tips:ask:{i}",buttons)
+            for i,(title,body,tip) in enumerate(book.PAGES):
+                text,buttons = open_page(f"page:{i}")
+                for value in (title,body,tip):
+                    self.assertIn(value,text)
+                self.assertIn("tips",buttons)
+                self.assertIn(f"tips:page:{i^1}",buttons)
+            for invalid in ("page:-1","topic:15","ask:999","answer:","pick","why:99:x"):
+                open_page(invalid)
+            self.member.assert_not_called()
+
+    @patch.object(b,"edit")
+    def test_interview_quiz_all_roles(self,edit):
+        import json
+        for role,score in (("barista",10),("bar",0),("waiter",6)):
+            g=self.graduate(role)
+            def tap(data):
+                return self.guide_screen(edit,g,data.removeprefix("tips:"))
+            def state():
+                return self.db.execute("SELECT attempt,plan,answers FROM graduate_practice WHERE pass_id=?",(g["pid"],)).fetchone()
+            text,buttons=tap("quiz")
+            self.assertIn("tips:begin:first",buttons)
+            text,buttons=tap("begin:first")
+            token,raw,_=state()
+            plan=json.loads(raw)
+            self.assertEqual(len(set(n for n,order in plan)),10)
+            self.assertEqual(sorted(n//3 for n,order in plan),[0,0,1,1,2,2,3,3,4,4])
+            for i,(index,order) in enumerate(plan):
+                card=b.GR.interview.BOOKS[role].CARDS[index]
+                self.assertIn(card[3],text)
+                self.assertEqual(sorted(order),[0,1,2])
+                pick=buttons[order.index(0 if i<score else 1)]
+                feedback,nav=tap(pick)
+                self.assertIn(card[7],feedback)
+                self.assertEqual(len(state()[2]),i+1)
+                if i==0:
+                    tap(pick)
+                    tap("begin:first")
+                    tap("pick:"+token+":1:8")
+                    self.assertEqual(len(state()[2]),1)
+                    self.assertIn("Ответ уже учтён",tap(nav[1])[0])
+                    tap("quiz")
+                    self.assertEqual(state()[0],token)
+                text,buttons=tap(nav[0])
+            self.assertIn(f"{score} из 10",text)
+            self.assertEqual(len([s for s in buttons if ":why:" in s]),10-score)
+            if score<10:
+                note,nav=tap(buttons[0])
+                self.assertIn("Лучший вариант",note)
+                self.assertIn("💬",tap(nav[0])[0])
+            tap("quiz")
+            tap("begin:"+token)
+            self.assertNotEqual(state()[0],token)
+            tap(pick)
+            self.assertEqual(state()[2],"")
+
+    @patch.object(b,"edit")
+    def test_interview_permissions_and_isolation(self,edit):
+        g=self.graduate()
+        b.pb_set(self.db,51,{"prof":"courier","done":True})
+        self.press(g,"tips:begin:first")
+        token=self.db.execute("SELECT attempt FROM graduate_practice").fetchone()[0]
+        action=f"tips:pick:{token}:0:0"
+        self.click(b.GR.key(g,action),52)
+        self.click(b.GR.key(g,action),51,kind="group")
+        self.press(g,"main")
+        self.press(g,action)
+        self.press(g,"enter")
+        other=self.graduate("waiter")
+        self.press(g,action)
+        self.press(other,"tips:begin:first")
+        self.press(other,action)
+        self.db.execute("UPDATE school_passes SET revoked=1")
+        edit.reset_mock()
+        self.press(other,"tips")
+        edit.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM graduate_practice WHERE answers=''").fetchone()[0],2)
+        self.assertEqual(b.pb_get(self.db,51)["prof"],"courier")
+        self.assertFalse(self.db.execute("SELECT 1 FROM grad_profiles WHERE alerts=1").fetchone())

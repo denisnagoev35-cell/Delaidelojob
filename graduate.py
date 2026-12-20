@@ -3,6 +3,8 @@ import html
 import logging
 import time
 
+import interview
+
 log = logging.getLogger("ddbot.graduate")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS grad_profiles(
@@ -11,23 +13,12 @@ CREATE TABLE IF NOT EXISTS grad_profiles(
 CREATE TABLE IF NOT EXISTS grad_menu(user_id INTEGER PRIMARY KEY, pass_id INTEGER, in_main INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS grad_queue(pass_id INTEGER, message_id INTEGER, PRIMARY KEY(pass_id,message_id));
 CREATE INDEX IF NOT EXISTS grad_bound ON school_passes(bound,revoked);
-"""
+""" + interview.SCHEMA
 JOIN = """ FROM school_passes p JOIN school_links s ON s.id=p.school_id
            LEFT JOIN grad_profiles g ON g.pass_id=p.id
            WHERE p.revoked=0 AND s.active=1 AND p.bound=? """
 FIELDS = "SELECT p.id AS pid,s.title,s.prof,g.experience AS exp,g.region AS reg,g.alerts"
 NAMES = {"barista":("бариста","бариста"),"bar":("барменов","бармена"),"waiter":("официантов","официанта")}
-TIPS = {
- "barista":("Как ты настроишь помол, если эспрессо проливается слишком быстро?",
-            "Расскажи, как проверяешь дозу и выход напитка, меняешь помол и пробуешь результат.",
-            "Уточни, кто помогает с настройкой кофемолки и сколько смен занимает обучение."),
- "bar":("Что будешь делать, если сразу поступит несколько заказов?",
-        "Объясни, как расставишь приоритеты, сгруппируешь напитки и проверишь подачу по техкартам.",
-        "Спроси про инвентаризации, оплату закрытия смены и распределение чаевых."),
- "waiter":("Как поступишь, если гость долго ждёт горячее?",
-           "Опиши, как уточнишь время на кухне, предупредишь гостя и предложишь решение вместе с менеджером.",
-           "Уточни размер секции, как делят чаевые и оплачивают стажировку.")
-}
 
 
 def lookup(con, uid, pid):
@@ -167,8 +158,7 @@ def callback(bot,con,cq):
         return show("🔕 Уведомления по этому приглашению выключены.",[btn("🎓 В кабинет","enter")])
     prof=g["prof"]
     if action=="tips":
-        question,example,ask=TIPS[prof]
-        return show(caption(bot,g)+f"\n\n📚 <b>Перед собеседованием</b>\n\n<b>{question}</b>\n{example}\n\nЕсли ещё не работал, приведи пример с практики. Если уже работал, расскажи о конкретной смене.\n\n<b>Что спросить</b>\n{ask}",[back])
+        return interview.render(g, con, args, btn, show, caption(bot,g))
     if action=="index":
         rows=[back]
         post=con.execute("SELECT message_id FROM posts WHERE text LIKE '#индекс%' AND closed=0 ORDER BY date DESC LIMIT 1").fetchone()

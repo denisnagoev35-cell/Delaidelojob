@@ -88,10 +88,12 @@ class Schools(unittest.TestCase):
         self.go("back")
         self.assertEqual(sc.session(self.db,11)["stack"][-1][0],"passes")
         self.go("root")
+        self.assertEqual([x.args[-1] for x in self.upload.call_args_list].count(None),1)
+        # add() explicitly sends /schools again.
         self.add("школа <a> & b")
         self.assertEqual(self.db.execute("SELECT count(*) FROM school_links").fetchone()[0],1)
         self.send.assert_not_called()
-        self.assertEqual([x.args[-1] for x in self.upload.call_args_list].count(None),1)
+        self.assertEqual([x.args[-1] for x in self.upload.call_args_list].count(None),2)
         for x in self.tg.call_args_list:
             if x.args[0].startswith("edit"):
                 self.assertEqual(x.kwargs["message_id"],7)

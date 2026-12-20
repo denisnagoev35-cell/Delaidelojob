@@ -116,3 +116,30 @@ footer .wrap{gap:18px;flex-wrap:wrap;border-top:1px solid #373737;padding:30px 0
  .invitations p{font-size:15px}
  .invitations h2{overflow-wrap:anywhere}
 }
+/* Graduate tools and an interview exercise for the last class. */
+#graduates .intro{max-width:670px;margin-top:18px;color:#484848;text-wrap:pretty}
+.subscribers{margin-top:42px;padding:24px 30px;background:#fff2c3;border-left:5px solid var(--gold);border-radius:0 16px 16px 0}
+.subscribers h3{margin:0 0 8px;font-size:21px}
+.subscribers p,.practice p{font-size:16px;text-wrap:pretty}
+.practice details{border-bottom:1px solid #ccc9c1}
+.practice summary{display:flex;align-items:center;justify-content:space-between;gap:18px;cursor:pointer;list-style:none;padding:21px 0;font-weight:750;font-size:clamp(18px,1.6vw,22px);line-height:1.32;letter-spacing:-.025em}
+.practice details:first-child summary{padding-top:0}
+.practice summary::-webkit-details-marker{display:none}
+.practice summary:after{content:"+";flex:none;width:38px;height:38px;border-radius:50%;background:var(--gold);display:grid;place-items:center;font-size:25px;font-weight:600}
+.practice details[open] summary:after{content:"−"}
+.practice summary small{display:block;color:#656058;letter-spacing:.08em;text-transform:uppercase;font-size:12px;margin-bottom:8px}
+.practice .answer{padding:0 0 24px}
+.practice .answer p{max-width:60ch;margin-top:5px}
+.practice .answer b{font-size:15px;display:block}
+.practice .answer p+b{margin-top:18px}
+.invitations strong{color:#fff;font-weight:750}
+.schools-hub{padding-bottom:clamp(44px,6vw,85px)}
+.schools-hub .invitations{margin-bottom:0}
+.hub-contact{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:26px}
+@media(max-width:760px){
+ .subscribers{padding:19px 18px;margin-top:30px}
+ .benefits h3,.subscribers h3,.practice summary,.hub-contact h2,.invitations h2,.flow h2,.hero h1{overflow-wrap:anywhere;hyphens:auto}
+ .practice summary{gap:12px}
+ .practice summary:after{width:32px;height:32px}
+ .hub-contact .btn{width:100%}
+}

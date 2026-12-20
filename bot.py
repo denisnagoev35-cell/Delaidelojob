@@ -25,6 +25,7 @@ import remind as RM
 import zp as ZP
 import salary_compare as RC
 import schools as SC
+import graduate as GR
 import texts as T
 import ymconv as YM
 import membership as MB
@@ -234,6 +235,7 @@ def db_connect(path=None):
     con.executescript(IV.SCHEMA)
     con.executescript(MB.SCHEMA)
     con.executescript(SC.SCHEMA)
+    con.executescript(GR.SCHEMA)
     # Keep channel-only events out of referral and reminder eligibility queries.
     con.execute("""CREATE TABLE IF NOT EXISTS channel_only_events(
         ts INTEGER, user_id INTEGER, member INTEGER, PRIMARY KEY(ts,user_id,member))""")
@@ -531,7 +533,7 @@ def anketa_menu_btn(con, uid):
 
 
 def home_kb(con, uid):
-    rows = RC.menu(sys.modules[__name__], con, uid)
+    rows = GR.return_rows(con,uid) + RC.menu(sys.modules[__name__], con, uid)
     if podbor_allowed(uid):
         rows.append([PODBOR_BTN])
     rows.append([("💰 Узнать свою зарплату", "salary:start")])
@@ -655,7 +657,7 @@ def on_start(con, msg):
             send(msg["chat"]["id"], "Эта ссылка больше не действует. Попроси новую у школы или нажми /start.")
             return
         # Never put the private invitation token in general analytics.
-        payload = "school_partner-" + school["prof"] + "-none"
+        payload = "school_partner"
     site_entry = SITE_ENTRY_RE.fullmatch(payload)
     if site_entry:
         payload = site_entry[1]
@@ -679,6 +681,11 @@ def on_start(con, msg):
         except Exception:
             log.exception("ym on_start failed")
     chat = msg["chat"]["id"]
+    if school or not payload:
+        if GR.enter(sys.modules[__name__], con, uid, school):
+            return
+    if payload and GR.active(con,uid):
+        GR.leave(con,uid)
     if IV.start_from_post(con, uid, chat, payload):
         return
     if AN.enabled():
@@ -859,6 +866,8 @@ def on_callback(con, cq):
     msg = cq.get("message") or {}
     chat_id = msg.get("chat", {}).get("id", uid)
     mid = msg.get("message_id")
+    if data.startswith("gr:"):
+        return GR.callback(sys.modules[__name__], con, cq)
     if data.startswith("sc:"):
         return SC.callback(sys.modules[__name__], con, cq)
     actions = [item.get("callback_data", "")
@@ -928,6 +937,9 @@ def on_callback(con, cq):
     elif data in ("restart", "salary:start"):
         edit(chat_id, mid, salary_welcome(), professions_kb(uid, con, back=True))
     elif data == "home:start":
+        g=GR.active(con,uid)
+        if g and chat_id == uid:
+            return GR.home(sys.modules[__name__],con,uid,mid,g)
         edit(chat_id, mid, welcome(con, uid), home_kb(con, uid))
     elif data == "emp":
         event(con, uid, "employer")
@@ -1650,6 +1662,10 @@ def notify_subscribers(con, message_id):
                     "WHERE v.message_id=? AND p.closed=0", (message_id,)).fetchone()
     if not r or (r["kind"] or "vacancy") != "vacancy":
         return
+    try:
+        GR.enqueue(sys.modules[__name__],con,r)
+    except Exception:
+        log.exception("Graduate queue failed")
     targets=[]
     for sub in con.execute("SELECT * FROM subs WHERE active=1").fetchall():
         uid=sub["user_id"]
@@ -2051,6 +2067,10 @@ def main():
             subs_tick(con)
         except Exception:
             log.exception("subs_tick failed")
+        try:
+            GR.tick(sys.modules[__name__],con)
+        except Exception:
+            log.exception("Graduate tick failed")
         try:
             AN.emp_tick(con)
         except Exception:

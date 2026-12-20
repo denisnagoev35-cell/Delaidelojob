@@ -473,7 +473,9 @@ def prompt(bot, con, uid, s, error=None):
             text += "\n\n✅ Данные учтены без имени."
         rows.append([("✏️ Изменить ставку", cb("change")), ("🔄 Заново", f"rc:new:{s['prof']}:{s['reg']}:{s['exp']}")])
         rows.append([("🗑 Удалить мой расчёт", "rc:forget:" + s["revision"])])
-        rows.append([("🔓 Полный разбор", "f:" + s["prof"])])
+        g = bot.GR.active(con, uid)
+        full = bot.GR.key(g, "full") if g and g["prof"] == s["prof"] and g["exp"] else "f:" + s["prof"]
+        rows.append([("🔓 Полный разбор", full)])
     if step not in ("done", "prof") and (step != "unit" or s.get("restart")):
         rows.append([("⬅️ Назад", cb("back"))])
     rows.append([("🏠 В меню" if step == "done" else "Отмена", cb("cancel"))])
@@ -514,7 +516,9 @@ def advance(bot, con, uid, s, value):
             prompt(bot, con, uid, changed)
             sessions[uid] = changed
         elif value == "jobs" and bot.podbor_allowed(uid):
-            rows = [[bot.PODBOR_BTN],
+            g = bot.GR.active(con, uid)
+            jobs = ("🔎 Подобрать вакансии", bot.GR.key(g, "jobs")) if g and g["prof"] == s["prof"] else bot.PODBOR_BTN
+            rows = [[jobs],
                     [("⬅️ К расчёту", "rc:result:" + s["revision"]), ("🏠 В меню", "home:start")]]
             screen(bot, uid, s, higher(bot, con, s), bot.kb(rows))
         elif value == "save" and not s.get("saved"):
@@ -623,6 +627,9 @@ def callback(bot, con, uid, chat, data, mid=None):
             return
         if parts[2] == "cancel":
             clear(uid)
+            g = bot.GR.active(con, uid)
+            if g:
+                return bot.GR.home(bot, con, uid, mid, g)
             show(bot.welcome(con, uid), bot.home_kb(con, uid))
         elif access(bot, con, uid, s):
             advance(bot, con, uid, s, parts[2])

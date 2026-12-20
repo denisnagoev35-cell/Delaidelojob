@@ -16,6 +16,7 @@ class Schools(unittest.TestCase):
         self.addCleanup(self.db.close)
         for key,p in [
             ("env",patch.dict(os.environ,SCHOOL_OWNER_ID="11")),
+            ("zp",patch.object(b.ZP,"B",b)),
             ("admins",patch.object(b,"ADMIN_IDS",{11,22})),
             ("send",patch.object(b,"send")),
             ("upload",patch.object(sc,"upload",return_value={"message_id":7,"photo":[{"file_id":"logo"}]})),
@@ -101,7 +102,7 @@ class Schools(unittest.TestCase):
             for n in range(2):
                 self.call("/start "+payload,100+sid)
             u=b.get_user(self.db,100+sid)
-            self.assertEqual((u["profession"],u["exp"],u["source"]),(key,"none","school_partner"))
+            self.assertEqual((b.GR.active(self.db,100+sid)["prof"],u["exp"],u["source"]),(key,None,"school_partner"))
             self.assertEqual(tuple(sc.report(self.db,sid)),(1,1,0,0))
             self.assertNotIn(payload,str([tuple(x) for x in self.db.execute("SELECT * FROM events")]))
 
@@ -175,3 +176,166 @@ class Schools(unittest.TestCase):
         url=zxingcpp.read_barcode(Image.open(io.BytesIO(png))).text
         self.assertIn(url,fields["media"]["caption"])
         self.assertTrue(sc.claim(self.db,url.split("start=")[1],42))
+
+    def graduate(self,role="barista"):
+        self.call("/start "+self.create(role),51)
+        self.member.return_value=True
+        return b.GR.active(self.db,51)
+
+    def press(self,g,op):
+        self.click(b.GR.key(g,op),51)
+
+    @patch.object(b,"edit")
+    def test_graduate_navigation(self,edit):
+        before=b.home_kb(self.db,52)
+        b.pb_set(self.db,51,{"prof":"courier","done":True})
+        g=self.graduate()
+        self.assertEqual(len(edit.call_args.args[3]["inline_keyboard"]),7)
+        for op in ("jobs","exp:jobs:lt1","set:jobs:lt1:msk","salary","full","jobs:full","alerts","tips","index","home"):
+            edit.reset_mock()
+            self.press(g,op)
+            self.assertEqual(edit.call_args.args[:2],(51,7))
+            self.assertNotIn("курьер",str(edit.call_args.args).lower())
+            self.assertNotIn("pb:start",str(edit.call_args.args))
+        self.press(g,"main")
+        self.assertIn("Кабинет выпускника",str(edit.call_args.args))
+        self.assertIsNone(b.GR.active(self.db,51))
+        self.assertEqual(before,b.home_kb(self.db,52))
+        self.assertEqual(b.pb_get(self.db,51)["prof"],"courier")
+        self.press(g,"enter")
+        self.assertEqual(b.GR.active(self.db,51)["exp"],"lt1")
+
+    @patch.object(b,"edit")
+    def test_private_graduate(self,edit):
+        g=self.graduate()
+        edit.reset_mock()
+        self.click(b.GR.key(g,"enter"),52)
+        self.click(b.GR.key(g,"enter"),51,kind="group")
+        self.db.execute("UPDATE school_passes SET revoked=1")
+        self.press(g,"enter")
+        edit.assert_not_called()
+        self.assertIsNone(b.GR.active(self.db,51))
+
+    @patch.object(b,"edit")
+    def test_multiple_schools(self,edit):
+        first=self.graduate("bar")
+        self.press(first,"set:salary:gt3:mo")
+        second=self.graduate("waiter")
+        self.assertIsNone(second["exp"])
+        self.press(second,"main")
+        self.press(second,"choose")
+        self.assertEqual(len(edit.call_args.args[3]["inline_keyboard"]),3)
+        self.press(first,"enter")
+        self.assertEqual(b.GR.active(self.db,51)["exp"],"gt3")
+        self.press(first,"tips")
+        self.assertIn("техкартам",edit.call_args.args[2])
+
+    @patch.object(b.AN,"MODE","on")
+    @patch.object(b.AN,"B",b)
+    @patch.object(b,"edit")
+    def test_shared_form(self,edit):
+        g=self.graduate()
+        for op in ("set:profile:1to3:mo","form","consent"):
+            self.press(g,op)
+        d=b.AN.st_get(self.db,"an:51")
+        self.assertEqual((d["prof"],d["exp"]),("barista","1to3"))
+        self.press(g,"profile")
+        self.assertEqual(d,b.AN.st_get(self.db,"an:51"))
+        self.call("Денис",51)
+        self.assertIn(b.AN.ASK_PLACE,edit.call_args.args[2])
+
+    def post(self,n,role="barista",city="Москва",noexp=1):
+        import time
+        now=int(time.time())
+        title="Тест "+str(n)
+        self.db.execute("INSERT INTO posts(message_id,date,text,tags,closed) VALUES(?,?,?,'',0)",(n,now,title))
+        b.PB.store(self.db,n,now,title,dict(prof=role,city=city,noexp=noexp,kind="vacancy",title=title,sal_min=3000,unit="shift"),"rules")
+        b.notify_subscribers(self.db,n)
+
+    @patch.object(b,"edit")
+    def test_graduate_alerts(self,edit):
+        import time
+        g=self.graduate()
+        self.press(g,"set:alerts:none:msk")
+        self.press(g,"on")
+        self.post(101)
+        self.post(102,"bar")
+        self.post(103,city="Химки")
+        self.post(104,noexp=0)
+        self.post(105)
+        self.db.execute("UPDATE posts SET closed=1 WHERE message_id=105")
+        self.press(g,"jobs")
+        self.assertIn("/101",edit.call_args.args[2])
+        for n in range(102,106):
+            self.assertNotIn("/"+str(n),edit.call_args.args[2])
+        self.press(g,"main")
+        self.send.reset_mock()
+        with patch.object(b,"msk_now",return_value=time.gmtime(0)):
+            b.GR.tick(b,self.db)
+        self.send.assert_not_called()
+        with patch.object(b,"msk_now",return_value=time.gmtime(43200)):
+            b.GR.tick(b,self.db)
+            self.send.assert_called_once()
+            self.assertIn("/101",self.send.call_args.args[1])
+            self.assertTrue(b.DL.seen(self.db,"vac",51,101))
+            b.notify_subscribers(self.db,101)
+            self.db.execute("UPDATE grad_profiles SET next_try=0")
+            b.GR.tick(b,self.db)
+            self.send.assert_called_once()
+        self.press(g,"stop")
+        self.assertFalse(b.GR.lookup(self.db,51,g["pid"])["alerts"])
+
+    @patch.object(b,"edit")
+    def test_subscriptions_independent(self,edit):
+        import time
+        g=self.graduate("waiter")
+        self.db.execute("""INSERT INTO subs(user_id,query,active,created,day,sent_today)
+                         VALUES(51,'{"prof":"bar"}',1,1,'',0)""")
+        before=tuple(self.db.execute("SELECT * FROM subs").fetchone())
+        self.press(g,"set:alerts:none:mo")
+        self.press(g,"on")
+        self.post(201,"waiter")
+        self.post(202,"waiter","Химки")
+        self.assertEqual([r[0] for r in self.db.execute("SELECT message_id FROM grad_queue")],[202])
+        self.member.return_value=False
+        self.send.reset_mock()
+        with patch.object(b,"msk_now",return_value=time.gmtime(43200)):
+            b.GR.tick(b,self.db)
+            self.member.return_value=True
+            self.db.execute("UPDATE grad_profiles SET next_try=0")
+            self.db.execute("UPDATE school_links SET active=0")
+            b.GR.tick(b,self.db)
+        self.send.assert_not_called()
+        self.assertIsNone(self.db.execute("SELECT * FROM grad_queue").fetchone())
+        self.assertEqual(before,tuple(self.db.execute("SELECT * FROM subs").fetchone()))
+
+    @patch.object(b,"podbor_allowed",return_value=True)
+    @patch.object(b,"edit")
+    def test_comparison_school_routes(self,edit,allowed):
+        g=self.graduate()
+        self.press(g,"set:salary:lt1:msk")
+        s=dict(prof="barista",reg="msk",exp="lt1",rate=3000,hours=12,shifts=20,
+               unit="shift",tips=500,step="done",revision="a"*16,screen_id=7)
+        b.RC.prompt(b,self.db,51,s)
+        self.assertIn(b.GR.key(g,"full"),str(edit.call_args.args[3]))
+        b.RC.advance(b,self.db,51,s,"jobs")
+        self.assertIn(b.GR.key(g,"jobs"),str(edit.call_args.args[3]))
+        self.press(g,"main")
+        b.RC.advance(b,self.db,51,s,"jobs")
+        self.assertIn(b.PODBOR_BTN[1],str(edit.call_args.args[3]))
+
+    @patch.object(b,"edit")
+    def test_grad_index_and_gate(self,edit):
+        g=self.graduate()
+        with patch.object(b.ZP,"index_data",return_value=([
+                dict(prof="bar",cells=["111"]*3,unit="hour"),
+                dict(prof="barista",cells=["345","456","567"],unit="hour")],10)):
+            self.press(g,"index")
+            self.assertIn("345 ₽ в час",edit.call_args.args[2])
+            self.assertNotIn("111",edit.call_args.args[2])
+        self.press(g,"set:salary:none:msk")
+        self.member.return_value=None
+        self.press(g,"full")
+        self.assertIn("Проверить подписку",str(edit.call_args.args[3]))
+        self.call("/start",51)
+        self.assertIn("Вакансии для начинающих",str(edit.call_args.args[3]))

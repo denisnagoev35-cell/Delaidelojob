@@ -214,7 +214,7 @@ def kb_mine():
 
 # ---------- соискатель ----------
 
-def start(con, uid, chat_id, mid=None):
+def start(con, uid, chat_id, mid=None, *, graduate=None):
     if not allowed(uid):
         B.edit(chat_id, mid, "📝 Анкеты скоро появятся. Пока можно посмотреть вакансии 👇", B.professions_kb(uid))
         return
@@ -224,6 +224,10 @@ def start(con, uid, chat_id, mid=None):
         B.edit(chat_id, mid, "📝 <b>Твоя анкета</b> — так её видят в чате:\n\n" + public_text(d) +
                "\n\n✏️ Чтобы изменить, заполни заново: старая анкета заменится новой.", kb_mine())
         return
+    if graduate:
+        return B.edit(chat_id,mid,INTRO.format(url=CONSENT_URL),
+            B.kb([[("✅ Согласен, заполнить анкету",f"gr:{graduate}:consent")],
+                  [("← Назад",f"gr:{graduate}:profile")]]))
     st_set(con, f"an:{uid}", {})
     B.edit(chat_id, mid, INTRO.format(url=CONSENT_URL),
            B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], [("Отмена", "home:start")]]))
@@ -359,7 +363,10 @@ def on_message(con, msg):
             return True
         d["name"] = text.title()
         d.pop("wait", None)
-        ask(ASK_PROF, kb_prof())
+        if d.pop("_graduate", False) and d.get("prof") in PROF_KEYS and d.get("exp") in B.T.EXPERIENCE:
+            ask(ASK_PLACE, kb_place())
+        else:
+            ask(ASK_PROF, kb_prof())
     elif w == "prof":
         if not (2 <= len(text) <= 30) or LINK_RE.search(text) or not re.search(r"[A-Za-zА-Яа-яЁё]", text):
             ask("Напиши профессию коротко, до 30 знаков, например: <b>сушист</b>")

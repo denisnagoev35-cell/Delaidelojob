@@ -1026,7 +1026,9 @@ def compare(r, q):
         diffs.append("город нужно уточнить" if "location_label" in r.keys() and r["location_label"] else "место не указано")
     elif place == "msk" and MOSCOW not in cities:
         diffs.append("не Москва")
-    elif place not in ("any", "msk") and place not in cities:
+    elif place == "mo" and not any(c != MOSCOW for c in cities):
+        diffs.append("не Подмосковье")
+    elif place not in ("any", "msk", "mo") and place not in cities:
         diffs.append("город нужно уточнить" if SP.SUBURB_UNKNOWN in cities else "другое место")
     want = q.get("salary") or 0
     bonus = "bonus" in r.keys() and r["bonus"]

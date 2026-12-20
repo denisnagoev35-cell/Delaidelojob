@@ -39,7 +39,7 @@ def claim(con, payload, uid):
         con.execute("""UPDATE school_passes SET bound=? WHERE token=? AND bound IS NULL
                     AND revoked=0 AND school_id IN (SELECT id FROM school_links WHERE active=1)""",
                     (uid, payload[4:]))
-        return con.execute("""SELECT s.id,s.prof FROM school_passes p JOIN school_links s
+        return con.execute("""SELECT s.id,s.prof,p.id AS pid FROM school_passes p JOIN school_links s
                     ON s.id=p.school_id WHERE p.token=? AND p.bound=? AND p.revoked=0
                     AND s.active=1""", (payload[4:],uid)).fetchone()
 

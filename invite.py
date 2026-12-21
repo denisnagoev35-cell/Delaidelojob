@@ -312,13 +312,15 @@ def post_announcement_kb(post_id):
     return ann_kb(f"post{post_id}")
 
 
-def attach_post_button(con, post_id, label, kind="post", *, first_button=None):
+def attach_post_button(con, post_id, label, kind="post", *, first_button=None, share_button=None):
     if MODE != "on":
         return False
     _st_set(con, f"iv:post:{post_id}", kind)
     url = f"https://t.me/{B.BOT_USERNAME}?start=ivpost_{post_id}"
     rows = [[tuple(first_button)]] if first_button else []
     rows.append([(label, url)])
+    if share_button:
+        rows.append([share_button])
     try:
         B.tg("editMessageReplyMarkup", chat_id=B.CHANNEL, message_id=post_id,
              reply_markup=B.kb(rows))

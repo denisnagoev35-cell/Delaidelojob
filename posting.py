@@ -1319,8 +1319,169 @@ REFERRAL_BUTTON_LABELS = {"friend": "💸 Пригласи друзей · до 
 BOT_LABEL = "🤖 Перейти в бот"
 SHARE_LABEL = "📤 Поделиться с коллегой"
 BUTTON_CHOICES = {**REFERRAL_BUTTON_LABELS, "bot": BOT_LABEL,
+                  "share": SHARE_LABEL, "custom": "🔗 Своя кнопка со ссылкой",
                   "bot_share": "🤖 Бот + 📤 Поделиться с коллегой",
                   "bot_colleague": "🤖 Бот + 🤝 Позови коллег · до 1 500 ₽"}
+
+
+# Одно ожидание ввода на редактора. После перезапуска пост и очередь не меняются.
+_button_edits = {}
+
+
+def _button_version(d):
+    fields = ("original", "original_entities", "original_photo", "button", "referral_button", "share_post")
+    return hashlib.sha256(json.dumps([d.get(k) for k in fields], sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _edit_rows(d, qid=0):
+    prefix = f"po:be:{qid}:{_button_version(d)}:"
+    rows = [[("✏️ Исправить текст", prefix + "text"), ("🔘 Кнопки", prefix + "buttons")]]
+    if d.get("button") or d.get("referral_button"):
+        label = "➖ Убрать «Поделиться»" if d.get("share_post") else "➕ Поделиться с коллегой"
+        rows.append([(label, prefix + "toggle")])
+    if qid:
+        rows.append([("🖼 Обложка", prefix + "photo")])
+    if d.get("original_photo"):
+        rows.append([("🚫 Убрать обложку", prefix + "remove")])
+    return rows
+
+
+def _button_choice(kind):
+    if kind == "share":
+        return {"share_post": True}
+    if kind in REFERRAL_BUTTON_LABELS:
+        return {"referral_button": kind}
+    choice = {"button": [BOT_LABEL, f"https://t.me/{B.BOT_USERNAME}?start=channel_post"]}
+    if kind == "bot_share":
+        choice["share_post"] = True
+    elif kind == "bot_colleague":
+        choice["referral_button"] = "colleague"
+    return choice
+
+
+def _edit_target(con, uid, qid, version, mid):
+    if qid:
+        row = con.execute("SELECT * FROM post_queue WHERE id=? AND status='wait'", (qid,)).fetchone()
+        d = _queued_draft(row) if row else {}
+    else:
+        row = None
+        d = _get(con, uid)
+        if d.get("preview_mid") != mid or d.get("wait"):
+            return None, None
+    if d.get("kind") != "button" or _button_version(d) != version:
+        return None, None
+    return d, row
+
+
+def _save_button_edit(con, uid, chat, d, row):
+    if not _check_len(con, chat, d):
+        return False
+    if row is None:
+        return _save_original_preview(con, uid, chat, d)
+    # Обе копии текста меняем вместе. Время не трогаем.
+    with con:
+        updated = con.execute("UPDATE post_queue SET text=?, draft=?, file_id=? WHERE id=? AND status='wait' AND draft=?",
+                              (d["text"], json.dumps(d, ensure_ascii=False), d.get("original_photo"), row["id"], row["draft"]))
+    if updated.rowcount:
+        B.send(chat, "✅ Пост обновлён. Время публикации сохранено.")
+        queue_one(con, chat, row["id"])
+    else:
+        B.send(chat, "Пост уже изменён или отправлен. Правка не сохранена.")
+    return True
+
+
+def _edit_button_action(con, uid, chat, mid, parts):
+    if len(parts) != 5 or not parts[2].isdigit():
+        return
+    qid, version, action = int(parts[2]), parts[3], parts[4]
+    if action == "cancel":
+        pending = _button_edits.get(uid)
+        if pending and pending[0] == version:
+            _button_edits.pop(uid, None)
+            B.send(chat, "Правка отменена. Пост сохранён без изменений.")
+        _markup(chat, mid, None)
+        return
+    d, row = _edit_target(con, uid, qid, version, mid)
+    if not d:
+        B.send(chat, "Эта карточка устарела. Открой актуальное превью или /ochered.")
+        return
+    _button_edits.pop(uid, None)
+    if action == "buttons":
+        prefix = f"po:be:{qid}:{version}:"
+        rows = [[(label, prefix + kind)] for kind, label in BUTTON_CHOICES.items()]
+        rows.append([("↩️ Назад", prefix + "back")])
+        _markup(chat, mid, B.kb(rows))
+        return
+    if action in ("back", "custom"):
+        if qid:
+            _markup(chat, mid, None)
+            queue_one(con, chat, qid)
+        else:
+            _markup(chat, mid, _kb(con, d))
+        if action == "back":
+            return
+    if action in ("text", "custom", "photo"):
+        _qedit_set(con, uid, None)
+        _pop_wait_q(con, uid)
+        token = os.urandom(6).hex()
+        prompt = ("Скопируй пост и пришли исправленный текст целиком с нужным форматированием. Кнопки и обложка сохранятся."
+                  if action == "text" else "Пришли название кнопки и ссылку https:// на двух отдельных строках.")
+        if action == "photo":
+            prompt = "Пришли новую обложку как фото. Текст и кнопки сохранятся."
+        if qid:
+            prompt += "\nПока идёт правка, публикация остаётся в расписании."
+        B.send(chat, prompt, B.kb([[("↩️ Отменить правку", f"po:be:{qid}:{token}:cancel")]]))
+        _button_edits[uid] = (token, qid, version, mid, action, time.monotonic() + 900)
+        return
+    if action == "remove" and d.get("original_photo"):
+        d.pop("original_photo")
+    elif action == "toggle" and (d.get("button") or d.get("referral_button")):
+        d["share_post"] = not d.get("share_post")
+    elif action == "toggle":
+        return
+    elif action in BUTTON_CHOICES:
+        for key in ("button", "referral_button", "share_post"):
+            d.pop(key, None)
+        d.update(_button_choice(action))
+    else:
+        return
+    _save_button_edit(con, uid, chat, d, row)
+
+
+def _edit_button_message(con, msg):
+    uid, chat = msg["from"]["id"], msg["chat"]["id"]
+    pending = _button_edits[uid]
+    _, qid, version, mid, action, until = pending
+    d, row = _edit_target(con, uid, qid, version, mid)
+    if not d or time.monotonic() > until:
+        _button_edits.pop(uid, None)
+        B.send(chat, "Правка устарела. Ничего не изменено. Открой актуальную карточку.")
+        return
+    if action == "photo":
+        if not msg.get("photo"):
+            B.send(chat, "Пришли обложку как фото или отмени правку.")
+            return
+        d["original_photo"] = msg["photo"][-1]["file_id"]
+        if _save_button_edit(con, uid, chat, d, row):
+            _button_edits.pop(uid, None)
+        return
+    text = msg.get("text") or ""
+    if not text.strip() or msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("forward_from"):
+        B.send(chat, "Пришли новое сообщение текстом без пересылки или отмени правку.")
+        return
+    if action == "custom":
+        button = _parse_button(text)
+        if not button:
+            B.send(chat, "Укажи название и полную ссылку https:// на двух строках.")
+            return
+        d.pop("referral_button", None)
+        d["button"] = button
+    else:
+        d["original"] = text
+        d["original_entities"] = msg.get("entities") or []
+        d["text"] = entities_html(text, d["original_entities"])
+    if _save_button_edit(con, uid, chat, d, row):
+        _button_edits.pop(uid, None)
 
 
 def _original_rows(d, post_url=None):
@@ -1339,6 +1500,7 @@ def _kb(con, d):
     if d.get("kind") == "button":
         rows = [*_original_rows(d),
                 [("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
+                *_edit_rows(d),
                 [("🖼 Обложка", "po:original_cover")],
                 [("❌ Отмена", "po:cancel")]]
         return B.kb(rows)
@@ -1567,8 +1729,13 @@ def _publish_original(con, d):
                 message["_button_warning"] = True
             else:
                 rows = _original_rows(d, f"https://t.me/{username}/{post_id}")
-                B.tg("editMessageReplyMarkup", chat_id=B.CHANNEL, message_id=post_id,
-                     reply_markup=B.kb(rows))
+                if label:
+                    if not B.IV.attach_post_button(con, post_id, label, first_button=d.get("button"),
+                                                   share_button=rows[-1][0]):
+                        message["_button_warning"] = True
+                else:
+                    B.tg("editMessageReplyMarkup", chat_id=B.CHANNEL, message_id=post_id,
+                         reply_markup=B.kb(rows))
         elif label and d.get("button"):
             if not B.IV.attach_post_button(con, post_id, label, first_button=d["button"]):
                 message["_button_warning"] = True
@@ -1581,18 +1748,23 @@ def _publish_original(con, d):
     return message
 
 
-def _button_input(con, uid, chat, d, text):
+def _parse_button(text):
     label, _, url = text.strip().partition("\n")
     label, url = label.strip(), url.strip()
     try:
         target = urlsplit(url)
-        valid = target.scheme in ("https", "http") and target.hostname and not any(c.isspace() for c in url)
+        valid = url.startswith(("https://", "http://")) and target.hostname and not any(c.isspace() for c in url)
     except ValueError:
         valid = False
-    if not (label and valid):
+    return [label, url] if label and valid else None
+
+
+def _button_input(con, uid, chat, d, text):
+    button = _parse_button(text)
+    if not button:
         B.send(chat, "Пришли подпись кнопки на первой строке и полную ссылку https:// или http:// на второй.")
         return
-    _preview_original(con, uid, chat, d["source_msg"], {"button": [label, url]})
+    _preview_original(con, uid, chat, d["source_msg"], {"button": button})
 
 
 def _preview_original(con, uid, chat, msg, button):
@@ -1614,6 +1786,7 @@ def _save_original_preview(con, uid, chat, draft):
     _set(con, uid, draft)
     if old_mid and old_mid != draft["preview_mid"]:
         _markup(chat, old_mid, None)
+    return True
 
 
 HAS_NOEXP_RE = re.compile(r"опыт\w*\s+(?:работы\s+)?не\s+(?:обязател|требу|нуж|важ)|без\s+опыта|научим|обучим|обучение с нуля", re.I)
@@ -2531,8 +2704,12 @@ def callback(con, uid, chat, mid, data):
         return
     parts = data.split(":")
     act = parts[1] if len(parts) > 1 else ""
+    if act == "be":
+        _edit_button_action(con, uid, chat, mid, parts)
+        return
     if act == "preview_button":
         return
+    _button_edits.pop(uid, None)
     if act in ("mode_button", "mode_rewrite", "mode_cancel", "button_pick"):
         d = _get(con, uid)
         source_id = str(d.get("source_id"))
@@ -2550,15 +2727,13 @@ def callback(con, uid, chat, mid, data):
             B.edit(chat, mid, "Выбери одну кнопку или пару для поста.",
                    B.kb(rows + [[("❌ Отмена", f"po:mode_cancel:{source_id}")]]))
         elif act == "button_pick":
-            if ref_kind in REFERRAL_BUTTON_LABELS:
-                choice = {"referral_button": ref_kind}
-            else:
-                choice = {"button": [BOT_LABEL, f"https://t.me/{B.BOT_USERNAME}?start=channel_post"]}
-                if ref_kind == "bot_share":
-                    choice["share_post"] = True
-                elif ref_kind == "bot_colleague":
-                    choice["referral_button"] = "colleague"
-            _preview_original(con, uid, chat, d["source_msg"], choice)
+            if ref_kind == "custom":
+                d["wait"] = "button"
+                _set(con, uid, d)
+                B.edit(chat, mid, "Пришли название кнопки и ссылку https:// на двух отдельных строках.",
+                       B.kb([[("↩️ Назад", f"po:mode_button:{source_id}")]]))
+                return
+            _preview_original(con, uid, chat, d["source_msg"], _button_choice(ref_kind))
         elif act == "mode_rewrite":
             _markup(chat, mid, None)
             _start_rewrite(con, uid, chat, d["source_msg"])
@@ -2598,6 +2773,10 @@ def callback(con, uid, chat, mid, data):
         if act == "qone":
             queue_one(con, chat, qid)
         elif act == "qedit":
+            row = con.execute("SELECT * FROM post_queue WHERE id=? AND status='wait'", (qid,)).fetchone()
+            if row and _queued_draft(row).get("kind") == "button":
+                queue_one(con, chat, qid)
+                return
             _qedit_set(con, uid, qid)
             B.send(chat, "Пришли исправленный пост целиком (зажми карточку → «Копировать», поправь, отправь; "
                          "строку с временем можно не убирать) или одну строку: <code>фишка …</code>, <code>адрес …</code>, "
@@ -2747,7 +2926,7 @@ def _after(con, uid, m, note):
         log.exception("posting: analyze %s", n)
     link = f"<a href=\"{B.post_link(n)}\">пост №{n}</a>"
     if m.get("_button_warning"):
-        link += "\n⚠️ Пост опубликован. Проверь вторую кнопку в канале. Повторно отправлять пост не нужно."
+        link += "\n⚠️ Пост опубликован. Проверь кнопки в канале. Повторно отправлять пост не нужно."
     for aid in {uid} | B.ADMIN_IDS | POST_IDS:
         try:
             B.send(aid, (f"✅ {note}: {link}" if aid == uid else f"📣 {note} через бота: {link}"))
@@ -2985,7 +3164,9 @@ def queue_one(con, chat, qid):
     remove = ("🗑 Убрать из очереди", f"po:qdel:{qid}")
     rows = [[("🕒 Другое время", f"po:qtime:{qid}"), ("▶️ Сейчас", f"po:qnow:{qid}")], [remove],
             [("↩️ К очереди", "po:qlist")]]
-    if draft.get("kind") != "button":
+    if draft.get("kind") == "button":
+        rows = _edit_rows(draft, qid) + rows
+    else:
         rows.insert(0, [("✏️ Исправить текст", f"po:qedit:{qid}"), ("🖼 Обложка", f"po:qcov:{qid}")])
         rows[2].insert(0, ("🔁 Переписать ещё", f"po:qredo:{qid}"))
     kbd = B.kb(rows)
@@ -3051,6 +3232,9 @@ def queue_edit_text(con, msg, qid):
     if not r:
         B.send(chat, "Этот пост уже вышел или удалён — правка не сохранена.")
         return
+    if _queued_draft(r).get("kind") == "button":
+        queue_one(con, chat, qid)
+        return
     new, what = apply_patch(r["text"], msg.get("text"))
     if new or what:
         if new:
@@ -3105,6 +3289,8 @@ def _publish_q(con, r):
     if not con.execute("UPDATE post_queue SET status='sending' WHERE id=? AND status='wait'",(r["id"],)).rowcount:
         return None
     con.commit()
+    # Правка могла завершиться после чтения очереди и до захвата публикации.
+    r = con.execute("SELECT * FROM post_queue WHERE id=?", (r["id"],)).fetchone()
     draft = _queued_draft(r)
     try:
         if draft.get("kind") == "button":
@@ -3169,6 +3355,7 @@ HELP = ("📝 <b>Посты через бота</b>\n\n"
         "Перешли пост или пришли текст. Бот предложит добавить кнопку к исходному тексту "
         "или переписать вакансию в формате канала, затем покажет превью. В канал уходит только по кнопке «✅ Опубликовать» "
         "или в назначенное время через «🕒 Запланировать».\n\n"
+        "✏️ В посте с кнопкой можно менять текст, ссылку и фото, а также добавить «Поделиться с коллегой».\n\n"
         "🕒 <code>/ochered</code> — запланированные посты: посмотреть, перенести, выпустить сейчас, убрать.\n\n"
         "🖼 «Обложки» — выбрать одну из наших (подходящая отмечена ⭐) или без обложки.")
 
@@ -3189,6 +3376,11 @@ def on_message(con, msg):
         return False
     text = (msg.get("text") or msg.get("caption") or "").strip()
     cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+    if cmd:
+        _button_edits.pop(uid, None)
+    if uid in _button_edits:
+        _edit_button_message(con, msg)
+        return True
     if cmd == "/help" and uid not in B.ADMIN_IDS:   # админам — полный список в bot.py
         B.send(chat, HELPER_HELP)
     elif cmd == "/post":

@@ -167,8 +167,7 @@ def allowed(uid, con=None):
 
 
 CTA = "💸 Пригласи друзей · до 1 500 ₽"
-DIGEST = "💸 Пригласи друзей — получи 50 ₽ за каждого"
-INDEX = "💸 Заработай на рекомендации канала"
+DIGEST = INDEX = "💸 Позови друзей · до 1 500 ₽"
 ARTICLE = "🤝 Позови коллег · до 1 500 ₽"
 SHARE_TEXT = ("Смотри, тут можно сравнить свою зарплату с тем, сколько сейчас платят "
               "в других заведениях Москвы и области. Плюс вакансии и подработки выкладывают 👇")
@@ -998,6 +997,7 @@ def tick(con):
 ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "/priglas_index ID — прислать себе индексацию с кнопкой участия\n"
               "/priglas_digest ID — прислать себе дайджест с кнопкой участия\n"
+              "/priglas_digest ID обновить — заменить только кнопку текущего закреплённого дайджеста\n"
               "/priglas — экран человека: условия, ссылка, счётчики\n"
               "/priglas_anons — прислать себе анонс кнопки\n"
               "/priglas_starye — проверка аудитории и разовая рассылка всем подходящим\n"
@@ -1022,10 +1022,19 @@ def on_admin(con, chat, uid, cmd, args):
     elif cmd in ("/priglas_index", "/priglas_digest"):
         if not post_preview_allowed(uid, chat):
             return
-        if len(args) != 1 or not re.fullmatch(r"[1-9][0-9]{0,9}", args[0]):
+        refresh = cmd == "/priglas_digest" and len(args) == 2 and args[1] == "обновить"
+        if (len(args) != 1 and not refresh) or not re.fullmatch(r"[1-9][0-9]{0,9}", args[0]):
             B.send(chat, f"Укажи номер поста из ссылки. Например: {cmd} 123")
             return
         post_id = int(args[0])
+        if refresh:
+            if (MODE != "on" or _st_get(con, "digest_pin") != args[0]
+                    or _st_get(con, f"iv:post:{post_id}") != "digest"):
+                B.send(chat, "Проверь номер текущего закреплённого дайджеста и режим приглашений.")
+                return
+            ok = attach_post_button(con, post_id, DIGEST, "digest")
+            B.send(chat, "Кнопка дайджеста обновлена." if ok else "Не удалось обновить кнопку дайджеста.")
+            return
         label = DIGEST if cmd == "/priglas_digest" else INDEX
         try:
             B.tg("copyMessage", chat_id=uid, from_chat_id=B.CHANNEL, message_id=post_id,

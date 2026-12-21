@@ -218,6 +218,41 @@ class RateTests(unittest.TestCase):
         rc.activate(self.db,dict(draft,rate_snapshot=first | {"issue":"2026-11"}))
         self.assertEqual(rc.current(self.db)["issue"],"2026-12")
 
+    def test_time_breakdown_for_all_units(self):
+        for unit, rate in [("shift", 6000), ("month", 120000), ("hour", 500)]:
+            s = dict(self.s, unit=unit, rate=rate, tips=None, hours=12)
+            text, share = rc.report(s, None)
+            for x in ("500 ₽ в час", "6 000 ₽ за смену", "120 000 ₽ в месяц", "240 ч в месяц"):
+                self.assertIn(x, text)
+                self.assertNotIn(x, share)
+            self.assertIn("· " + rc.UNITS[unit].lower(), text)
+            self.assertNotIn("За час в Москве", text)
+
+    def test_article_example_and_hourly_benchmark(self):
+        for i in range(5):
+            self.put(i, 6000, body="⏰ 10:00–22:00")
+        snap = rc.snapshot(self.db)
+        s = dict(self.s, rate=6000, hours=14)
+        original = s.copy()
+        text, share = rc.report(s, snap)
+        for part in ("429 ₽ в час", "280 ч в месяц", "120 000 ₽ в месяц",
+                     "6 500 ₽ за смену", "медиана 500 ₽/ч", "ниже на 71 ₽/ч"):
+            self.assertIn(part, text)
+        self.assertIn("на уровне медианы", share)
+        self.assertEqual(original, s)
+        text, _ = rc.report(dict(s, rate=5000, hours=10), snap)
+        self.assertIn("500 ₽ в час", text)
+        self.assertIn("200 ч в месяц", text)
+        self.assertNotIn("За час в Москве", rc.report(rc.converted(s, "hour"), snap)[0])
+
+    def test_hourly_minimum_and_fractional_hours(self):
+        for i in range(5):
+            self.put(i, 4500, body="⏰ по договорённости")
+        text, _ = rc.report(dict(self.s, hours=8.5, shifts=15), rc.snapshot(self.db))
+        self.assertIn("127,5 ч в месяц", text)
+        self.assertIn("Медиана по Москве", text)
+        self.assertNotIn("За час в Москве", text)
+
     def test_tips_month_and_privacy(self):
         for i in range(5):
             self.put(i,4000+i*100)
@@ -483,10 +518,14 @@ class RateTests(unittest.TestCase):
         z=rc.snapshot(self.db,"2026-12")
         self.assertEqual(z["windows"]["cook:msk:shift"],30)
         self.assertEqual(len(rc.sample(z,dict(self.s,reg="mo"))[0]),5)
-        self.assertNotIn("60 дней",rc.report(dict(self.s,reg="mo"),z)[0])
+        main, by_hour = rc.report(dict(self.s, reg="mo"), z)[0].split("🕐")
+        self.assertIn("30 дней", main)
+        self.assertNotIn("60 дней", main)
+        self.assertIn("60 дней", by_hour)
+        self.assertNotIn("30 дней", by_hour)
         self.assertEqual(rc.sample(z,self.s),rc.sample(z,dict(self.s,reg="mo")))
 
-    def test_derived_values_stay_internal(self):
+    def test_personal_equivalents_do_not_change_job_filter(self):
         for i in range(5):
             self.put(i,4200,body="⏰ с 14:00 до 02:00")
         self.put(10,5000,body="⏰ 10:00–22:00 или 10:00–23:00")
@@ -499,7 +538,9 @@ class RateTests(unittest.TestCase):
             text=str(send.call_args)
             self.assertIn("350 ₽ в час",text)
             self.assertIn("5 из 6",text)
-            for term in ("Сравнить по твоему графику","пересчитан","₽/смена","₽/мес.","₽ за смену"):
+            self.assertIn("3 600 ₽ за смену", text)
+            self.assertIn("72 000 ₽ в месяц", text)
+            for term in ("Сравнить по твоему графику","пересчитан","₽/смена","₽/мес."):
                 self.assertNotIn(term,text)
         with patch.object(b,"post_link",side_effect=lambda n:f"https://t.me/test/{n}"):
             jobs=rc.higher(b,self.db,s)

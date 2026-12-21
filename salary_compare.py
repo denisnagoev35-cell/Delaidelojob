@@ -235,16 +235,22 @@ def report(s, snap):
     rate, hours, shifts = s["rate"], s["hours"], s["shifts"]
     unit = s["unit"]
     name = T.PROFESSIONS[s["prof"]]["name"]
+    monthly_hours = f"{hours * shifts:.2f}".rstrip("0").rstrip(".").replace(".", ",")
+    length = f"{hours:g}".replace(".", ",")
     lines = ["📊 <b>Твоя ставка и рынок</b>", f"{name} · {T.REGIONS[s['reg']]} · {T.EXPERIENCE[s['exp']]}",
-             f"{hours:g} ч × {shifts} смен в месяц", "",
-             f"Твоя ставка — <b>{number(rate)} ₽ {ZP.UNIT_TXT[unit]}</b>"]
+             f"{length} ч × {shifts} смен = {monthly_hours} ч в месяц", "",
+             "⏱ <b>Сколько стоит твоё время</b>"]
+    for target, label in (("hour", "в час"), ("shift", "за смену"), ("month", "в месяц")):
+        amount = converted(s, target)["rate"]
+        value = f"{number(amount)} ₽ {label}"
+        lines.append(f"<b>{value}</b> · твоя ставка" if target == unit else "≈ " + value)
     if s.get("tips"):
         total = rate + converted(dict(s, rate=s["tips"], unit="shift"), unit)["rate"]
         lines.append(f"С доплатами — около {number(total)} ₽ {ZP.UNIT_TXT[unit]}.")
+    lines += ["", f"📍 <b>Сравнение с Москвой · {UNITS[unit].lower()}</b>"]
     observations, level = sample(snap, s)
     values = [r[0] for r in observations]
     n = len(values)
-    lines.append("")
     share = "Я проверил ставку по вакансиям HoReCa. Сравни свою в «Делай Дело JOB»."
     if n < max(5, ZP.MIN):
         lines += [f"В Москве пока мало данных для сравнения ({n} из {max(5, ZP.MIN)})."]
@@ -271,7 +277,18 @@ def report(s, snap):
         share = f"Моя ставка {verdict} по вакансиям Москвы ({name}). А твоя?"
     if snap and n < max(5, ZP.MIN):
         lines.append(f"Москва · {period_label(s, snap)}.")
-    lines.append("Сумму твоей ставки в сообщение для друзей не включаем.")
+    if unit != "hour" and snap:
+        hourly = converted(s, "hour")
+        sample_h, group_h = sample(snap, hourly)
+        if len(sample_h) >= max(5, ZP.MIN):
+            med_h = ZP._q([r[0] for r in sample_h], .5)
+            delta = round(hourly["rate"] - med_h, 8)
+            relation = "выше" if delta > 0 else "ниже"
+            diff_h = f"{relation} на {number(abs(delta))} ₽/ч" if abs(delta) >= .5 else "на уровне медианы"
+            lines += ["", f"🕐 <b>За час в Москве</b> · медиана {number(med_h)} ₽/ч",
+                      f"Твоя ставка без доплат {diff_h}.",
+                      f"Вакансий: {len(sample_h)} · {period_label(hourly, snap)} · {group_h}."]
+    lines.append("\nСумму твоей ставки в сообщение для друзей не включаем.")
     return "\n".join(lines), share
 
 
@@ -443,7 +460,7 @@ def prompt(bot, con, uid, s, error=None):
         choices = T.REGIONS if step == "reg" else T.EXPERIENCE
         rows.extend([(title, cb(k))] for k, title in choices.items())
     elif step == "unit":
-        text = "📊 <b>Сравним ставку с вакансиями канала</b>\n\nКак тебе платят? Указывай только фиксированную часть."
+        text = "📊 <b>Сравним ставку с вакансиями канала</b>\n\nКак тебе платят? Выбери единицу для сравнения с вакансиями. Я также покажу ставку за час, смену и месяц без доплат."
         text += "\n\nПоследний расчёт сохранится в твоём профиле. Его можно удалить в любой момент."
         rows.append([(title, cb(k)) for k, title in UNITS.items()])
     elif step == "rate":

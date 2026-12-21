@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import unittest
 from unittest.mock import patch
 import bot as b
@@ -11,10 +12,12 @@ class Publications(unittest.TestCase):
     def setUp(self):
         self.db = b.db_connect(":memory:")
         self.addCleanup(self.db.close)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         for obj,key,value in [(b.DG,"B",b),(b.ZP,"B",b),(b,"ADMIN_IDS",{99}),
                               (b,"CHANNEL","@example")]:
-            self.enterContext(patch.object(obj,key,value))
-        self.enterContext(patch("time.time",return_value=NOW))
+            stack.enter_context(patch.object(obj,key,value))
+        stack.enter_context(patch("time.time",return_value=NOW))
 
     def put(self,i,text,prof="bar",days=1):
         when = NOW-days*86400

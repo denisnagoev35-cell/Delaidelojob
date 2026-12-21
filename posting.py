@@ -211,6 +211,10 @@ GPT_SYSTEM = (
     "Ты редактор Telegram-канала вакансий HoReCa (Москва и МО). Разбери вакансию и перескажи СВОИМИ словами, "
     "коротко. Факты не меняй и не выдумывай, ничего не теряй из важного: ставка, проценты, чаевые, такси, "
     "средний доход, график и часы, когда выплаты, требования, обязанности, условия, скидки, обучение.\n"
+    "Для женщины пиши «посудомойщица», не «посудомойка». Сохраняй строгость требований, все адреса и станции целиком. "
+    "В списке мессенджеров Макс — MAX, не имя. Не склоняй название приложения. "
+    "Не копируй оплату в детали. Различай ставку, итог с чаевыми и премию каждой должности. "
+    "Сохраняй частоту выплат, число приёмов пищи и отрицания. Не добавляй обязанностей от себя. "
     "Ответь ТОЛЬКО JSON:\n"
     '{"venue": название заведения как в тексте или null,\n'
     ' "place": "м. Станция, улица, дом" или город — коротко, или null,\n'
@@ -395,6 +399,13 @@ def add_metro(g, src):
     m = METRO_SRC_RE.search(src or "")
     if m:
         st = m.group(1).strip(" -")
+        suffix = re.match(r"[ \t]+(бульвар|ряд|площадь|проспект|улица|парк|шоссе)\b", src[m.end():], re.I)
+        if suffix and " " not in st:
+            st += " " + suffix[1].lower()
+        if re.search(r"(?<!\w)" + re.escape(st) + r"(?!\w)", place, re.I):
+            g["place"] = re.sub(r"(^|,\s*)" + re.escape(st) + r"(?=,|$)", lambda m: m[1] + "м. " + st,
+                                place, count=1, flags=re.I)
+            return g
         place = re.sub(r"^Москва,\s*", "", place)
         g["place"] = f"м. {st}" + (f", {place}" if place and place.lower() != "москва" else "")
     return g
@@ -426,6 +437,7 @@ def clean_note(n):
     n = re.sub(r"\b((?:на)?пи[шс]\w*)\s*:?\s+(?=(?:telegram|телеграм\w*|tg|тг|whatsapp|ватсап\w*)\b)", r"\1 в ", n, flags=re.I)
     n = re.sub(r"\(\s*\+\s*", "(", n)          # «(+ опыт…)» → «(опыт…)»
     n = re.sub(r"^\s*(?:telegram|телеграм\w*|tg|тг)\s*:\s*(?=\S)", "", n, flags=re.I)   # «Telegram: пишите…» — ник уже есть
+    n = re.sub(r"(?i)(telegram|whatsapp)\s*:\s*телефон\s*:\s*", r"\1, ", n)
     n = re.sub(r"\s+([.,;:!?])", r"\1", n)
     n = re.sub(r"^((?:на)?пиш\w*|звони\w*)[.:!]+\s*(?=[А-ЯЁA-Z])", "", n, flags=re.I)   # висячее «напиши.»
     n = re.sub(r"\b(?:[А-ЯЁ]{2,}\s+)*[А-ЯЁ]{4,}(?:\s+[А-ЯЁ]{2,})*\b", lambda m: m.group().lower(), n)   # капслок
@@ -459,8 +471,9 @@ def cut_note(n, limit=140):
     по целым пунктам, а не посреди слова («фотографии, теле)»)."""
     if not n:
         return n
-    parts = [x for x in _note_parts(n) if not NOTE_LABEL_RE.match(x.strip(" .:")) and not _label_only(x)]
-    parts = [x if not k or re.match(r"[A-ZА-ЯЁ]{2}", x) or re.fullmatch(r"[А-ЯЁ][а-яё]+", x.strip()) else x[:1].lower() + x[1:]
+    parts = [x for x in _note_parts(n) if x.strip() in ("MAX", "Макс") or ("MAX" in n and x.strip() in ("Telegram", "WhatsApp"))
+             or (not NOTE_LABEL_RE.match(x.strip(" .:")) and not _label_only(x))]
+    parts = [x if not k or x in ("Telegram", "WhatsApp") or re.match(r"[A-ZА-ЯЁ]{2}", x) or re.fullmatch(r"[А-ЯЁ][а-яё]+", x.strip()) else x[:1].lower() + x[1:]
              for k, x in enumerate(parts)]   # одно слово с заглавной — имя («Виолетта»), не трогаем
     out = ""
     for x in parts:
@@ -498,7 +511,7 @@ def _cut(x, limit):
 def short_place(place, limit=70):
     """«Москва, Новомосковский административный округ, район Коммунарка, деревня Зимёнки, КП Антоновка,
     Садовая улица, 1, корп. 1» → «Москва, Коммунарка, КП Антоновка, Садовая ул., 1, корп. 1»."""
-    if len(place) <= limit:
+    if ";" in place or len(place) <= limit:
         return place
     parts = [x.strip() for x in place.split(",") if x.strip()]
     parts = [re.sub(r"^(?:район|деревня|посёлок|поселок|село|г\.|город)\s+", "", x, flags=re.I) for x in parts
@@ -647,7 +660,7 @@ def pay_unit(pay, src):
         return pay
     pay = re.sub(r"(?<![\d.,:/])(\d{1,3})(\d{3})(?!\d)", r"\1 \2", pay)   # 4500 → 4 500
     m = MONEY_HEAD_RE.match(pay)
-    if not m or UNIT_RE.search(pay) or re.match(r"\s*(?:ставк|оклад|фикс|гарант|мин)", pay[m.end():], re.I):
+    if not m or re.search(r"₽\s*(?:за )?\d+\s*ч\b", pay) or UNIT_RE.search(pay) or re.match(r"\s*(?:ставк|оклад|фикс|гарант|мин)", pay[m.end():], re.I):
         return pay      # «5 000 ₽ ставка + чай» — «за смену» посреди фразы не вставляем
     n = int(re.sub(r"\D", "", re.split(r"[–-]", m.group(1))[0]) or 0)
     low = (src or "").lower()
@@ -691,6 +704,9 @@ def _group_blocks(blocks):
     for ids in sorted(groups, key=lambda ids: (-len(ids), ids)):
         title = "Для всех" if len(ids) == len(blocks) else " / ".join(labels[i] for i in ids)
         lines = groups[ids]
+        if len(ids) == len(blocks) and len(lines) == 1 and lines[0].startswith(SCH):
+            result.append(lines)
+            continue
         req = [x[2:] for x in lines if x.startswith("👤 ")]
         parts = [x for x in lines if not x.startswith("👤 ")]
         if req:
@@ -723,10 +739,14 @@ def render(g, tags, conts, cut=0):
     venue = re.sub(r"[\'\"„“”]([^\'\"„“”]+)[\'\"„“”]", r"«\1»", venue)   # 'MASKOFF' → «MASKOFF»
     if venue and "«" not in venue:
         venue = f"«{venue}»"                                             # уже есть «…» внутри — не оборачиваем
+    marked = re.findall(r"(?m)^[ \t]*Ⓜ️?\s*([^,\n]+),", g.get("_src", ""))
+    for station in marked:
+        place = re.sub(r"(^|;\s*)" + re.escape(station.strip()) + r"(?=,)",
+                       lambda m: m[1] + "м. " + _cap(station.strip().lower()), place, flags=re.I)
     place = _cut(short_place(re.sub(r"\bметро\s+", "м. ", place, flags=re.I)), 110)
     where = " · ".join(x for x in (_cap(venue) if venue and not venue.startswith("«") else venue, place) if x)
     if where:
-        lines.append(f"📍 {e(where)}")
+        lines.append("📍 " + re.sub(r";\s*(?=м\. )", "\n📍 ", e(where)))
     hl = highlights(g, pos)
     sch1 = _cap(_cut(sch_tidy(_s(pos[0].get("schedule"), 400)), 150)) if len(pos) == 1 else ""
     sch1 = "" if EMPTY_RE.search(sch1) else sch1
@@ -736,12 +756,19 @@ def render(g, tags, conts, cut=0):
         lines.append(f"{SCH} {e(sch1)}")
     # подробности — в свёрнутом блоке
     blocks = []
+    schedules = {}
     for p in pos:
         sch = _cap(_cut(sch_tidy(_s(p.get("schedule"), 400)), 200))
         if EMPTY_RE.search(sch):
             sch = ""
+        if re.fullmatch(r"\d/\d(?:,\s*\d/\d)+", sch):
+            sch = schedules.setdefault(tuple(sorted(re.split(r",\s*", sch))), sch)
         det = [x for x in _list(p.get("details"), 10 if len(pos) == 1 else 6, 90)
                if x.casefold() not in g.get("_ambiguous", ())
+               and not _pay_echo(x, _s(p.get("pay"), 400))
+               and not (sch and re.fullmatch(r"подбер[её]м график", x, re.I))
+               and not (sch and x.casefold() in sch.casefold() and x.casefold() == "постоянная работа")
+               and not ("ресторан" in venue.casefold() and x.casefold() == "работа в ресторане")
                and not re.fullmatch(r"условия не повторяем|требования ресторана", x, re.I)
                and not (x.lower().startswith("обязанности ") and
                         x[12:].lower() == re.sub(r"^повар\b", "повара", _s(p.get("title")).lower()))
@@ -766,6 +793,15 @@ def render(g, tags, conts, cut=0):
             [x for blk in blocks for b in blk if isinstance(b, list) for x in b[1:]]
     perks = [x for x in _list(g.get("perks"), 6, 70)
              if not _same(x, hl) and not any(_dup(x, html.unescape(re.sub(r"<[^>]+>", "", y))) for y in shown)]
+    if len(schedules) == 1 and all(re.fullmatch(r"\d/\d(?:,\s*\d/\d)+", _s(p.get("schedule"))) for p in pos):
+        shared = next(iter(schedules.values()))
+        perks = [x for x in perks if not re.fullmatch(r"подбер[её]м график", x, re.I)
+                 and not (re.match(r"подбер[её]м график ", x, re.I)
+                          and sorted(re.findall(r"\d/\d", x)) == sorted(re.findall(r"\d/\d", shared))
+                          and re.fullmatch(r"подбер[её]м график [\d/, ]+", x, re.I))]
+    if len(pos) == 1:
+        perks = [x for x in perks if not _pay_echo(x, _s(pos[0].get("pay"), 400))
+                 and not (x.casefold() == "постоянная работа" and x.casefold() in sch1.casefold())]
     # что срезать, если пост не влезает: сначала пункты без цифр (с конца), потом лишние требования и плюсы,
     # пункты с деньгами/цифрами — последними. Ставка, график, адрес, отклик не срезаются никогда.
     num = lambda t: bool(re.search(r"\d|₽", t))
@@ -791,14 +827,19 @@ def render(g, tags, conts, cut=0):
             if isinstance(x, list):
                 b[li] = "👤 " + e(_cap(", ".join(y for y in x[1:] if y)))
     body = "\n\n".join("\n".join(x for x in b if x) for b in blocks if any(b))
+    for label, icon in (("Уборка и посуда вместе", "🧽"), ("Постоянная работа", "📌"),
+                        ("Такси не предусмотрено", "🚕")):
+        body = re.sub(r"(?m)^• " + label + "$", icon + " " + label, body)
     if perks:
         pk = "; ".join(x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for x in perks)
         body += ("\n\n" if body else "") + "✅ " + e(pk[:1].upper() + pk[1:])
     if body:
         lines += ["", f"<blockquote expandable>{body}</blockquote>"]
     note = cut_note(clean_note(_s(g.get("contact_note"), 400)))
+    if re.search(r"\bMAX\b", str(g.get("contact_note"))) and not re.search(r"\bMAX\b", note):
+        note = ("Связь через MAX, " + note).rstrip(", ")
     note = "" if EMPTY_RE.search(note) else note
-    if conts and note and not re.match(r"[A-ZА-ЯЁ]{2}", note):   # «В телеграм» → «в телеграм», «HR» не трогаем
+    if conts and note and not re.match(r"[A-ZА-ЯЁ]{2}|Макс\b|Telegram\b|WhatsApp\b", note):   # «В телеграм» → «в телеграм», «HR» не трогаем
         note = note[:1].lower() + note[1:]
     if conts or note:
         # свои скобки в отклике («фото (обязательно)») — через тире, без скобок в скобках
@@ -1343,7 +1384,9 @@ def dup_post(con, d, days=21):
 def bad_numbers(d):
     """Числа из заголовка (ставка), которых нет в исходнике: «5 000» при «500 р/ч, 2 500 смена»."""
     head = d.get("text", "").split("<blockquote", 1)[0]
-    src = _nums(d.get("src", "")) | {n * 1000 for n in _nums(d.get("src", "")) if n < 1000} | \
+    explicit = {int(x) * 1000 for x in re.findall(
+        r"(?i)\b(?:выход|ставка|оплата|смена)\s*[:–—-]?\s*(\d{1,3})\s*т\b(?=\s*$)", d.get("src", ""), re.M)}
+    src = explicit | _nums(d.get("src", "")) | {n * 1000 for n in _nums(d.get("src", "")) if n < 1000} | \
         {int(round(float(x.replace(",", ".")) * 1000)) for x in
          re.findall(r"(\d+(?:[.,]\d)?)\s*(?:к|k|тыс)\b", d.get("src", ""), re.I)}   # «5 к смена» = 5 000
     for left, right in re.findall(r"(?<![\d.,])(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*(?:к|k|тыс)\b", d.get("src", ""), re.I):
@@ -1948,6 +1991,146 @@ def _local_summary(base, tags, contacts_found):
     return result if plain_len(result) <= CAPTION_MAX - 24 else None
 
 
+def _messenger(note, src):
+    """Только явный контекст связи. «Пишите Максу» и «менеджер Макс» — люди."""
+    app = r"(?:telegram|телеграмм?|тг|tg|wa|whatsapp|ватсап)"
+    marker = rf"\b(?:{app}\s*(?:или|и|/|,)\s*(?:в\s+)?|(?:в|через|мессенджер(?:е)?)\s+)(?:макс|max)\b"
+    lines = [line for line in src.splitlines() if not re.search(r"канал|подписывай|подписаться", line, re.I)]
+    # Одиноко стоящее имя после запятой неоднозначно. Список из трёх площадок — явный.
+    lines = [line for line in lines if not re.search(r",\s*Макс\b", line)
+             or len(re.findall(rf"\b{app}\b", line, re.I)) >= 2]
+    if not any(re.search(marker, line, re.I) or line.strip() == "MAX" for line in lines):
+        return note
+    note = re.sub(r"\bтелеграмм?\b", "Telegram", _s(note, 400), flags=re.I)
+    note = re.sub(rf"(?i)(\b(?:{app}\s*(?:или|и|/|,)\s*(?:в\s+)?|(?:в|через|мессенджер(?:е)?)\s+))"
+                  r"(?:макс[уе]?|max)\b", r"\1MAX", note)
+    if not re.search(r"\bMAX\b", note) and not re.search(r"\b(?:менеджер|администратор|зовут)\s+Макс\b", src, re.I):
+        if not re.search(r"(?i)\bмаксу\b", src):
+            note = re.sub(r"(?i)\bмаксу\b", "в MAX", note)
+    if not re.search(r"\bMAX\b", note):
+        note = ("Связь через MAX, " + note).rstrip(", ")
+    return note
+
+
+def _pay_echo(detail, pay):
+    """Сравниваем целые суммы и условия внутри одной роли, не отдельные цифры."""
+    def key(s):
+        s = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", s.casefold())
+        return re.sub(r"\s*(?:/смена|за смену|смена)$", "", s).strip()
+    x, y = key(detail), key(pay)
+    if x in ("чаевые", "доход за счет чаевых", "общий доход за счет чаевых"):
+        return bool(re.search(r"(?:^|\+ |, )чаевые(?:$|,| \+| \d)", y))
+    if re.fullmatch(r"ставка \d+ ₽", x):
+        return re.match(re.escape(x[7:]) + r"(?:$| за смену| \+|,)", y) is not None
+    if re.fullmatch(r"преми[ия] (?:от |до )?\d+ ₽", x):
+        return x in re.split(r"\s*\+\s*|,\s*", y)
+    return x == y and "₽" in x
+
+
+def _role_income(pos, src):
+    """Восстанавливаем явно указанный общий доход только у его владельца."""
+    money = r"(\d{1,3}(?:[ .]?\d{3}))\s*(?:₽|р\.?)"
+    for p in pos:
+        title = _s(p.get("title"))
+        pattern = (rf"^\s*{re.escape(title)}\s*[-–—]\s*ставка\s+{money}\s*\+\s*чаевые\s+"
+                   rf"общий доход\s+от\s+{money}\s+(?:за смену|смена)\s*\+\s*премии от\s+{money}\s*$")
+        hits = re.findall(pattern, src, re.I | re.M)
+        if not title or len(hits) != 1 or sum(_s(q.get("title")) == title for q in pos) != 1:
+            continue
+        rate, total, bonus = [re.sub(r"[ .]", "", x) for x in hits[0]]
+        raw = _s(p.get("pay"), 400)
+        amounts = re.findall(r"\d+", re.sub(r"(?<=\d) (?=\d{3}\b)", "", raw))
+        if (not amounts or amounts[0] != rate or set(amounts) - {rate, total, bonus}
+                or re.search(r"%|после|при |если|в месяц|стажир|налог|гарант|вычет|бонус|план", raw, re.I)):
+            continue
+        p["pay"] = f"{rate} ₽ + чаевые, общий доход от {total} ₽ за смену, премии от {bonus} ₽"
+        for q in pos:
+            kept = []
+            for x in _list(q.get("details"), 20, 400):
+                m = re.fullmatch(r"(?i)(?:средний |общий )?доход от ([\d ]+) ₽(?: за смену| смена)?", x)
+                if m:
+                    value = m[1].replace(" ", "")
+                    qpay = _s(q.get("pay"), 400).replace(" ", "")
+                    if (value == total and (q is p or total not in qpay)
+                            and re.sub(r"(?<=\d)[ .](?=\d{3}\b)", "", src).count(total) == 1
+                            or re.search(r"премииот" + value + "₽", qpay, re.I)):
+                        continue
+                if (re.fullmatch(r"(?i)(?:помощь в обслуживании гостей|обслуживание гостей|средний доход зависит от чаевых)", x)
+                        and not re.search(r"обслужив|зависит от чаевых", src, re.I)):
+                    continue
+                kept.append(x)
+            q["details"] = kept
+
+
+def _common_terms(g, pos, src):
+    """Общие условия извлекаем из явного раздела, не переносим ставку между ролями."""
+    parts = re.split(r"(?im)^[^\w\n]*мы предлагаем\s*:[ \t]*$", src)
+    if len(parts) != 2:
+        return
+    lines = list(_benefit_lines(parts[1]))
+    terms = []
+    for line in lines:
+        if re.fullmatch(r"(?i)подбер[её]м график \d/\d(?:, \d/\d)+", line):
+            continue
+        if re.fullmatch(r"(?i)зарплата без задержек \d раза? в месяц", line):
+            terms.append((r"зарплата без задержек(?: \d раза? в месяц)?", line))
+        elif re.fullmatch(r"(?i)3[хx] бесплатное питание", line):
+            terms.append((r"(?:3[хx] |тр[её]хразовое )?бесплатное питание", "Бесплатное трёхразовое питание"))
+        elif re.fullmatch(r"(?i)предоставляем униформу", line):
+            terms.append((r"(?:предоставляем |предоставление )?униформ[аыу]", "Униформа"))
+        elif re.fullmatch(r"(?i)дружный коллектив|пешая доступность от метро", line):
+            terms.append((line, line))
+        else:
+            break
+    def other(x):
+        return not any(re.fullmatch(rx, x, re.I) for rx, _ in terms)
+    remaining = [x for x in _list(g.get("perks"), 12, 400) if other(x)]
+    if not terms or len(terms) + len(remaining) > 6:
+        return
+    for p in pos:
+        p["details"] = [x for x in _list(p.get("details"), 20, 400) if other(x)]
+    g["perks"] = [value for _, value in terms] + remaining
+
+
+def _review_fields(g, src):
+    pos = [p for p in g["positions"] if isinstance(p, dict)]
+    g["contact_note"] = _messenger(g.get("contact_note"), src)
+    _role_income(pos, src)
+    # Строгое сопоставление «500 р/ч - 2500 смена»: не умножаем ставку на число сотрудников.
+    for p in pos:
+        pay = _s(p.get("pay"))
+        if not re.fullmatch(r"\d[\d ]* ₽ (?:за смену|смена)", pay) or not (_nums(pay) - _nums(src)):
+            continue
+        title = _s(p.get("title"))
+        matches = re.findall(rf"(?im)^[^\n]*\b{re.escape(title)}(?:а|ы)?\b[^\n]*?"
+                             r"\b(\d{3,4})\s*[р₽]/ч\s*[-–—]\s*(\d{4,5})\s+смена\s*$", src)
+        if len(matches) == 1 and len(title) > 2 and any(re.fullmatch(rf"(?i)ставка {matches[0][0]} ₽ в час", x)
+                                     for x in _list(p.get("details"), 10, 90)):
+            p["pay"] = matches[0][1] + " ₽ за смену"
+    _common_terms(g, pos, src)
+    for p in pos:
+        title = re.sub(r"(?i)\bпосудомойка\b", "посудомойщица", _s(p.get("title"), 200))
+        p["title"] = _cap(re.sub(r"(?i)\bбармэн\b", "Бармен", title))
+        pay = _s(p.get("pay"), 400)
+        if re.search(r"₽\s*(?:за )?\d+\s*ч\b", pay):
+            pay = re.sub(r"₽\s*(?:за )?(\d+)\s*ч\b", r"₽ за \1 ч", pay)
+            pay = re.sub(r"ч\s*(?:и|\+)\s*(?=\d[\d ]*₽ за \d+ ч)", "ч или ", pay)
+            p["pay"] = pay
+        if (re.search(r"(?i)\bпостоянная работа\b", _s(p.get("schedule"), 400))
+                and any(x.casefold() == "постоянная работа" for x in _list(p.get("details"), 20, 400))):
+            p["schedule"] = re.sub(r"(?i)(?<=\d) постоянная работа(?=;|,|$)", "", _s(p.get("schedule"), 400))
+        if len(pos) == 1 and re.search(r"(?im)^\W*строго с документами\s*[.!]?\s*$", src):
+            for field in ("details", "requirements"):
+                p[field] = [x for x in _list(p.get(field), 20, 400)
+                            if not re.fullmatch(r"(?i)(?:строго |смена )?с документами", x)]
+            p["requirements"].insert(0, "Строго с документами")
+    if len(pos) == 1:
+        for x in _list(g.get("perks"), 12, 400):
+            if re.fullmatch(r"(?i)такси не предусмотрено", x):
+                g["perks"] = [v for v in g["perks"] if str(v).casefold() != x.casefold()]
+                pos[0]["details"] = [x] + _list(pos[0].get("details"), 12, 400)
+
+
 def assemble(d, g):
     """Сырой ответ нейросети (или None) + исходник → пост в d["text"]. Без сети и базы: так же пересобираются
     образцы (/obrazcy) при проверке правок."""
@@ -1961,6 +2144,7 @@ def assemble(d, g):
         g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), d["src"]), base)   # дата — по исходнику с хэштегами (#подработка)
         d["gender_cut"] = drop_gender(g)
         d["citizen_cut"] = drop_citizen(g)
+        _review_fields(g, base)
         g = add_metro(g, base)
         d["no_place"] = not _s(g.get("place"))
     d.pop("local_summary", None)

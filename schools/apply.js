@@ -12,6 +12,7 @@ form.addEventListener("submit", (event) => {
     "Как получить ссылку и QR-код для выпускников?"
   ].filter(Boolean).join("\n");
   const url = new URL("https://t.me/de1aide1o");
-  url.searchParams.set("text", message);
+  // Telegram may display form-encoded spaces as literal plus signs.
+  url.search = "?text=" + encodeURIComponent(message);
   window.location.assign(url.href);
 });

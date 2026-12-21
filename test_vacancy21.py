@@ -77,3 +77,32 @@ class VacancyReview(unittest.TestCase):
         self.assertIn("🍸 Бармен", text)
         self.assertIn("🚕 Такси не предусмотрено", text)
         self.assertNotIn("✅ Такси", text)
+
+    def test_optional_training_and_tips(self):
+        src = ("#БАРМЕН_ОФИЦИАНТ\nОпыт от полугода\n(возможно обучение, бар)\n"
+               "Выход 2000 р + 10% + такси 400 р = от 4000 р\n(без учёта чаевых)\n"
+               "Возможна оплата посменно, по договорённости")
+        text = self.build(src, [dict(title="Бармен", pay="2000 ₽ + 10% + такси 400 ₽ = от 4000 ₽",
+                                     schedule="по договорённости", details=["опыт от полугода"],
+                                     requirements=["опыт от полугода"])],
+                          perks=["такси 400 р.", "обучение возможно"])
+        for word in ("Бармен-официант", "такси", "от 4 000 ₽ без учёта чаевых",
+                     "Опыт от полугода. Возможно обучение", "Посменная оплата"):
+            self.assertEqual(text.count(word), 1, text)
+        self.assertNotIn("✅", text)
+        self.assertNotIn("⏰", text)
+
+    def test_shared_limits(self):
+        text = self.build("Общие условия и требования:\nЕсли опыта немного, всему научим\n"
+                          "Желательно проживание в центре, так как развоз и оплата такси/проезда не предусмотрены",
+                          [dict(title=t, requirements=["Опыт не обязателен"]) for t in ("Бармен", "Повар")],
+                          perks=["Проживание в центре приветствуется"])
+        self.assertNotIn("✅", text)
+        self.assertNotIn("не обязателен", text)
+        self.assertEqual(text.count("Развоза"), 1)
+        self.assertIn("с небольшим опытом", text)
+
+    def test_unpaid_taxi(self):
+        text = self.build("Такси не оплачивается", [dict(title="Повар")], perks=["такси не оплачивается"])
+        self.assertIn("🚕 Такси не оплачивается", text)
+        self.assertNotIn("✅", text)

@@ -827,9 +827,10 @@ def render(g, tags, conts, cut=0):
             if isinstance(x, list):
                 b[li] = "👤 " + e(_cap(", ".join(y for y in x[1:] if y)))
     body = "\n\n".join("\n".join(x for x in b if x) for b in blocks if any(b))
-    for label, icon in (("Уборка и посуда вместе", "🧽"), ("Постоянная работа", "📌"),
-                        ("Такси не предусмотрено", "🚕")):
+    for label, icon in (("Уборка и посуда вместе", "🧽"), ("Постоянная работа", "📌")):
         body = re.sub(r"(?m)^• " + label + "$", icon + " " + label, body)
+    if g.get("_conditions"):
+        body += ("\n\n" if body else "") + "\n".join(e(x) for x in g["_conditions"])
     if perks:
         pk = "; ".join(x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for x in perks)
         body += ("\n\n" if body else "") + "✅ " + e(pk[:1].upper() + pk[1:])
@@ -2124,11 +2125,61 @@ def _review_fields(g, src):
                 p[field] = [x for x in _list(p.get(field), 20, 400)
                             if not re.fullmatch(r"(?i)(?:строго |смена )?с документами", x)]
             p["requirements"].insert(0, "Строго с документами")
-    if len(pos) == 1:
-        for x in _list(g.get("perks"), 12, 400):
-            if re.fullmatch(r"(?i)такси не предусмотрено", x):
-                g["perks"] = [v for v in g["perks"] if str(v).casefold() != x.casefold()]
-                pos[0]["details"] = [x] + _list(pos[0].get("details"), 12, 400)
+    _review_conditions(g, pos, src)
+
+
+def _review_conditions(g, pos, src):
+    """Условия и ограничения не превращаем в преимущества работодателя."""
+    g["_conditions"] = notes = []
+    def omit(obj, field, pattern):
+        if isinstance(obj.get(field), list):
+            obj[field] = [x for x in obj[field] if not re.fullmatch(pattern, _s(x, 400), re.I)]
+
+    def exclude(pattern):
+        for field in ("perks", "highlight"):
+            omit(g, field, pattern)
+        for p in pos:
+            omit(p, "details", pattern)
+
+    single = len(pos) == 1
+    header = re.search(r"(?im)^[^\w\n]*общие условия(?: и требования)?\s*:", src)
+    common = src if single else src[header.end():] if header else ""
+    for line in _benefit_lines(common):
+        if re.fullmatch(r"такси не (?:предусмотрено|оплачивается|компенсируется)", line, re.I):
+            exclude(re.escape(line))
+            notes.append("🚕 " + _cap(line.lower()))
+        match = re.fullmatch(r"Желательно проживание в ([\w -]{2,60}), так как "
+                             r"развоз и оплата такси/проезда не предусмотрены", line, re.I)
+        if match:
+            exclude(r"(?:желательно )?проживание в " + re.escape(match[1]) + r"(?: приветствуется)?")
+            notes.extend(["📌 Желательно проживание в " + match[1],
+                          "🚕 Развоза и компенсации расходов на такси или проезд нет"])
+    if (re.search(r"если опыта немного[^.\n]*научим", common, re.I)
+            and not re.search(r"без опыта|опыт не обязателен", src, re.I)):
+        for p in pos:
+            omit(p, "requirements", r"опыт не обязателен|без опыта")
+        notes.append("📚 Готовы обучать кандидатов с небольшим опытом")
+    if not single:
+        return
+    p = pos[0]
+    pay = _s(p.get("pay"), 400)
+    for m in re.finditer(r"\bтакси\s+(\d+)\s*₽", pay, re.I):
+        exclude(r"такси\s*" + m[1] + r"\s*(?:₽|р|руб)")
+    if re.search(r"(?im)(?:^|\()\s*возможно обучение\s*(?:[),.]|$)", src):
+        exclude(r"обучение(?: возможно)?|возможно[е]? обучение")
+        if re.search(r"(?im)^[^\w\n]*опыт от полугода\s*$", src):
+            omit(p, "requirements", r"опыт от полугода")
+            omit(p, "details", r"опыт от полугода")
+            notes.append("👤 Опыт от полугода. Возможно обучение")
+        else:
+            notes.append("📚 Возможно обучение")
+    if re.search(r"(?im)^\s*\(без уч[её]та чаевых\)\s*$", src) and "=" in pay and "чаев" not in pay.lower():
+        p["pay"] = pay.replace(" = ", ", общий доход ") + " без учёта чаевых"
+    if re.search(r"возможна оплата посменно,\s*по договор[её]нности", src, re.I):
+        if re.fullmatch(r"по договор[её]нности", _s(p.get("schedule")), re.I) and not re.search(r"график", src, re.I):
+            p["schedule"] = ""
+        exclude(r"возможна оплата посменно, по договор[её]нности")
+        notes.append("💳 Посменная оплата возможна по договорённости")
 
 
 def assemble(d, g):
@@ -2144,6 +2195,11 @@ def assemble(d, g):
         g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), d["src"]), base)   # дата — по исходнику с хэштегами (#подработка)
         d["gender_cut"] = drop_gender(g)
         d["citizen_cut"] = drop_citizen(g)
+        if (len(g["positions"]) == 1 and isinstance(g["positions"][0], dict)
+                and re.search(r"(?im)^\s*#бармен_официант\s*$", d["src"])
+                and re.fullmatch(r"бармен|официант", _s(g["positions"][0].get("title")), re.I)
+                and not re.search(r"\b(?:бармен|официант)\w*\b", base, re.I)):
+            g["positions"][0]["title"] = "Бармен-официант"
         _review_fields(g, base)
         g = add_metro(g, base)
         d["no_place"] = not _s(g.get("place"))

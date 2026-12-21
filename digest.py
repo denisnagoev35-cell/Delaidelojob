@@ -13,6 +13,8 @@
 /digest_pin N — записать вручную опубликованный дайджест (пост №N), чтобы бот открепил его при следующем.
 """
 import html
+import re
+import publication_rates as PR
 import json
 import os
 import time
@@ -50,21 +52,43 @@ def salary_text(r):
     else:
         s = f"до {m(hi)} ₽"
     s = (s + " " + UNIT.get(u, "")).strip()
-    return s + B.PB.bonus_str(r)
+    r = dict(r)
+    if len(r.get("hour_variants",[]))>1:
+        s = ", ".join(f"{m(int(pay.replace(' ','')))} ₽ за {h} ч" for pay,h in r["hour_variants"])
+    if r.get("average_only"):
+        s = "в среднем " + s
+    if r.get("total_pay"):
+        return s + " (ставка и %)"
+    header = r.get("rate_header","")
+    extra = B.PB.bonus_str(r)
+    if re.search(r"\bKPI\b",header,re.I):
+        extra = " + KPI" + extra
+    supplement = re.search(r"\(([^()\n]{1,28}\+\s*\d[\d ]*₽)\)",header)
+    if supplement:
+        s += " (" + supplement[1] + ")"
+    return s + extra
 
 
 def pick(con, days=DAYS, top=TOP):
     """До top вакансий за days дней: со ставкой и местом, открытые, без повторов, профессии вперемешку."""
-    since = int(time.time()) - days * 86400
+    now = int(time.time())
+    since = now - days * 86400
     rows = con.execute(
         "SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
         "WHERE p.closed=0 AND v.date>=? AND COALESCE(v.kind, 'vacancy')='vacancy' "
-        "AND v.shift_eq IS NOT NULL ORDER BY v.date DESC", (since,)).fetchall()
+        "AND v.date<=? ORDER BY v.date DESC, v.message_id DESC", (since,now)).fetchall()
     groups, seen = {}, set()
-    for r in rows:
-        profs = [p for p in B.PB.row_profs(r) if p in B.T.PROFESSIONS and p != "courier"]
-        if not profs or not B.PB.row_cities(r):
+    for row in rows:
+        date = PR.shift_label(row["text"] or "",row["date"],now)
+        if date is None:
             continue
+        choices = [v for v in PR.rates(row) if v["prof"] in B.T.PROFESSIONS
+                   and v["prof"] != "courier" and B.PB.row_cities(v)]
+        if not choices:
+            continue
+        r = max(choices,key=lambda v:v["shift_eq"])
+        r["shift_label"] = date
+        profs = B.PB.row_profs(r)
         key = B.PB.dup_key(r)
         if key in seen:
             continue        # повтор той же вакансии — оставляем самый свежий пост
@@ -87,12 +111,14 @@ def pick(con, days=DAYS, top=TOP):
 
 def line(r):
     profs = [p for p in B.PB.row_profs(r) if p in B.T.PROFESSIONS][:2]
-    names = [B.T.PROFESSIONS[p]["name"] for p in profs]
-    title = names[0] if len(names) == 1 else f"{names[0]} / {names[1].lower()}"
+    r = dict(r)
+    title = r.get("title") or B.T.PROFESSIONS[profs[0]]["name"]
     emoji = B.T.PROFESSIONS[profs[0]]["emoji"]
     s = (f"{emoji} <a href=\"{B.post_link(r['message_id'])}\">{html.escape(title)}</a> — "
          f"{html.escape(B.PB.place_str(r))} — {html.escape(salary_text(r))}")
-    if r["noexp"] == 1:
+    if r.get("shift_label"):
+        s += ", " + r["shift_label"]
+    if r["noexp"] == 1 and re.search(r"без опыта|опыт не (?:нужен|обязателен|требуется)",r.get("offer_text",r.get("text","")),re.I):
         s += ", можно без опыта"
     return s
 
@@ -308,3 +334,39 @@ def tick(con):
     con.execute("UPDATE state SET value=? WHERE key='digest_week'", (wk,))
     con.commit()
     run(con)
+
+
+def update_pin(con, chat, args):
+    """Preview then edit only the known digest photo. Never fall back to publishing."""
+    if chat not in B.ADMIN_IDS:
+        return
+    pid = args[0]
+    if (not pid.isdigit() or state_get(con,"digest_pin") != pid
+            or state_get(con,"iv:post:"+pid) != "digest"):
+        B.send(chat,"Нужен номер текущего закреплённого дайджеста с кнопкой.")
+        return
+    text,n = build(con)
+    if not n or plain_len(text)>CAPTION_MAX:
+        B.send(chat,"Подпись пустая или слишком длинная. Закреп не изменён.")
+        return
+    key = f"digest_preview:{chat}"
+    if len(args)==1:
+        B.send(chat,text)
+        state_set(con,key,json.dumps([pid,int(time.time()),text]))
+        B.send(chat,f"Для замены подписи без перепубликации в течение 15 минут: <code>/digest {pid} обновить</code>")
+        return
+    saved = json.loads(state_get(con,key) or "null")
+    if (args[1:]!=["обновить"] or not saved or saved[0]!=pid
+            or time.time()-saved[1]>900 or saved[2]!=text):
+        B.send(chat,f"Нужен свежий просмотр: /digest {pid}. Закреп не изменён.")
+        return
+    button = B.kb([[(B.IV.DIGEST,f"https://t.me/{B.BOT_USERNAME}?start=ivpost_{pid}")]])
+    try:
+        B.tg("editMessageCaption",chat_id=B.CHANNEL,message_id=int(pid),caption=text,
+             parse_mode="HTML",reply_markup=button)
+    except B.TgError as exc:
+        if "message is not modified" not in str(exc).lower():
+            B.send(chat,f"Проверь пост №{pid}. Обновление не подтверждено, новый пост не отправлял.")
+            return
+    state_set(con,key,"")
+    B.send(chat,f"Подпись дайджеста №{pid} актуальна.")

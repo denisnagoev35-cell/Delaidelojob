@@ -83,7 +83,7 @@ def snapshot(con, issue=None):
     stamp = int(time.time())
     for prof in ZP.EXTRA:
         for row in ZP.rows(con, prof, days=None):
-            r = PB.for_query(row, {"prof": prof})
+            r = row if "offer_text" in row else PB.for_query(row, {"prof": prof})
             if PB.row_profs(r) != [prof] or dict(r).get("salary_conflict"):
                 continue
             unit = r["unit"]

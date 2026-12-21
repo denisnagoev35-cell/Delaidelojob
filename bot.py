@@ -1091,6 +1091,7 @@ ADMIN_HELP = (
     "/testrass — показать себе рассылку, как её видит соискатель\n\n"
     "📰 <b>Дайджест</b>\n"
     "/digest — превью дайджеста (сам выходит по понедельникам в 15:00)\n"
+    "/digest N — просмотр замены подписи закреплённого дайджеста №N\n"
     "/digest_pin N — записать закреплённый дайджест (бот открепит его при выходе следующего)\n\n"
     "📋 <b>Анкеты</b>\n"
     "/anketa — пройти анкету соискателя\n"
@@ -1174,7 +1175,10 @@ def on_admin(con, msg, text):
     elif cmd == "/kandidaty":
         AN.emp_start(con, msg["from"]["id"], chat)
     elif cmd == "/digest":
-        DG.run(con, manual_chat=chat)
+        if args and chat == msg["from"]["id"]:
+            DG.update_pin(con, chat, args)
+        else:
+            DG.run(con, manual_chat=chat)
     elif cmd == "/digest_pin":
         DG.set_pin(con, chat, args[0] if args else "")
     elif cmd == "/testrass":

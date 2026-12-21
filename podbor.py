@@ -631,6 +631,7 @@ def structured_offers(text):
             amount,conflict=detailed_pay(h["amount"],terms)
             for prof in h["roles"]:
                 out.append({"prof":prof,"title":clean_title(h["title"]),**amount,
+                            "heading_pay":h["pay"],"pay_heads":len(heads),
                             "cities":own_cities,"metro":own_metro,"location_label":own_label,"location_explicit":own_location,
                             "schedule":sch[0] if sch else None,"schedule_options":sch,
                             "noexp":noexp,"min_exp_months":months,"bonus_kind":bonus,"bonus":int(bool(bonus)),

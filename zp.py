@@ -7,6 +7,7 @@ ZP_MODE: on — всем; test (по умолчанию) — живые цифр
 Админу: /zp — таблица по всем профессиям.
 """
 import os
+import publication_rates as PR
 import re, time
 
 MODE = os.environ.get("ZP_MODE", "test").strip().lower()
@@ -49,6 +50,8 @@ def _round(v, unit):
 
 
 def is_entry(r):
+    if "offer_text" in r.keys():
+        return bool(r["noexp"]) or bool(ENTRY_RE.search(r["title"] or ""))
     head = (r["title"] if "title" in r.keys() and r["title"] else "") + "\n" + "\n".join((r["text"] or "").splitlines()[:3])
     return bool(r["noexp"]) or bool(ENTRY_RE.search(head))
 
@@ -57,11 +60,11 @@ def rows(con, prof, region=None, noexp=None, days=DAYS, level=None):
     """level: None — все; 'entry' — начальный уровень (помощник, стажёр, без опыта); 'senior' — без них."""
     since = 0 if days is None else int(time.time()) - days * 86400
     out, seen = [], set()
-    for r in con.execute(
+    source = con.execute(
             "SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
-            "WHERE v.date>=? AND COALESCE(v.kind, 'vacancy')='vacancy' AND v.unit IN ('shift','hour','month') "
-            "AND (v.sal_min IS NOT NULL OR v.sal_max IS NOT NULL) ORDER BY v.date DESC", (since,)):
-        if prof not in B.PB.row_profs(r): continue
+            "WHERE v.date>=? AND COALESCE(v.kind, 'vacancy')='vacancy' "
+            "AND v.date<=? ORDER BY v.date DESC", (since,int(time.time())))
+    for r in PR.fixed_rates(source,prof):
         cities = B.PB.row_cities(r)
         if region == "msk" and B.PB.MOSCOW not in cities: continue
         if region == "mo" and not [c for c in cities if c != B.PB.MOSCOW]: continue
@@ -171,7 +174,7 @@ def table(con):
 # ---------- «Индекс зарплат HoReCa» (/zp_post) ----------
 INDEX_PROFS = [("kalyan", "Кальянщик", "кальянщикам", "кальянщиков"), ("bar", "Бармен", "барменам", "барменов"),
                ("waiter", "Официант", "официантам", "официантов"), ("cook", "Повар", "поварам", "поваров"),
-               ("hostess", "Хостес", "хостес", "хостес"), ("barista", "Бариста", "бариста", "бариста"),
+               ("hostess", "Хостес/админ", "хостес и администраторам", "хостес и администраторов"), ("barista", "Бариста", "бариста", "бариста"),
                ("staff", "Хозперсонал", "хозперсоналу", "хозперсонала")]
 UNIT_HEAD = {"shift": "₽ за смену", "hour": "₽ за час", "month": "₽ в месяц"}
 
@@ -191,7 +194,8 @@ def index_data(con, region=None):
         if len(units) != 1:
             continue
         unit = units.pop()
-        ids |= {r["message_id"] for r in rows(con, k, region)} | {r["message_id"] for r in rows(con, k)}
+        for reg, level in {(t[1],t[2]) for t in ts}:
+            ids.update(r["message_id"] for r in rows(con,k,reg,level=level) if r["unit"]==unit)
         out.append({"prof": k, "name": name, "dat": dat, "gen": gen, "unit": unit,
                     "t": [(t[0][1], t[0][2]) for t in ts], "cells": [_cell(t[0][1], t[0][2]) for t in ts]})
     return out, len(ids)

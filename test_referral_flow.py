@@ -51,12 +51,43 @@ class Flow(unittest.TestCase):
         iv.legacy_admin(self.db,99,99,["запуск"])
         self.assertEqual(iv._st_get(self.db,iv.LEGACY_KEY),"")
 
-    def test_legacy_cap_and_stop(self):
-        for uid in range(2,26):
+    def test_legacy_all_once_across_restart(self):
+        for uid in range(2,34):
             self.add(uid,-3600)
         iv.legacy_admin(self.db,99,99,["запуск"])
-        self.assertEqual(len(iv._st_get(self.db,iv.LEGACY_KEY).split()),20)
+        self.assertEqual(len(iv._st_get(self.db,iv.LEGACY_KEY).split()),32)
+        for i in range(35):
+            if i == 10:
+                iv.start_immediate(self.db)
+                iv.legacy_admin(self.db,99,99,["запуск"])
+            iv.legacy_tick(self.db)
+        self.assertCountEqual([c.args[0] for c in self.send.call_args_list if c.args[0]!=99],range(2,34))
+        iv.reset_all(self.db)
+        iv.legacy_admin(self.db,99,99,["запуск"])
+        self.assertEqual(iv._st_get(self.db,iv.LEGACY_KEY),"")
+
+    def test_legacy_skip_uncertain_duplicate_and_changed_membership(self):
+        for uid in range(2,6):
+            self.add(uid,-3600)
+        iv._st_set(self.db,iv.LEGACY_KEY,"2 2 3 4 5")
+        bot.event(self.db,5,"legacy20_sent")
+        def verify(con,uid,ttl):
+            if uid==4:
+                bot.event(con,uid,"invite_open")
+            return uid!=3
+        self.member.side_effect=verify
+        self.send.side_effect=bot.TgUncertain("timeout")
+        for _ in range(6):
+            iv.legacy_tick(self.db)
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0],2)
+        self.assertEqual(iv._st_get(self.db,iv.LEGACY_KEY),"")
+
+    def test_legacy_stop(self):
+        self.add(2,-3600)
+        iv.legacy_admin(self.db,99,99,["запуск"])
         iv.legacy_admin(self.db,99,99,["стоп"])
+        iv.legacy_admin(self.db,99,99,["запуск"])
         self.assertEqual(iv._st_get(self.db,iv.LEGACY_KEY),"")
 
     def test_mail_click_invalid_then_valid(self):

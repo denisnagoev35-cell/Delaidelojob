@@ -806,7 +806,9 @@ def reset_all(con):
     for t in ("inv_links", "inv_joins", "inv_pay", "inv_ann", "inv_ban"):
         con.execute(f"DELETE FROM {t}")
     con.execute("DELETE FROM events WHERE type LIKE 'invite_%'")
-    con.execute("DELETE FROM state WHERE key LIKE 'iv:%' AND key NOT IN ('iv:launch','iv:v2') AND key NOT LIKE 'iv:post:%'")
+    # Cancel any remaining deliveries, but never reopen a one-time campaign.
+    con.execute("UPDATE state SET value='' WHERE key=?", (LEGACY_KEY,))
+    con.execute("DELETE FROM state WHERE key LIKE 'iv:%' AND key NOT IN ('iv:launch','iv:v2',?) AND key NOT LIKE 'iv:post:%'", (LEGACY_KEY,))
     con.commit()
     _st_set(con, "iv:v2", _now())
     return f"🧹 Статистика приглашений обнулена, отозвано ссылок: {n}. Момент запуска сохранён."
@@ -836,12 +838,13 @@ def legacy_ids(con):
           AND NOT EXISTS (SELECT 1 FROM sub_queue WHERE user_id=u.id)
           AND NOT EXISTS (SELECT 1 FROM state WHERE key='pending_blocked:'||u.id)
           AND NOT EXISTS (SELECT 1 FROM events WHERE user_id=u.id AND
-              (type GLOB 'invite_*' OR (type='start' AND data GLOB 'ivpost_*')))
+              (type GLOB 'invite_*' OR type IN ('legacy20_selected','legacy20_sent')
+               OR (type='start' AND data GLOB 'ivpost_*')))
         ORDER BY u.id""", (cutoff, cutoff))
     return [r["id"] for r in rows if r["id"] not in B.ADMIN_IDS]
 
 
-LEGACY_KEY = "iv:legacy20"
+LEGACY_KEY = "iv:legacy20"  # Keep the original key and event names across upgrades.
 
 
 def legacy_admin(con, chat, uid, args):
@@ -854,32 +857,47 @@ def legacy_admin(con, chat, uid, args):
             _st_set(con, LEGACY_KEY, "")
             pending = []
         sent = con.execute("SELECT COUNT(*) FROM events WHERE type='legacy20_sent'").fetchone()[0]
-        B.send(chat, f"Тест уже создан. Отправлено: {sent}. В очереди: {len(pending)}.")
+        B.send(chat, f"Рассылка уже создана. Отправлено: {sent}. В очереди: {len(pending)}.")
         return
     ids = legacy_ids(con)
     if args != ["запуск"] or not ids or month_closed(con):
-        B.send(chat, f"Предварительно подходят: {len(ids)}. До 20 человек, 12–20 МСК. "
+        B.send(chat, f"Предварительно подходят: {len(ids)}. Всем подходящим один раз, 12–20 МСК. "
                "Перед отправкой проверю подписку. Просмотр текста: /priglas_anons. "
                "Запуск: /priglas_starye запуск. Отмена очереди: /priglas_starye стоп.")
         return
-    import random
-    batch = random.sample(ids, min(len(ids), 20))
-    _st_set(con, LEGACY_KEY, " ".join(map(str, batch)))
-    B.send(chat, f"Разовый тест запланирован. В очереди: {len(batch)}. /priglas_starye стоп")
+    created = con.execute("INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+                          (LEGACY_KEY, " ".join(map(str, ids)))).rowcount
+    con.commit()
+    if not created:
+        B.send(chat, "Рассылка уже создана. Статус: /priglas_starye")
+        return
+    B.send(chat, f"Разовая рассылка запланирована. В очереди: {len(ids)}. /priglas_starye стоп")
 
 
 def legacy_tick(con):
-    pending = (_st_get(con, LEGACY_KEY) or "").split()
+    value = _st_get(con, LEGACY_KEY) or ""
+    pending = value.split()
     if not pending or MODE != "on" or not WINDOW_MSK[0] <= B.msk_now().tm_hour < WINDOW_MSK[1] or month_closed(con):
         return
     uid = int(pending[0])
     # Consume before network I/O. Never repeat an uncertain delivery.
-    _st_set(con, LEGACY_KEY, " ".join(pending[1:]))
+    claimed = con.execute("UPDATE state SET value=? WHERE key=? AND value=?",
+                          (" ".join(pending[1:]), LEGACY_KEY, value)).rowcount
+    con.commit()
+    if not claimed:
+        return
     if uid not in legacy_ids(con) or B.member(con, uid, 0) is not True:
+        return
+    if uid not in legacy_ids(con):
+        return
+    reserved = con.execute("INSERT INTO inv_ann(user_id,status,ts) VALUES(?,'sending',?) "
+                           "ON CONFLICT(user_id) DO NOTHING", (uid, _now())).rowcount
+    con.commit()
+    if not reserved:
         return
     B.event(con, uid, "legacy20_selected")
     try:
-        send_ann(con, uid)
+        _deliver_ann(con, uid)
     except B.TgError:
         _ann_mark(con, uid, "error")
         return
@@ -896,6 +914,10 @@ def start_immediate(con):
 def send_ann(con, uid):
     # Reserve before network I/O so an uncertain send cannot trigger another message.
     _ann_mark(con, uid, "sending")
+    _deliver_ann(con, uid)
+
+
+def _deliver_ann(con, uid):
     B.send(uid, announcement(), ann_kb())
     _ann_mark(con, uid, "sent")
     B.event(con, uid, "invite_ann")
@@ -978,7 +1000,7 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "/priglas_digest ID — прислать себе дайджест с кнопкой участия\n"
               "/priglas — экран человека: условия, ссылка, счётчики\n"
               "/priglas_anons — прислать себе анонс кнопки\n"
-              "/priglas_starye — проверка аудитории и разовый тест до 20 человек\n"
+              "/priglas_starye — проверка аудитории и разовая рассылка всем подходящим\n"
               "/priglas_demo — добавить себе 4 проверенных и 1 свежего «демо-вступившего»\n"
               "/priglas_vyplata — запустить выплату сейчас (себе, без понедельника и минимума)\n"
               "/priglas_sbros — убрать демо-данные\n"

@@ -277,14 +277,21 @@ render();
     return;
   }
   if (source !== 'yandex' && (source || !validClick)) return;
-  BOT_BASE = base + (validClick ? 'yc_' + yc : 'ya_direct');
-  botHref();
+  var campaign = (params.get('utm_campaign') || '').trim().toLowerCase();
+  var prefix = campaign === 'bot_zarplata' ? 'old_' :
+               campaign === 'job_master_salary_2412' ? 'master_' : '';
+  function directLink(tag) {
+    BOT_BASE = base + prefix + tag;
+    botHref();
+    var header = document.querySelector('header.mast a.open');
+    if (header) header.href = BOT_BASE;
+  }
+  directLink(validClick ? 'yc_' + yc : 'ya_direct');
   if (!validClick) {
     try {
       ym(113889494, 'getClientID', function (id) {
         if (/^\d{6,30}$/.test(String(id))) {
-          BOT_BASE = base + 'ya_' + id;
-          botHref();
+          directLink('ya_' + id);
         }
       });
     } catch (e) { /* Без Метрики остаётся ya_direct. */ }

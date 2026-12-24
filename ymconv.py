@@ -5,7 +5,7 @@
 Бот отправляет в Метрику две цели (тип «JavaScript-событие»):
   tg_start     — человек запустил бота;
   tg_subscribe — человек подписался на канал (бот проверяет сам 3 дня после запуска).
-В статистике бота такие люди считаются как ya_direct.
+Префиксы old_ и master_ разделяют кампании в /stats, но не попадают в Метрику.
 Нужно в /etc/ddbot.env: YM_COUNTER=113889494, YM_TOKEN=<OAuth-токен с доступом к Метрике>.
 Без токена конверсии копятся в очереди и уйдут, когда токен появится.
 """
@@ -21,6 +21,11 @@ log = logging.getLogger("ddbot.ym")
 COUNTER = os.environ.get("YM_COUNTER", "").strip()
 TOKEN = os.environ.get("YM_TOKEN", "").strip()
 SRC_RE = re.compile(r"^(ya|yc)_(\d{6,30})$")
+DIRECT_LABELS = {
+    "ya_old": "Директ · Бот приманка",
+    "ya_master": "Директ · Мастер",
+    "ya_direct": "Директ · без разбивки",
+}
 YC = "y:"               # в ym_users.cid / ym_queue.cid: «y:<yclid>», иначе — ClientID
 T_START, T_SUB = "tg_start", "tg_subscribe"
 CHECK_DAYS = 3          # сколько дней после запуска проверять подписку
@@ -48,11 +53,17 @@ def enabled():
 
 
 def parse(payload):
-    """'ya_<ClientID>' → ('ya_direct', ClientID); 'yc_<yclid>' → ('ya_direct', 'y:<yclid>'); остальное — (payload, None)."""
-    m = SRC_RE.match(payload or "")
+    """Keep campaign attribution separate from the original Metrika identifier."""
+    prefix, _, rest = (payload or "").partition("_")
+    tagged = prefix in ("old", "master")
+    source = "ya_" + prefix if tagged else "ya_direct"
+    raw = rest if tagged else payload
+    if tagged and raw == "ya_direct":
+        return source, None
+    m = SRC_RE.fullmatch(raw or "")
     if not m:
         return payload, None
-    return "ya_direct", (YC + m.group(2) if m.group(1) == "yc" else m.group(2))
+    return source, (YC + m.group(2) if m.group(1) == "yc" else m.group(2))
 
 
 def _queue(con, cid, target):

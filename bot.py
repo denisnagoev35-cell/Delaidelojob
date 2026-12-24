@@ -569,7 +569,7 @@ def professions_kb(uid=None, con=None, back=False):
 def salary_source(source):
     """Only known salary campaigns bypass the general screen; ordinary channel links don't."""
     return bool(source and (source.startswith(("tgton_", "vk_", "salary_", "zarplata_"))
-                            or source in {"ya_direct", "share", "salary", "zarplata"}))
+                            or source in YM.DIRECT_LABELS or source in {"share", "salary", "zarplata"}))
 
 
 SHARE_TEXT = ("Узнай, сколько платят в HoReCa в Москве и МО за смену — "
@@ -665,7 +665,7 @@ def on_start(con, msg):
     m = PRESET_RE.match(payload)
     if m and m.group(2) in T.PROFESSIONS:
         payload, preset = m.group(1), (m.group(2), m.group(3))
-    src, ym_cid = YM.parse(payload)   # ya_<ClientID> / yc_<yclid> → ya_direct
+    src, ym_cid = YM.parse(payload)
     source = src if SOURCE_RE.match(src or "") else None
     new_user = get_user(con, uid) is None
     touch_user(con, uid, source)
@@ -795,7 +795,7 @@ def on_stats(con, msg):
     sums = lambda key: sum(r[key] or 0 for r in by_src)
     total, subs, joined = sums("c"), sums("s"), sums("joined")
     fresh = now - 14 * 86400
-    live = [r for r in by_src if full or (r["last"] or 0) >= fresh]
+    live = [r for r in by_src if full or r["source"] in YM.DIRECT_LABELS or (r["last"] or 0) >= fresh]
     dead = [r for r in by_src if r not in live]
     lines = [f"📊 <b>Статистика — {title}</b>"]
     if since:
@@ -824,9 +824,20 @@ def on_stats(con, msg):
         k, n, uncertain = MB.retention(con, d, now=now, since=since)
         lines.append(f"Остались через {d} дн.: {pct(k,n)}" + (f" ({k}/{n})" if n else "") + (f" · не проверены {uncertain}" if uncertain else ""))
     lines += ["", "<b>Источники</b> (пришли / вступили / конверсия)"]
-    lines += [f"• {html.escape(r['source'] or '—')}: {r['c']} / {r['joined']} / {pct(r['joined'],r['c'])}"
-              + (f" · учтено {r['s']}" if r['s'] != r['joined'] else "")
-              for r in live] or ["—"]
+    if not live:
+        lines.append("—")
+    for r in live:
+        src = r["source"]
+        label = YM.DIRECT_LABELS.get(src, src or "—")
+        lines.append(f"• {html.escape(label)}: {r['c']} / {r['joined']} / {pct(r['joined'],r['c'])}"
+                     + (f" · учтено {r['s']}" if r['s'] != r['joined'] else ""))
+        if src in ("ya_old", "ya_master"):
+            kept = []
+            for days in (3, 7):
+                yes, eligible, unknown = MB.retention(con, days, now=now, since=since, source=src)
+                value = f"{yes}/{eligible}" if eligible else "—"
+                kept.append(f"{days} дн. {value}" + (f" (не проверены {unknown})" if unknown else ""))
+            lines.append("   Остались через " + " · ".join(kept))
     if dead:
         c, j, s = sum(r["c"] for r in dead), sum(r["joined"] for r in dead), sum(r["s"] for r in dead)
         lines.append(f"• архив ({html.escape(', '.join(r['source'] or '—' for r in dead))}): {c} / {j} / {pct(j,c)}" + (f" · учтено {s}" if s != j else "") + " · /stats все")

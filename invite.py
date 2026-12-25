@@ -1,9 +1,9 @@
-"""«🤝 Позови своих» — личные ссылки-приглашения в канал, 50 ₽ за живого вступившего.
+"""«🤝 Позови своих» — личные ссылки-приглашения в канал, 100 ₽ за живого вступившего.
 
 Как работает:
 - человек получает личную ссылку на канал (createChatInviteLink, имя inv<id>);
 - Telegram присылает боту chat_member: кто вступил и по какой ссылке — засчитываем хозяину ссылки;
-- через 7 дней проверяем, остался ли вступивший в канале; остался — +50 ₽ к выплате;
+- через 7 дней проверяем, остался ли вступивший в канале; остался — +100 ₽ к выплате;
 - по понедельникам (с первого подтверждённого приглашения) бот спрашивает у человека телефон и банк для СБП и шлёт админу карточку
   с «✅ Выплачено» / «❌ Отклонить»; переводит админ сам, телефон после выплаты стирается;
 - анонс кнопки — один раз, днём, через 45 минут после новой подписки; «Не интересно» убирает кнопку.
@@ -24,9 +24,10 @@ import urllib.parse
 log = logging.getLogger("invite")
 MODE = os.environ.get("INVITE_MODE", "test").strip().lower()
 
-PRICE = 50              # ₽ за живого вступившего
-CAP = 30                # человек на одну ссылку по умолчанию (30 × 50 = 1 500 ₽)
-MONTH_CAP = 200         # засчитанных вступлений на всех за календарный месяц (200 × 50 = 10 000 ₽)
+PRICE = 100              # ₽ за живого вступившего
+CAP = 30
+MONTH_BUDGET = 10_000
+MONTH_CAP = MONTH_BUDGET // PRICE
 HOLD_DAYS = 7           # через сколько дней проверяем, остался ли
 PAY_WEEKDAY = 0
 ANN_DELAY = 45 * 60
@@ -61,6 +62,17 @@ IN_CHANNEL = ("creator", "administrator", "member")
 def init(bot_module):
     global B
     B = bot_module
+
+
+def migrate_rewards(con):
+    """Freeze previously earned rates before upgrading personal links, once."""
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        if "reward" in {r[1] for r in con.execute("PRAGMA table_info(inv_joins)")}:
+            return
+        con.execute("ALTER TABLE inv_joins ADD COLUMN reward INTEGER")
+        con.execute("UPDATE inv_joins SET reward=(SELECT price FROM inv_links WHERE id=inv_joins.link_id)")
+        con.execute("UPDATE inv_links SET price=? WHERE owner IS NOT NULL AND price=50", (PRICE,))
 
 
 def enabled():
@@ -104,8 +116,11 @@ def month_used(con, now=None):
                        (month_start(now),)).fetchone()["c"]
 
 
-def month_closed(con, now=None):
-    return month_used(con, now) >= MONTH_CAP
+def month_closed(con, now=None, price=PRICE):
+    n, total = con.execute("SELECT COUNT(*), COALESCE(SUM(reward),0) FROM inv_joins "
+                           "WHERE demo=0 AND status IN ('wait','ok') AND joined_at>=?",
+                           (month_start(now),)).fetchone()
+    return n >= MONTH_CAP or total + price > MONTH_BUDGET
 
 
 CLOSED_TEXT = ("🤝 <b>Позови друзей</b>\n\nНабор на этот месяц закрыт — все места разобрали. "
@@ -166,9 +181,10 @@ def allowed(uid, con=None):
     return eligible(con or _con, uid)
 
 
-CTA = "💸 Пригласи друзей · до 1 500 ₽"
-DIGEST = INDEX = "💸 Позови друзей · до 1 500 ₽"
-ARTICLE = "🤝 Позови коллег · до 1 500 ₽"
+MAX_REWARD = _rub(PRICE * CAP)
+CTA = f"💸 Пригласи друзей · до {MAX_REWARD}"
+DIGEST = INDEX = f"💸 Позови друзей · до {MAX_REWARD}"
+ARTICLE = f"🤝 Позови коллег · до {MAX_REWARD}"
 SHARE_TEXT = ("Смотри, тут можно сравнить свою зарплату с тем, сколько сейчас платят "
               "в других заведениях Москвы и области. Плюс вакансии и подработки выкладывают 👇")
 
@@ -177,7 +193,7 @@ def menu_btn(uid=None, con=None, source="menu"):
     con = con or _con
     ln = get_link(con, uid) if con is not None and uid else None
     if ln:
-        due = counts(con, ln["id"])["to_pay"] * ln["price"]
+        due = counts(con, ln["id"])["due"]
         return ("💰 Мой заработок · " + _rub(due), "iv:wallet")
     return (CTA, "iv:open" if source == "menu" else "iv:open:" + source)
 
@@ -192,7 +208,7 @@ def terms_text(price=PRICE, cap=CAP):
             "4️⃣ В ближайший понедельник после проверки запросим телефон и банк для СБП. "
             "Перед переводом администратор проверит приглашения. До выплаты оставайся подписчиком.\n\n"
             "<b>Выплачиваем с первого подтверждённого приглашения.</b>\n"
-            f"До {cap} человек по ссылке. На всех участников — {MONTH_CAP} мест в месяц. "
+            f"До {cap} человек по ссылке (до {_rub(cap * price)}). На всех участников — {MONTH_CAP} мест в месяц. "
             "Если места кончились, новые вступления до начала следующего месяца не засчитываются.\n"
             "Только реальные люди. Спам и накрутка запрещены. Самоприглашения, боты и повторные подписки не учитываются.\n\n"
             "Вложений нет. Мы не просим коды из SMS, данные карты или переводы. "
@@ -201,20 +217,19 @@ def terms_text(price=PRICE, cap=CAP):
 
 def announcement(price=PRICE):
     return ("💸 <b>Сколько у тебя знакомых в общепите?</b>\n\n"
-            "Вспомни, с кем ты работаешь сейчас, работал раньше или учился.\n\n"
-            "Кому-то нужна подработка, кто-то задумывается о смене работы, а кто-то просто хочет знать, "
-            "сколько платят в других заведениях.\n\n"
-            "<b>Расскажи им о «Делай Дело JOB» — мы заплатим тебе за рекомендацию.</b>\n\n"
+            f"Порекомендуй «Делай Дело JOB» и получи <b>{_rub(price)}</b> за каждого друга.\n\n"
+            "Вспомни, с кем работаешь, работал раньше или учился. Кому-то нужна подработка, "
+            "а кому-то интересно, сколько платят в других заведениях.\n\n"
             f"👤 1 друг — {_rub(price)}\n👥 5 друзей — {_rub(5*price)}\n"
-            f"🔥 10 друзей — {_rub(10*price)}\n💰 20 друзей — {_rub(20*price)}\n\n"
-            "Мы развиваем канал и часть рекламного бюджета отдаём нашим подписчикам.\n\n"
-            "✅ Выплачиваем даже за одного друга\n✅ Никаких вложений\n✅ Готовое сообщение уже есть\n\n"
-            "Другу нужно впервые подписаться по твоей ссылке и остаться на 7 дней. "
-            "Выплаты по понедельникам через СБП. Оставайся подписчиком до выплаты.")
+            f"🔥 10 друзей — {_rub(10*price)}\n💰 До {_rub(CAP*price)} за {CAP} друзей\n\n"
+            "За рекомендации платим из рекламного бюджета. "
+            "Другу нужно впервые подписаться по твоей ссылке и остаться на 7 дней.\n\n"
+            "Выплачиваем даже за одного друга — по понедельникам через СБП. До выплаты оставайся подписчиком.\n\n"
+            "👇 Вместе со ссылкой получишь готовое сообщение для друзей.")
 
 
 def ann_kb(src="ann"):
-    rows = [[("💸 Хочу участвовать", "iv:get:" + src)],
+    rows = [[("💸 Получить свою ссылку", "iv:get:" + src)],
             [("ℹ️ Условия и выплаты", "iv:terms:" + src)],
             [("Не интересно", "iv:no")]]
     if src in ("menu", "salary", "jobs"):
@@ -261,11 +276,13 @@ def counts(con, link_id):
         "SELECT status, COUNT(*) c FROM inv_joins WHERE link_id=? GROUP BY status", (link_id,))}
     paid = con.execute("SELECT COALESCE(SUM(amount),0) s FROM inv_pay WHERE link_id=? AND status='paid'",
                        (link_id,)).fetchone()["s"]
-    to_pay = con.execute("SELECT COUNT(*) c FROM inv_joins j WHERE link_id=? AND status='ok' AND "
+    to_pay = con.execute("SELECT COUNT(*) c, COALESCE(SUM(reward),0) due FROM inv_joins j WHERE link_id=? AND status='ok' AND "
                          "(pay_id IS NULL OR pay_id IN (SELECT id FROM inv_pay WHERE status IN ('ask','wait')))",
-                         (link_id,)).fetchone()["c"]
-    return {"joined": sum(r.values()) - r.get("self", 0) - r.get("repeat", 0), "repeat": r.get("repeat", 0), "wait": r.get("wait", 0), "ok": r.get("ok", 0),
-            "left": r.get("left", 0), "over": r.get("over", 0), "month": r.get("month", 0), "to_pay": to_pay, "paid": paid,
+                         (link_id,)).fetchone()
+    waiting = con.execute("SELECT COALESCE(SUM(reward),0) FROM inv_joins WHERE link_id=? AND status='wait'",
+                          (link_id,)).fetchone()[0]
+    return {"due": to_pay["due"], "waiting": waiting, "joined": sum(r.values()) - r.get("self", 0) - r.get("repeat", 0), "repeat": r.get("repeat", 0), "wait": r.get("wait", 0), "ok": r.get("ok", 0),
+            "left": r.get("left", 0), "over": r.get("over", 0), "month": r.get("month", 0), "to_pay": to_pay["c"], "paid": paid,
             "counted": r.get("wait", 0) + r.get("ok", 0)}
 
 
@@ -289,7 +306,6 @@ def screen_kb(ln, post_id=None):
 
 def wallet(con, ln):
     c = counts(con, ln["id"])
-    price = ln["price"]
     now = time.gmtime(_now() + 10800)
     days = (-now.tm_wday) % 7
     if days == 0 and _st_get(con, "iv:paid_week") == time.strftime("%Y-%W", now):
@@ -299,9 +315,9 @@ def wallet(con, ln):
             f"👥 Вступили — {c['joined']}\n✅ Прошли проверку — {c['ok']}\n"
             f"⏳ На проверке — {c['wait']}\n🚪 Вышли раньше срока — {c['left']}\n"
             f"Повторные — {c['repeat']} · Сверх лимита — {c['over'] + c['month']}\n\n"
-            f"<b>Заработано всего — {_rub(c['paid'] + c['to_pay']*price)}</b>\n"
-            f"Выплачено — {_rub(c['paid'])}\nК выплате — {_rub(c['to_pay']*price)}\n"
-            f"На проверке — {_rub(c['wait']*price)}\n\n"
+            f"<b>Заработано всего — {_rub(c['paid'] + c['due'])}</b>\n"
+            f"Выплачено — {_rub(c['paid'])}\nК выплате — {_rub(c['due'])}\n"
+            f"На проверке — {_rub(c['waiting'])}\n\n"
             f"Следующий сбор заявок на выплату — {date}.\n"
             f"Мест занято — {c['counted']} из {ln['cap']}.\n"
             f"🔗 <code>{html.escape(ln['link'])}</code>")
@@ -417,7 +433,7 @@ def callback(con, uid, chat_id, mid, data):
         B.edit(chat_id, mid, "Главное меню", B.home_kb(con, uid))
     elif action == "terms":
         B.event(con, uid, "invite_terms", src)
-        rows = [] if ln else [[("💸 Хочу участвовать", "iv:get:" + src)]]
+        rows = [] if ln else [[("💸 Получить свою ссылку", "iv:get:" + src)]]
         rows += [[("💬 Задать вопрос", "https://t.me/" + CONTACT.lstrip("@"))],
                  [("← Назад", "iv:back:" + src)]]
         B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(), B.kb(rows))
@@ -503,16 +519,16 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
         status = "repeat"                 # уже подписывался раньше через бота
     elif counts(con, ln["id"])["counted"] >= ln["cap"]:
         status = "over"
-    elif not demo and month_used(con, ts) >= MONTH_CAP:
+    elif not demo and month_closed(con, ts, ln["price"]):
         status = "month"
     else:
         status = "wait"
-    con.execute("INSERT INTO inv_joins(user_id, link_id, joined_at, status, has_un, demo) VALUES(?,?,?,?,?,?)",
-                (uid, ln["id"], ts or _now(), status, int(has_un), demo))
+    con.execute("INSERT INTO inv_joins(user_id, link_id, joined_at, status, has_un, demo, reward) VALUES(?,?,?,?,?,?,?)",
+                (uid, ln["id"], ts or _now(), status, int(has_un), demo, ln["price"]))
     con.commit()
-    if status == "wait" and not demo and month_used(con) == MONTH_CAP:
+    if status == "wait" and not demo and month_closed(con):
         for a in B.ADMIN_IDS:
-            _notify(a, f"🤝 Набран лимит месяца: {MONTH_CAP} засчитанных вступлений ({_rub(MONTH_CAP * PRICE)}). "
+            _notify(a, f"🤝 Набор закрыт. Вступлений за месяц: {month_used(con)}. Бюджет — {_rub(MONTH_BUDGET)}. "
                        "Кнопка пишет «набор закрыт» до 1-го числа, новые вступления не засчитываются.")
     if status == "month":
         key = f"iv:month_note:{ln['owner']}:{time.strftime('%Y-%m', time.gmtime(_now() + 3 * 3600))}"
@@ -526,9 +542,9 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
         if n in (1, 5, 10, 20, ln["cap"]):
             goal = next((v for v in (5, 10, 20, ln["cap"]) if n < v <= ln["cap"]), None)
             title = "🎉 Первый друг уже с нами!" if n == 1 else f"🔥 По твоей ссылке уже {n}!"
-            hint = (f"Если все {goal} останутся на неделю, это {_rub(goal*ln['price'])}."
+            hint = (f"До отметки {goal} осталось пригласить ещё {goal-n}."
                     if goal else f"Лимит ссылки исчерпан. Напиши {CONTACT}.")
-            _notify(ln["owner"], f"{title}\nНа проверке — {_rub(c['wait']*ln['price'])}.\n{hint}", progress_kb())
+            _notify(ln["owner"], f"{title}\nНа проверке — {_rub(c['waiting'])}.\n{hint}", progress_kb())
 
 
     return status
@@ -553,7 +569,7 @@ def _in_channel(uid):
 def check_due(con, now=None, limit=50):
     """Прошло 7 дней — остался ли в канале. Демо-вступившие считаются оставшимися."""
     now = now or _now()
-    rows = con.execute("SELECT j.*, l.owner, l.price FROM inv_joins j JOIN inv_links l ON l.id=j.link_id "
+    rows = con.execute("SELECT j.*, l.owner FROM inv_joins j JOIN inv_links l ON l.id=j.link_id "
                        "WHERE j.status='wait' AND j.joined_at<=? LIMIT ?", (now - HOLD_DAYS * 86400, limit)).fetchall()
     credits = {}
     for r in rows:
@@ -564,7 +580,7 @@ def check_due(con, now=None, limit=50):
                     ("ok" if stay else "left", now, r["user_id"]))
         con.commit()
         if stay and not r["demo"]:
-            credits[r["owner"]] = credits.get(r["owner"], 0) + r["price"]
+            credits[r["owner"]] = credits.get(r["owner"], 0) + r["reward"]
     for owner, amount in credits.items():
         _notify(owner, f"✅ Проверка пройдена! +{_rub(amount)} к выплате. В понедельник запросим реквизиты.", progress_kb())
 
@@ -589,13 +605,13 @@ def flags(con, pay_id):
 
 def start_payouts(con, force_owner=None):
     """Собрать выплаты: ок-вступившие без выплаты. force_owner — тест: только ему и без минимума."""
-    q = ("SELECT l.id, l.owner, l.label, l.price, COUNT(*) n FROM inv_joins j JOIN inv_links l ON l.id=j.link_id "
+    q = ("SELECT l.id, l.owner, l.label, SUM(j.reward) amount, COUNT(*) n FROM inv_joins j JOIN inv_links l ON l.id=j.link_id "
          "WHERE j.status='ok' AND j.pay_id IS NULL AND (j.demo=0 OR ?=1) GROUP BY l.id")
     made = 0
     for r in con.execute(q, (int(force_owner is not None),)).fetchall():
         if force_owner is not None and r["owner"] != force_owner:
             continue
-        amount = r["n"] * r["price"]
+        amount = r["amount"]
         if force_owner is None and r["owner"] and (banned(con, r["owner"]) or _in_channel(r["owner"]) is not True):
             continue
         open_ = con.execute("SELECT * FROM inv_pay WHERE link_id=? AND status IN ('ask','wait')", (r["id"],)).fetchone()
@@ -1006,7 +1022,7 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "/priglas_sbros — убрать демо-данные\n"
               "/priglas_obnulit — обнулить всю статистику приглашений (ссылки, вступления, выплаты, анонсы)\n"
               "/priglas_zanovo — удалить свою ссылку и начать как новый человек (анонс → ссылка)\n"
-              "/ref Имя [цена] [потолок] — ручная ссылка, напр. мастеру «Кости»: <code>/ref Сергей 50 60</code>\n"
+              f"/ref Имя [цена] [потолок] — ручная ссылка, напр. мастеру «Кости»: <code>/ref Сергей {PRICE} {CAP}</code>\n"
               "/ref_limit ID N — поднять потолок человеку\n"
               "/ref_list — все ссылки с цифрами\n\n"
               "В карточке выплаты: ✅ выплачено · ❌ отклонить · 🚫 спамер — отозвать ссылку, удалить из канала "
@@ -1074,7 +1090,7 @@ def on_admin(con, chat, uid, cmd, args):
     elif cmd == "/priglas_demo":
         ln = get_link(con, uid)
         if not ln:
-            B.send(chat, "Сначала получи ссылку: /priglas → «Хочу участвовать».")
+            B.send(chat, "Сначала получи ссылку: /priglas → «Получить свою ссылку».")
             return
         base = DEMO_BASE - con.execute("SELECT COUNT(*) c FROM inv_joins WHERE demo=1").fetchone()["c"]
         old = _now() - (HOLD_DAYS + 1) * 86400
@@ -1100,7 +1116,7 @@ def on_admin(con, chat, uid, cmd, args):
         B.send(chat, f"🧹 Убрал демо-вступивших: {n}, выплат: {len(pids)}.")
     elif cmd == "/ref":
         if not args:
-            B.send(chat, "Формат: <code>/ref Сергей 50 60</code> — имя, цена (по умолчанию 50), потолок (30).")
+            B.send(chat, f"Формат: <code>/ref Сергей {PRICE} {CAP}</code> — имя, цена (по умолчанию {PRICE}), потолок ({CAP}).")
             return
         nums = [a for a in args if a.isdigit()]
         label = " ".join(a for a in args if not a.isdigit())[:24] or "без имени"
@@ -1176,7 +1192,7 @@ def stats_line(con, since=0):
             continue
         key = r["status"]
         if key == "ok" and r["payment"] in (None,"ask","wait"):
-            due += ln["price"] or PRICE
+            due += r["reward"]
         if r["joined_at"] < since:
             continue
         status[key] += 1
@@ -1186,7 +1202,7 @@ def stats_line(con, since=0):
             by_source[origin(src)] += 1
             if src.startswith("post"):
                 referrals[src[4:]] += 1
-        amounts[key] += ln["price"] or PRICE
+        amounts[key] += r["reward"]
     paid = sum(r["amount"] for r in con.execute("SELECT * FROM inv_pay WHERE status='paid' AND done_at>=?", (since,))
                if r["link_id"] in links)
     n = lambda key: len(users[key])
@@ -1195,7 +1211,7 @@ def stats_line(con, since=0):
     retention = f"{100*status['ok']/checked:.1f}%" if checked else "—"
     lines = ["\n🤝 <b>Позови друга</b>",
              f"Анонс — {n('invite_ann')} · участие из анонса — {n('source:ann')} · отказы — {n('invite_ann_no')}",
-             f"Нажали «Участвовать» — {n('invite_attempt')} · условия — {n('invite_terms')} · прежнее «Подробнее» — {n('invite_ann_more')}",
+             f"Нажали «Получить свою ссылку» — {n('invite_attempt')} · условия — {n('invite_terms')} · прежнее «Подробнее» — {n('invite_ann_more')}",
              f"Из публикаций — {n('invite_post_seen')} уникальных",
              "Открыли / создали ссылку / привели"]
     for key,label in (("digest","Дайджест"),("index","Индексация"),("post","Другие посты"),("1","Старые посты"),

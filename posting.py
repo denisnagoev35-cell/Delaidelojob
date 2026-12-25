@@ -17,6 +17,7 @@ import re
 import time
 from urllib.parse import urlencode, urlsplit
 
+import invite as IV
 import podbor as PB
 import texts as T
 
@@ -1315,13 +1316,13 @@ def index_to_admins(con, note):
 
 # ---------- превью и кнопки ----------
 
-REFERRAL_BUTTON_LABELS = {"friend": "💸 Пригласи друзей · до 1 500 ₽", "colleague": "🤝 Позови коллег · до 1 500 ₽"}
+REFERRAL_BUTTON_LABELS = {"friend": IV.CTA, "colleague": IV.ARTICLE}
 BOT_LABEL = "🤖 Перейти в бот"
 SHARE_LABEL = "📤 Поделиться с коллегой"
 BUTTON_CHOICES = {**REFERRAL_BUTTON_LABELS, "bot": BOT_LABEL,
                   "share": SHARE_LABEL, "custom": "🔗 Своя кнопка со ссылкой",
                   "bot_share": "🤖 Бот + 📤 Поделиться с коллегой",
-                  "bot_colleague": "🤖 Бот + 🤝 Позови коллег · до 1 500 ₽"}
+                  "bot_colleague": "🤖 Бот + " + IV.ARTICLE}
 
 
 # Одно ожидание ввода на редактора. После перезапуска пост и очередь не меняются.

@@ -180,6 +180,46 @@ class Flow(unittest.TestCase):
         for item in ("Из публикаций — 1","Дайджест — 1 / 1 / 1","№45 — 1","создано ссылок — 1","Вступили — 1"):
             self.assertIn(item,result)
 
+    def test_rate_upgrade_preserves_old_joins_and_personal_link(self):
+        db = self.db
+        ln = self.link()
+        db.execute("UPDATE inv_links SET price=50")
+        db.execute("INSERT INTO inv_links(owner,price,link) VALUES(NULL,50,'custom')")
+        db.execute("DROP TABLE inv_joins")
+        db.executescript(iv.SCHEMA)
+        db.execute("INSERT INTO inv_joins(user_id,link_id,joined_at,status) VALUES(2,?,?,'wait')",
+                   (ln["id"], self.t))
+        db.commit()
+        iv.migrate_rewards(db)
+        iv.migrate_rewards(db)
+        active = iv.get_link(db, 1)
+        self.assertEqual((active["price"], active["link"]), (100, ln["link"]))
+        self.assertEqual(db.execute("SELECT price FROM inv_links WHERE owner IS NULL").fetchone()[0], 50)
+        self.assertEqual(iv.register_join(db, active, 3, True), "wait")
+        self.assertIn("На проверке — 150 ₽", iv.wallet(db, active))
+        with patch.object(iv, "_in_channel", return_value=True):
+            iv.check_due(db, self.t+7*86400)
+            self.assertIn("150 ₽", iv.menu_btn(1, db)[0])
+            self.assertEqual(iv.start_payouts(db), 1)
+            self.assertEqual(db.execute("SELECT amount FROM inv_pay").fetchone()[0], 150)
+            self.assertIn("к выплате сейчас — 150 ₽", iv.stats_line(db))
+
+    def test_month_budget_and_copy(self):
+        import posting
+        self.assertEqual((iv.PRICE, iv.CAP, iv.MONTH_CAP, iv.MONTH_BUDGET), (100,30,100,10000))
+        for label in (iv.CTA, iv.DIGEST, iv.INDEX, iv.ARTICLE, posting.BUTTON_CHOICES["friend"],
+                      posting.BUTTON_CHOICES["colleague"], posting.BUTTON_CHOICES["bot_colleague"]):
+            self.assertIn("3 000 ₽", label)
+        for msg in (iv.announcement(), iv.terms_text()):
+            self.assertIn("100 ₽", msg)
+            self.assertIn("3 000 ₽", msg)
+        ln = self.link()
+        self.db.executemany("INSERT INTO inv_joins(user_id,joined_at,status,reward) VALUES(?,?,'ok',100)",
+                            [(uid,self.t) for uid in range(1000,1099)])
+        self.assertTrue(iv.month_closed(self.db, price=101))
+        self.assertEqual(iv.register_join(self.db, ln, 4, True), "wait")
+        self.assertEqual(iv.register_join(self.db, ln, 5, True), "month")
+
     def test_one_invite_verified_once_and_paid(self):
         ln=self.link()
         self.assertEqual(iv.register_join(self.db,ln,2,True),"wait")
@@ -198,8 +238,8 @@ class Flow(unittest.TestCase):
             self.assertEqual(self.db.execute("SELECT status FROM inv_pay").fetchone()[0],"wait")
         with patch.object(iv,"_in_channel",return_value=True):
             self.press("iv:paid:1",99)
-        self.assertEqual(tuple(self.db.execute("SELECT amount,status,phone,bank FROM inv_pay").fetchone()),(50,"paid",None,None))
-        self.assertIn("Выплачено — 50 ₽",iv.wallet(self.db,ln))
+        self.assertEqual(tuple(self.db.execute("SELECT amount,status,phone,bank FROM inv_pay").fetchone()),(100,"paid",None,None))
+        self.assertIn("Выплачено — 100 ₽",iv.wallet(self.db,ln))
         self.assertIn("к выплате сейчас — 0 ₽",iv.stats_line(self.db))
 
     def test_left_and_owner_checks(self):

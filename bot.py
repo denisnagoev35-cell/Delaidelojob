@@ -233,6 +233,7 @@ def db_connect(path=None):
     con.executescript(RM.SCHEMA)
     con.executescript(PO.SCHEMA)
     con.executescript(IV.SCHEMA)
+    IV.migrate_rewards(con)
     con.executescript(MB.SCHEMA)
     con.executescript(SC.SCHEMA)
     con.executescript(GR.SCHEMA)

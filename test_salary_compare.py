@@ -491,13 +491,14 @@ class RateTests(unittest.TestCase):
 
     def test_caption_matches_available_actions(self):
         body=b.result_text("cook","mo","1to3",self.db,1)
-        self.assertIn("Полный разбор",body)
-        self.assertIn("Мне недоплачивают?",body)
+        self.assertIn("🔓 Полный разбор",body)
+        self.assertIn("📊 Мне недоплачивают?",body)
         self.assertIn("Обе функции доступны подписчикам канала.",body)
         self.assertEqual(body.count("подписчик"),1)
         with patch.object(rc,"MODE","off"):
             old=b.result_text("cook","mo","1to3",self.db,1)
             self.assertNotIn("Мне недоплачивают?",old)
+            self.assertIn("🔓 Полный разбор",old)
             self.assertIn("открыт для подписчиков канала",old)
 
     def test_windows_and_independent_units(self):

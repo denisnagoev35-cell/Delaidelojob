@@ -98,7 +98,7 @@ def rates(row, prof=None):
         v["average_only"] = not override and not base and bool(re.search(
             r"средний доход\s*[:—-]?\s*"+r"\s*".join(str(v["sal_min"]))+r"\s*₽",terms,re.I))
         v["shift_eq"] = PB.shift_equiv(v["sal_min"],v["sal_max"],v["unit"])
-        yield v
+        yield PB.apply_confirmed(row, v)
 
 
 def fixed_rates(source, prof):

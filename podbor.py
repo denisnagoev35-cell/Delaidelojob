@@ -16,6 +16,7 @@ import re
 import time
 
 import station_places as SP
+import vacancy_geo as GEO
 
 log = logging.getLogger("ddbot.podbor")
 
@@ -469,12 +470,17 @@ def _location(lines):
         if locality in cities: continue
         if re.search(r"(?:^|[📍,;·]\s*|\b(?:г\.|пос\.|село|деревня|пгт)\s*)"+re.escape(locality)+r"(?=\W|$)",explicit,re.I|re.M):
             cities.append(locality)
+    landmark = GEO.landmark(lines[0]) if not cities and len(lines)==1 else None
+    if landmark:
+        cities = [landmark]
     used_station=not cities and bool(inferred)
     if used_station:
         cities=[inferred]
     label = " · ".join(re.sub(r"^\s*📍\s*","",line).strip() for line in lines if line.strip())
     if not cities and not names and not re.search(r"\b(?:ул\.|улиц\w*|пр-т|проспект|шоссе|дом|д\.)\s",address,re.I):
         label=None
+    if label and landmark:
+        label += " · " + cities[0]
     if label and used_station:
         if inferred==MOSCOW:
             label+=" · Москва"
@@ -493,7 +499,29 @@ def location_lines(text):
     area=[x for x in lines if x.lstrip().startswith("📍")]
     if area:
         return area
-    return [x for x in lines if SP.scan(x)[3]]
+    addresses = [x for x in lines if re.match(r"^\s*(?:адрес(?: работы)?|место работы)\s*[:—-]", x, re.I)]
+    return addresses or [x for x in lines if SP.scan(x)[3]]
+
+
+def restore_city(place, original):
+    """Keep the original city only when the same unique address lost its prefix."""
+    if not place or not original or ";" in place or len(location_lines(original))>1:
+        return place
+    if _location([place])[0]:
+        return place
+    target = GEO.clean(place)
+    if not re.search(r"\d", target) or not re.search(r"[а-я]{3}", target):
+        return place
+    matches = set()
+    for line in original.splitlines():
+        raw = GEO.clean(line)
+        if not raw.endswith(target):
+            continue
+        prefix = re.sub(r"^(?:г\.?|город)\s+", "",raw[:-len(target)].strip(" ,·"))
+        city = MOSCOW if prefix in ("москва","мск") else CITY_BY_NORM.get(prefix)
+        if city:
+            matches.add(city)
+    return next(iter(matches))+", "+place if len(matches)==1 else place
 
 
 def shift_hours(text):
@@ -589,7 +617,7 @@ def structured_offers(text):
             if not line.strip():
                 if area: break
                 continue
-            if line.lstrip().startswith("📍") or (not area and (SP.PREFIX.match(line.strip()) or METRO_RE.match(line.strip()) or MOSCOW_RE.match(line.strip()) or find_cities(line.strip()) and re.match(r"^(?:г\.\s*)?[А-ЯЁ]",line.strip()))):
+            if line.lstrip().startswith("📍") or re.match(r"^\s*(?:адрес(?: работы)?|место работы)\s*[:—-]",line,re.I) or (not area and (SP.PREFIX.match(line.strip()) or METRO_RE.match(line.strip()) or MOSCOW_RE.match(line.strip()) or find_cities(line.strip()) and re.match(r"^(?:г\.\s*)?[А-ЯЁ]",line.strip()))):
                 area.append(line)
                 continue
             if area: break
@@ -840,7 +868,7 @@ def from_gpt(g, prof_keys):
 
 FIELDS = ("prof", "profs", "city", "cities", "metro", "sal_min", "sal_max", "unit", "schedule", "noexp",
           "title", "bonus", "kind", "bonus_kind")
-NEW_COLS = {"title": "TEXT", "profs": "TEXT", "cities": "TEXT", "bonus": "INTEGER", "kind": "TEXT", "manual": "TEXT",
+NEW_COLS = {"geo_source":"TEXT", "geo_key":"TEXT", "title": "TEXT", "profs": "TEXT", "cities": "TEXT", "bonus": "INTEGER", "kind": "TEXT", "manual": "TEXT",
             "bonus_kind": "TEXT"}
 
 
@@ -855,7 +883,75 @@ def db_init(con):
     for c, typ in NEW_COLS.items():
         if c not in cols:
             con.execute(f"ALTER TABLE vac ADD COLUMN {c} {typ}")
+    con.execute("CREATE INDEX IF NOT EXISTS vac_geo_lookup ON vac(geo_key,geo_source)")
     con.commit()
+
+
+def resolve_address(con, text, fields, online=False):
+    """Only reuse specific single-site addresses. Never merge offers from multiple sites."""
+    lines = location_lines(text)
+    if len(lines)!=1:
+        return
+    key = GEO.memory_key(lines)
+    fields["geo_key"] = key
+    if fields.get("city"):
+        if fields["city"]==GEO.landmark(lines[0]):
+            fields["geo_source"]="landmark"
+        return
+    if key:
+        rows = con.execute("SELECT DISTINCT city FROM vac WHERE geo_key=? AND geo_source='manual' AND city IS NOT NULL", (key,)).fetchall()
+        if len(rows)>1:
+            return
+        if rows:
+            fields.update(city=rows[0][0], cities=[rows[0][0]], geo_source="memory")
+            return
+    if online:
+        city = GEO.lookup(lines[0], CITY_BY_NORM)
+        if city:
+            fields.update(city=city, cities=[city], geo_source="geocoder")
+
+
+def backfill_locations(con):
+    """One local pass. No API calls, messages, salary or payment changes."""
+    marker = "vac:geo:26:v1"
+    if con.execute("SELECT 1 FROM state WHERE key=?", (marker,)).fetchone():
+        return
+    rows = con.execute("""SELECT v.*,p.text FROM vac v JOIN posts p USING(message_id)
+                          WHERE COALESCE(v.kind,'vacancy')='vacancy'""").fetchall()
+    with con:
+        for r in rows:
+            try:
+                manual = json.loads(r["manual"] or "{}")
+            except ValueError:
+                continue
+            if isinstance(manual,dict) and manual.get("city"):
+                key = GEO.memory_key(location_lines(r["text"]))
+                con.execute("UPDATE vac SET geo_key=?,geo_source='manual' WHERE message_id=?", (key,r["message_id"]))
+        for r in rows:
+            if r["city"] or not r["text"] or r["asked"]==2:
+                continue
+            lines = location_lines(r["text"])
+            if len(lines)!=1:
+                continue
+            cities, metro, _ = _location(lines)
+            f = {"city":cities[0] if cities else None, "cities":cities}
+            resolve_address(con,r["text"],f)
+            if f["city"]:
+                con.execute("""UPDATE vac SET city=?,cities=?,metro=COALESCE(metro,?),geo_source=?,geo_key=?
+                               WHERE message_id=?""", (f["city"],_join(f["cities"],"|"),metro,
+                               f.get("geo_source"),f.get("geo_key"),r["message_id"]))
+        con.execute("INSERT INTO state(key,value) VALUES(?, '1')", (marker,))
+
+
+def confirmed_location(row):
+    return ("geo_source" in row.keys() and row["geo_source"] in ("geocoder","memory","manual","landmark")
+            and row["city"] and "text" in row.keys() and len(location_lines(row["text"]))==1)
+
+
+def apply_confirmed(row, view):
+    if confirmed_location(row) and (row["geo_source"]!="landmark" or not row_cities(view)):
+        view.update(city=row["city"], cities=row["cities"], metro=row["metro"], location_label=None)
+    return view
 
 
 def parse_post(text, tags, prof_keys, use_gpt=True):
@@ -901,11 +997,17 @@ def store(con, message_id, date, text, fields, by):
     old = get_vac(con, message_id)
     manual = json.loads(old["manual"]) if old and old["manual"] else {}
     f = dict(fields)
+    if "city" in manual:
+        f["geo_source"] = "manual"
+        f["geo_key"] = old["geo_key"]
+    elif old and old["geo_source"]=="geocoder" and old["hash"]==text_hash(text) and not f.get("city"):
+        f.update(city=old["city"],cities=row_cities(old),geo_source="geocoder",geo_key=old["geo_key"])
     f.update(manual)  # ручные правки (/mesto, /stavka) переживают правку поста и /reparse
     if "city" in manual:
         f["cities"] = [manual["city"]]
     eq = shift_equiv(f.get("sal_min"), f.get("sal_max"), f.get("unit"))
     vals = {
+        "geo_key": f.get("geo_key"), "geo_source": f.get("geo_source"),
         "date": date, "hash": text_hash(text), "prof": (f.get("profs") or [None])[0] if f.get("profs") else f.get("prof"),
         "profs": _join(f.get("profs") or [], " "), "city": (f.get("cities") or [None])[0] if f.get("cities") else f.get("city"),
         "cities": _join(f.get("cities") or [], "|"), "metro": f.get("metro"), "sal_min": f.get("sal_min"),
@@ -944,6 +1046,14 @@ def set_field(con, message_id, manual=False, **kw):
         con.execute("UPDATE vac SET shift_eq=? WHERE message_id=?",
                     (shift_equiv(r["sal_min"], r["sal_max"], r["unit"]), message_id))
         if manual:
+            if kw.get("city"):
+                post = con.execute("SELECT text FROM posts WHERE message_id=?", (message_id,)).fetchone()
+                key = GEO.memory_key(location_lines(post[0])) if post else None
+                con.execute("UPDATE vac SET geo_source='manual',geo_key=? WHERE message_id=?", (key,message_id))
+                if key:
+                    known = con.execute("SELECT DISTINCT city FROM vac WHERE geo_source='manual' AND geo_key=?", (key,)).fetchall()
+                    value = known[0][0] if len(known)==1 else None
+                    con.execute("UPDATE vac SET city=?,cities=?,geo_source='memory' WHERE geo_key=? AND (geo_source='memory' OR (geo_source IS NULL AND city IS NULL AND asked!=2))", (value,_join([value],"|") if value else None,key))
             m = json.loads(r["manual"]) if r["manual"] else {}
             m.update({k: v for k, v in kw.items() if k in ("city", "sal_min", "sal_max", "unit", "metro")})
             con.execute("UPDATE vac SET manual=?, parsed_by='manual' WHERE message_id=?",
@@ -1124,7 +1234,7 @@ def for_query(r, q):
         noexp,months=parse_experience(terms)
         if noexp is not None:
             v.update(noexp=noexp,min_exp_months=months)
-        return v
+        return apply_confirmed(r,v)
     roles = set(o["prof"] for o in offers)
     selected = [o for o in offers if o["prof"] == q.get("prof")]
     multi = len(roles) > 1 or len(offers) > 1 or len(row_profs(r)) > 1
@@ -1175,7 +1285,7 @@ def for_query(r, q):
             v["salary_conflict"]=o["salary_conflict"]
             v.update({k:o[k] for k in ("sal_min","sal_max","unit")})
             v["shift_eq"] = shift_equiv(v["sal_min"],v["sal_max"],v["unit"])
-        choices.append(v)
+        choices.append(apply_confirmed(r,v))
     def rank(v):
         d=compare(v,q)
         return (bool(d),any(x in ("не Москва","другое место","место не указано","город нужно уточнить") for x in d),

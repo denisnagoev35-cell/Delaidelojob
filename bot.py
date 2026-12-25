@@ -1030,8 +1030,13 @@ def analyze_post(con, message_id, notify=False, use_gpt=True, force=False):
     if not row["text"].strip():
         return None
     fields, by = PB.parse_post(row["text"], post_tags(row["text"]), PROF_TAGS, use_gpt=use_gpt)
+    prior = PB.get_vac(con, message_id)
+    if fields.get("prof") and not (prior and prior["geo_source"]=="manual"):
+        PB.resolve_address(con, row["text"], fields, online=use_gpt and notify)
     PB.store(con, message_id, row["date"], row["text"], fields, by)
     r = PB.get_vac(con, message_id)
+    if r:
+        fields.update(city=r["city"], cities=PB.row_cities(r), unit=r["unit"])
     if notify and fields.get("prof") and fields.get("prof") != "courier" and r and not r["asked"]:
         missing = [n for f, n in (("city", "место"), ("unit", "ставку")) if not fields.get(f)]
         if missing:
@@ -2048,6 +2053,7 @@ def main():
     PO.init(sys.modules[__name__])
     IV.init(sys.modules[__name__])
     IV.start_immediate(con)
+    PB.backfill_locations(con)
     RC.bootstrap(con)
     try:   # меню команд у кнопки «/» в Telegram
         cmds = [{"command": "start", "description": "Главное меню"}]

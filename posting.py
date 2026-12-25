@@ -744,6 +744,7 @@ def render(g, tags, conts, cut=0):
     for station in marked:
         place = re.sub(r"(^|;\s*)" + re.escape(station.strip()) + r"(?=,)",
                        lambda m: m[1] + "м. " + _cap(station.strip().lower()), place, flags=re.I)
+    place = PB.restore_city(place, g.get("_src", ""))
     place = _cut(short_place(re.sub(r"\bметро\s+", "м. ", place, flags=re.I)), 110)
     where = " · ".join(x for x in (_cap(venue) if venue and not venue.startswith("«") else venue, place) if x)
     if where:

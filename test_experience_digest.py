@@ -94,7 +94,10 @@ class Experience(unittest.TestCase):
         root = ElementTree.fromstring("<root>"+text+"</root>")
         self.assertEqual([a.attrib["href"] for a in root.findall("a")],["https://t.me/example/1"])
         self.assertIn("уточни",text)
-        self.assertIn("sb:exp_off",str(kb))
+        self.assertIn("Ещё одна вакансия для тебя",text)
+        self.assertIn("работодатель не указал",text)
+        self.assertIn("Твои настройки поиска сохранены",text)
+        self.assertEqual(kb,b.kb([[("🔕 Только точные совпадения","sb:exp_off")]]))
         self.assertIn("с уточнением опыта — 1",ma.describe(b,self.c,self.c.execute("SELECT * FROM subs").fetchone()))
         self.c.execute("UPDATE vac SET noexp=1 WHERE message_id=1")
         b.notify_subscribers(self.c,1)
@@ -160,9 +163,24 @@ class Experience(unittest.TestCase):
         self.summary()
         text = self.send.call_args.args[1]
         self.assertLessEqual(len(text.encode("utf-16-le")),7600)
+        self.assertIn("Ещё несколько вакансий для тебя",text)
+        self.assertIn("работодатели не указали",text)
         self.assertEqual(text.count("<a "),10)
         with patch("time.time",return_value=NOW+86400):
             self.summary()
         self.assertEqual(self.send.call_count,2)
         self.assertEqual(self.send.call_args.args[1].count("<a "),2)
         self.assertEqual(self.c.execute("SELECT count(*) FROM mail_delivery WHERE kind='vac'").fetchone()[0],12)
+
+    def test_exact_delivery_after_extra_optout(self):
+        self.post(20)
+        self.summary()
+        key = self.send.call_args.args[2]["inline_keyboard"][0][0]["callback_data"]
+        b.sub_callback(self.c,1,1,5,key)
+        self.assertIn("только точные совпадения",self.send.call_args.args[1])
+        self.assertEqual(json.loads(self.c.execute("SELECT query FROM subs").fetchone()[0]),self.q)
+        self.send.reset_mock()
+        self.post(21,noexp=1)
+        b.notify_subscribers(self.c,21)
+        self.send.assert_called_once()
+        self.assertIn("t.me/example/21",self.send.call_args.args[1])

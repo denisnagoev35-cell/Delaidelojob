@@ -227,8 +227,9 @@ def toggle_experience(bot, con, uid, mid, enabled):
             con.execute("DELETE FROM state WHERE key=?", (key,))
         else:
             con.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?, '1')", (key,))
-    text = "Сводка с уточнением опыта " + ("включена." if enabled else "выключена.")
-    button = ("🔕 Отключить эту сводку","sb:exp_off") if enabled else ("🔔 Вернуть сводку","sb:exp_on")
+    text = ("Снова буду присылать дополнительную сводку." if enabled else
+            "Теперь буду присылать только точные совпадения.")
+    button = ("🔕 Только точные совпадения","sb:exp_off") if enabled else ("🔔 Вернуть сводку","sb:exp_on")
     # Keep the original links accessible after opting out.
     return bot.send(uid,text+" Остальные настройки рассылки сохранены.",bot.kb([[button]]))
 
@@ -251,19 +252,26 @@ def experience_summary(bot, con, uid):
     if not start or q.get("exp") not in ("none","lt1","1to3","gt3"):
         return
     _, near = PB.match(con,q)
-    heading = ("🔎 <b>Вакансии с неясными требованиями к опыту</b>\n"
-               f"<i>{title(bot,q)}</i>\n\n"
-               "По остальным фильтрам всё подходит. Перед откликом уточни у работодателя, "
-               "какой опыт нужен.")
+    def heading(single):
+        name = "Ещё одна вакансия для тебя" if single else "Ещё несколько вакансий для тебя"
+        intro = ("Вакансия подходит под твой запрос, но работодатель не указал точные требования к опыту."
+                 if single else
+                 "Эти вакансии подходят под твой запрос, но работодатели не указали точные требования к опыту.")
+        return (f"🔎 <b>{name}</b>\n\n<i>{title(bot,q)}</i>\n\n{intro}\n\n"
+                "Возможно, твоего опыта достаточно — уточни при отклике.\n\n"
+                "<i>Твои настройки поиска сохранены. Вакансии с полным совпадением "
+                "я продолжу присылать отдельно.</i>")
+
     ids = []
-    text = heading
+    text = ""
+    header_size = max(len(heading(one).encode("utf-16-le")) for one in (True,False))
     for row, diffs in near:
         mid = row["message_id"]
         if (diffs != [PB.EXPERIENCE_UNKNOWN] or not start <= row["date"] <= now
                 or DL.seen(con,"vac",uid,mid)):
             continue
         item = bot.vac_line(row)
-        if len((text+"\n\n"+item).encode("utf-16-le")) > 7600:
+        if header_size + len((text+"\n\n"+item).encode("utf-16-le")) > 7600:
             break
         ids.append(mid)
         text += "\n\n"+item
@@ -277,9 +285,8 @@ def experience_summary(bot, con, uid):
     if not member:
         bot.pause_sub(con,sub)
         return
-    markup = bot.kb([[("⚙️ Изменить запрос","sb:edit")],
-                     [("🔕 Отключить эту сводку","sb:exp_off")],
-                     [("🔕 Выключить всю рассылку","sb:off")]])
+    text = heading(len(ids)==1) + text
+    markup = bot.kb([[("🔕 Только точные совпадения","sb:exp_off")]])
     # Acquire both reservations in one SQLite transaction, including across restart.
     stamps = [("exp_day",uid,day,now)] + [("vac",uid,i,now) for i in ids]
     with con:

@@ -31,8 +31,10 @@ import texts as T
 import ymconv as YM
 import membership as MB
 import retention as RT
+import weekly as WK
 import mail_audit as MA
 import delivery as DL
+import reposts as RP
 
 log = logging.getLogger("ddbot")
 
@@ -305,14 +307,19 @@ ALT_TAGS = {"hostess": ["#администратор", "#админ"], "kalyan":
 
 def fresh_vacancies(con, tag, limit=3, max_age_days=21, alt=()):
     since = int(time.time()) - max_age_days * 86400
-    rows = con.execute("SELECT message_id, text, tags, date FROM posts WHERE closed=0 AND date>=? "
-                       "ORDER BY date DESC LIMIT 200", (since,)).fetchall()
-    out = []
+    rows = con.execute("""SELECT p.message_id,p.text,p.tags,p.date,v.* FROM posts p
+                       LEFT JOIN vac v USING(message_id) WHERE p.closed=0 AND p.date>=?
+                       ORDER BY p.date DESC,p.message_id DESC""", (since,))
+    out, seen = [], set()
     for r in rows:
         if PB.offer_expired(r):
             continue
         tags = (r["tags"] or "").split()
         if tag.lower() in tags or any(a in tags for a in alt):
+            key = RP.key(r)
+            if key in seen:
+                continue
+            seen.add(key)
             out.append(r)
         if len(out) >= limit:
             break
@@ -864,12 +871,12 @@ def on_stats(con, msg):
                 "GROUP BY profession ORDER BY c DESC", since)
     lines += [f"• {T.PROFESSIONS.get(r['profession'], {}).get('name', r['profession'])}: {r['c']}"
               for r in by_prof] or ["—"]
-    posts = q("SELECT COUNT(*) FROM posts WHERE closed=0")[0][0]
-    if since:
-        period_posts = q("SELECT COUNT(*) FROM posts WHERE date>=?", since)[0][0]
-        lines += ["", f"Вакансий опубликовано: {period_posts} · в базе: {posts}"]
-    else:
-        lines += ["", f"Вакансий в базе бота: {posts}"]
+    history = list(RP.history(con,now+1))
+    new = sum(first>=since for first,_,_ in history)
+    published = q("""SELECT count(*) FROM vac v JOIN posts USING(message_id) WHERE v.date BETWEEN ? AND ?
+                     AND coalesce(v.kind,'vacancy')='vacancy'""",since,now)[0][0]
+    lines += ["",f"Новые вакансии — {new} · повторные публикации — {published-new}",
+              f"Вакансий в базе без повторов — {len(history)}"]
     lines += [YM.stats_line(con, since), RM.stats_line(con, since), IV.stats_line(con, since)]
     lines += ["", "/stats · /stats день · /stats неделя"]
     chunk = ""
@@ -1133,6 +1140,7 @@ ADMIN_HELP = (
     "/empsubs — подписки работодателей\n\n"
     "🤝 <b>Позови друзей</b> (тест)\n"
     "/priglas_help — команды приглашений: экран, анонс, демо, выплата, /ref\n\n"
+    "📊 /weekly — проверка данных за две недели\n"
     "📈 /retention — удержание · /retention неделя · /retention месяц\n"
     "📊 /stats — статистика · /stats день · /stats неделя · /stats все\n"
     "❓ /help — этот список"
@@ -1775,6 +1783,8 @@ def _route_vacancy(con, message_id, before):
         except Exception:
             log.exception("matching vacancy %s for subscriber %s",message_id,uid)
             continue
+        if not RP.replace_queued(con,"sub_queue",uid,r):
+            continue
         targets.append((sub,offer))
         con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)",(uid,message_id,int(time.time())))
     # All recipients' items are durable before the first network call.
@@ -2051,6 +2061,8 @@ def _answer(cq_id, text=None):
 def handle(con, upd):
     msg = upd.get("message") or {}
     text = msg.get("text") or ""
+    if text.startswith("/") and text.split(maxsplit=1)[0].split("@")[0].lower()=="/weekly":
+        return WK.send_report(sys.modules[__name__],con,msg)
     if text.startswith("/") and text.split(maxsplit=1)[0].split("@")[0].lower()=="/retention":
         return RT.send_report(sys.modules[__name__],con,msg,text)
     if SD.intercept(sys.modules[__name__],con,upd):

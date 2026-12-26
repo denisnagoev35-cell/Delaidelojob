@@ -15,6 +15,7 @@ import os
 import re
 import time
 
+import reposts as RP
 import station_places as SP
 import vacancy_geo as GEO
 
@@ -1247,17 +1248,6 @@ def compare(r, q):
     return diffs
 
 
-def dup_key(r):
-    title = _norm(r["title"] or "") if "title" in r.keys() else ""
-    if not title:  # первая содержательная строка поста
-        for line in re.sub(r"#\S+", "", r["text"] or "").splitlines():
-            line = re.split(r"[,|•·—–]", line)[0]
-            if clean_title(line):
-                title = _norm(line)
-                break
-    return (re.sub(r"[^а-яa-z0-9]", "", title), r["sal_min"], r["sal_max"], "|".join(row_cities(r)))
-
-
 def for_query(r, q):
     """Project the stored post onto the requested role, including already stored posts.
 
@@ -1352,18 +1342,6 @@ def for_query(r, q):
     return min(choices,key=rank)
 
 
-def search_dup_key(r):
-    """Conservative duplicate identity for search/mailing, not title+city+salary.
-
-    The full advertisement retains venue, street/metro, role, terms and contact.
-    Only repeated equivalent bodies are collapsed; punctuation/spacing/case aren't material.
-    """
-    body = " ".join(re.findall(r"[а-яa-z0-9]+|[%₽$€/@+]", _norm(r["text"] or "")))
-    if not body:
-        return ("id", r["message_id"])
-    return ("text", hashlib.sha256(body.encode("utf-8")).hexdigest())
-
-
 MONTHS = {"января":1,"февраля":2,"марта":3,"апреля":4,"мая":5,"июня":6,"июля":7,
           "августа":8,"сентября":9,"октября":10,"ноября":11,"декабря":12}
 SHIFT_DATE = re.compile(r"(?<!\d)(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\s+("+"|".join(MONTHS)+r")(?:\s+(20\d{2}))?\b",re.I)
@@ -1419,7 +1397,7 @@ def matching_unique(rows, q):
     for r in rows:
         if (r["kind"] or "vacancy") != "vacancy":
             continue
-        key = search_dup_key(r)
+        key = RP.key(r)
         if key in seen:
             continue
         seen.add(key)
@@ -1442,7 +1420,7 @@ def match(con, q, days=7):
     for r in rows:
         if q["prof"] not in row_profs(r) and not any(o["prof"]==q["prof"] for o in structured_offers(r["text"] or "")):
             continue
-        key = search_dup_key(r)
+        key = RP.key(r)
         if key in seen:
             continue  # повтор той же вакансии — оставляем самый свежий пост
         seen.add(key)

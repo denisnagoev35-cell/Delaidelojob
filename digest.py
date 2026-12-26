@@ -14,6 +14,7 @@
 """
 import html
 import re
+import reposts as RP
 import publication_rates as PR
 import json
 import os
@@ -89,14 +90,10 @@ def pick(con, days=DAYS, top=TOP):
         r = max(choices,key=lambda v:v["shift_eq"])
         r["shift_label"] = date
         profs = B.PB.row_profs(r)
-        key = B.PB.dup_key(r)
+        key = RP.key(row)
         if key in seen:
-            continue        # повтор той же вакансии — оставляем самый свежий пост
+            continue
         seen.add(key)
-        same = (profs[0], B.PB.place_str(r), r["sal_min"], r["sal_max"], r["unit"])
-        if same in seen:
-            continue        # другое заведение, но в списке строка выглядела бы повтором — берём свежую
-        seen.add(same)
         groups.setdefault(profs[0], []).append(r)
     for g in groups.values():
         g.sort(key=lambda r: -(r["shift_eq"] or 0))

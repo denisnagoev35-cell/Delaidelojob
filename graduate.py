@@ -3,6 +3,7 @@ import html
 import logging
 import time
 
+import reposts as RP
 import interview
 
 log = logging.getLogger("ddbot.graduate")
@@ -278,7 +279,9 @@ def enqueue(bot,con,post):
             try:
                 q=query(g)
                 r=bot.PB.for_query(post,q)
-                if not bot.PB.offer_expired(r) and not bot.PB.compare(r,q):
+                if (not bot.PB.offer_expired(r) and not bot.PB.compare(r,q)
+                        and not bot.DL.seen(con,"vac",g["uid"],post["message_id"])
+                        and RP.replace_queued(con,"grad_queue",g["pid"],post)):
                     con.execute("INSERT OR IGNORE INTO grad_queue VALUES(?,?)",(g["pid"],post["message_id"]))
             except Exception:
                 log.exception("Graduate vacancy matching failed")

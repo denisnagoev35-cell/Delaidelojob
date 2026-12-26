@@ -7,6 +7,7 @@ ZP_MODE: on — всем; test (по умолчанию) — живые цифр
 Админу: /zp — таблица по всем профессиям.
 """
 import os
+import reposts as RP
 import publication_rates as PR
 import re, time
 
@@ -60,10 +61,8 @@ def rows(con, prof, region=None, noexp=None, days=DAYS, level=None):
     """level: None — все; 'entry' — начальный уровень (помощник, стажёр, без опыта); 'senior' — без них."""
     since = 0 if days is None else int(time.time()) - days * 86400
     out, seen = [], set()
-    source = con.execute(
-            "SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
-            "WHERE v.date>=? AND COALESCE(v.kind, 'vacancy')='vacancy' "
-            "AND v.date<=? ORDER BY v.date DESC", (since,int(time.time())))
+    source = (dict(row,date=first) for first,row,_ in RP.history(con,int(time.time())+1)
+              if first>=since)
     for r in PR.fixed_rates(source,prof):
         cities = B.PB.row_cities(r)
         if region == "msk" and B.PB.MOSCOW not in cities: continue
@@ -71,7 +70,7 @@ def rows(con, prof, region=None, noexp=None, days=DAYS, level=None):
         if noexp and not r["noexp"]: continue
         if level == "entry" and not is_entry(r): continue
         if level == "senior" and is_entry(r): continue
-        key = B.PB.dup_key(r)
+        key = (r["message_id"],r["unit"],r["sal_min"],r["sal_max"])
         if key in seen: continue
         seen.add(key); out.append(r)
     return out

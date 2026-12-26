@@ -170,13 +170,14 @@ def detail(bot, con, chat, uid):
     for r,_ in exact:
         mid = r["message_id"]
         stamp = time.strftime("%d.%m %H:%M",time.gmtime(r["date"]+10800))
-        delivery = con.execute("""SELECT status,ts FROM mail_delivery WHERE kind='vac'
-            AND user_id=? AND item_id=?""",(uid,mid)).fetchone()
+        delivery = DL.previous(con,uid,mid)
         queued = con.execute("SELECT 1 FROM sub_queue WHERE user_id=? AND message_id=?",(uid,mid)).fetchone()
         status = "до запроса" if r["date"] < start else "с момента запроса"
         if delivery:
             status += " · " + {"sent":"отправлена","uncertain":"исход неизвестен",
                                  "sending":"отправка начата"}.get(delivery["status"],"статус неизвестен")
+            if delivery["item_id"] != mid:
+                status += f" · повтор №{delivery['item_id']}"
             if delivery["ts"] < start:
                 status += " по прежнему запросу"
         elif queued:
@@ -190,10 +191,11 @@ def detail(bot, con, chat, uid):
         for r,d in unknown:
             mid = r["message_id"]
             reason = "только опыт" if len(d)==1 else "есть и другие отличия"
-            delivery = con.execute("SELECT status FROM mail_delivery WHERE kind='vac' AND user_id=? AND item_id=?",
-                                   (uid,mid)).fetchone()
+            delivery = DL.previous(con,uid,mid)
             if delivery:
-                reason += " · " + ("отправлена" if delivery[0]=="sent" else "отправка не подтверждена")
+                reason += " · " + ("отправлена" if delivery["status"]=="sent" else "отправка не подтверждена")
+                if delivery["item_id"] != mid:
+                    reason += f" · повтор №{delivery['item_id']}"
             elif r["date"] < start:
                 reason += " · до запроса"
             lines.append(f'<a href="{bot.post_link(mid)}">№{mid}</a> · {reason}')
@@ -293,6 +295,8 @@ def experience_summary(bot, con, uid):
         if any(DL.seen(con,k,u,i) for k,u,i,_ in stamps):
             return
         con.executemany("INSERT INTO mail_delivery VALUES(?,?,?,'sending',?)",stamps)
+        for mid in ids:
+            DL.remember(con,uid,mid)
     try:
         bot.send(uid,text,markup)
     except bot.TgUncertain:

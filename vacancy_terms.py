@@ -1,0 +1,91 @@
+"""Conservative source-backed terms for a single opening."""
+import re
+
+RATE = r"(\d{2,6})\s*(?:₽|руб\.?|р\.?)\s*(?:/|за )\s*(час|ч|смену|месяц)"
+SEP = r"\s*[-–—:]\s*(?:(?:оплата|ставка) )?"
+NEW = r"(?:для кандидатов )?без опыта(?: работы)?"
+EXPERIENCED = r"(?:для кандидатов )?с опытом(?: работы)?( от (?:\d+|одного) (?:года|лет|месяцев))?"
+STAGE = r"(?:на (?:период|время) (?:обучения|стажировки)|после (?:успешного прохождения |успешной )?(?:аттестации|обучения|стажировки))"
+UNIT = {"ч":"час", "час":"час", "смену":"смену", "месяц":"мес"}
+
+
+def tiers(lines):
+    found = []
+    for line in lines:
+        pair = re.fullmatch(NEW + SEP + RATE + " (" + STAGE + r")[,;] (" + STAGE + ")" + SEP + RATE, line, re.I)
+        if pair:
+            a,u,first,second,b,v = pair.groups()
+            found.extend([(a,u,"без опыта, "+first), (b,v,second)])
+            continue
+        m = re.fullmatch("(" + NEW + "|" + EXPERIENCED + "|" + STAGE + ")" + SEP + RATE, line, re.I)
+        if m:
+            label,_,a,u = m.groups()
+            label = re.sub(r"^для кандидатов ", "", label.lower()).replace(" опыта работы", " опыта")
+            found.append((a,u,label))
+    return list(dict.fromkeys((int(a),UNIT[u.lower()],label) for a,u,label in found))
+
+
+def apply(g, lines):
+    if len(g["positions"]) != 1 or not isinstance(g["positions"][0], dict):
+        return
+    p = g["positions"][0]
+    g.pop("_tiers", None)
+    g.pop("_training", None)
+    rows = tiers(lines)
+    amounts = {a for a,_,_ in rows}
+    pay = str(p.get("pay") or "").strip()
+    if (2 <= len(amounts) <= len(rows) <= 4 and len({u for _,u,_ in rows}) == 1
+            and len({s for _,_,s in rows}) == len(rows)):
+        unit = rows[0][1]
+        suffix = {"час":r"час|ч", "смену":"смену", "мес":r"месяц|мес"}[unit]
+        part = rf"\d[\d ]*\s*₽?\s*(?:(?:/|за |в )\s*(?:{suffix}))?"
+        if not pay or (re.fullmatch(rf"{part}(?:\s*[-–—]\s*{part})?", pay, re.I)
+                       and set(map(int,re.findall(r"\d+",pay.replace(" ","")))) <= amounts):
+            p["pay"] = f"{min(amounts):,}–{max(amounts):,} ₽/{unit}".replace(",", " ")
+        g["_tiers"] = [f"{a:,} ₽/{u}".replace(",", " ") + " — " + s for a,u,s in rows]
+        originals = {s.casefold() for s in lines if tiers([s])}
+        originals.update(s.casefold() for s in g["_tiers"])
+        for obj,key in ((p,"details"), (g,"perks")):
+            if isinstance(obj.get(key),list):
+                obj[key] = [x for x in obj[key] if not isinstance(x,str) or
+                            x.strip(" .").casefold() not in originals]
+
+    medical = False
+    for line in lines:
+        if re.fullmatch(r"при отсутствии медицинской книжки компания компенсирует полную стоимость е[её] оформления, "
+                        r"включая прохождение медицинского осмотра и получение необходимых прививок", line, re.I):
+            g["_conditions"].append("✅ Если нет медкнижки, полностью компенсируют оформление, включая медосмотр и необходимые прививки.")
+            medical = True
+            break
+    perks = g.get("perks")
+    if not isinstance(perks,list):
+        return
+    training = []
+    retained = []
+    rest = []
+    for x in perks:
+        if not isinstance(x,str):
+            continue
+        if medical and re.fullmatch(r"(?:полная )?(?:оплата|компенсация) (?:оформления )?(?:медкнижки|медицинской книжки)",x, re.I):
+            continue
+        if (re.match(r"(?:полная |частичная )?компенсаци", x, re.I) and len(x)<=160
+                and x.strip(" .").casefold() in {line.casefold() for line in lines}
+                and not re.search(r"@|https?:|\d{7}",x)):
+            note = "✅ " + x.strip(" .")
+            if note not in g["_conditions"]:
+                g["_conditions"].append(note)
+            continue
+        retained.append(x)
+        m = re.fullmatch(r"обучение (.{1,120})",x.strip(" ."),re.I)
+        if m and not re.search(r"\d|₽|…|\.\.\.|[;]",x):
+            item = re.sub(r"по технологическим картам", "по ТТК", m[1], flags=re.I)
+            item = re.sub(r"профессиональным кофейным оборудованием","кофейным оборудованием",item,flags=re.I)
+            if item.casefold() not in {s.casefold() for s in training}:
+                training.append(item)
+        else:
+            rest.append(x)
+    if len(training)<2:
+        g["perks"] = retained
+    else:
+        g["perks"] = rest
+        g["_training"] = "Обучение " + ", ".join(training)

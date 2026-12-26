@@ -225,11 +225,11 @@ GPT_SYSTEM = (
     '    "pay": "2 000 ₽ за смену + 10% + чай" — коротко, только деньги, или null,\n'
     '    "schedule": "2/2, 3/3 · 13:00–02:00, пт–сб до 04:00"; подмена / разовая смена — ДАТА первой: «1 декабря · 12:00–00:00»; или null,\n'
     '    "details": ["обязанности и условия этой должности: до 6 пунктов, каждый — одна конкретная мысль до 70 '
-    'знаков; средний доход — только если в тексте есть цифра; без ярлыков и общих фраз; график НЕ повторяй"],\n'
+    'знаков; каждую ставку с условием по опыту, обучению или аттестации укажи отдельно и точно; средний доход — только если в тексте есть цифра; без ярлыков и общих фраз; график НЕ повторяй"],\n'
     '    "requirements": ["ВСЕ требования к кандидату из текста, коротко: «18+», «опыт от года», '
     '«пунктуальность» — до 6 штук, до 40 знаков каждое; если опыт НЕ нужен или обучают — ПЕРВЫМ пунктом '
     '«опыт не обязателен» / «научим с нуля»"]}],\n'
-    ' "perks": ["до 4 общих плюсов, только те, что есть в тексте: такси, выплаты раз в 2 недели, скидки, обучение '
+    ' "perks": ["до 4 общих плюсов, сначала компенсации с ограничениями, обучение объедини в один короткий пункт без повторов. Только из текста: такси, выплаты раз в 2 недели, скидки, обучение '
     '— до 60 знаков"],\n'
     ' "highlight": ["1–2 самых цепляющих для соискателя плюса из текста, до 30 знаков каждый: «такси после '
     'закрытия», «рост до кальянного мастера», «бесплатное питание», «научим с нуля», «еженедельные выплаты», «оформление '
@@ -688,6 +688,13 @@ def pay_unit(pay, src):
     if not pay:
         return pay
     pay = re.sub(r"(?<![\d.,:/])(\d{1,3})(\d{3})(?!\d)", r"\1 \2", pay)   # 4500 → 4 500
+    span = re.fullmatch(r"(\d[\d ]*?)\s*₽\s*[-–—]\s*(\d[\d ]*?)\s*₽", pay)
+    if span:
+        a, b = span.groups()
+        unit = _source_period(a, src or "")
+        if unit and unit == _source_period(b, src or ""):
+            return f"{a}–{b} ₽ {unit}"
+        return pay
     m = MONEY_HEAD_RE.match(pay)
     if not m or re.search(r"₽\s*(?:за )?\d+\s*ч\b", pay) or UNIT_RE.search(pay) or re.match(r"\s*(?:ставк|оклад|фикс|гарант|мин)", pay[m.end():], re.I):
         return pay      # «5 000 ₽ ставка + чай» — «за смену» посреди фразы не вставляем
@@ -698,7 +705,7 @@ def pay_unit(pay, src):
 
 
 KEY_REQ_RE = re.compile(r"мед\w*\.?\s*книж|медкниж|опыт|\d+\s*\+|возраст|от\s+\d+\s*лет|документ|патент|самозанят", re.I)
-KEY_PERK_RE = re.compile(r"\bТК\b|официальн|оформлен|трудоустр|питани|такси|выплат|форм[ауы]\b|обучени", re.I)
+KEY_PERK_RE = re.compile(r"компенсац|\bТК\b|официальн|оформлен|трудоустр|питани|такси|выплат|форм[ауы]\b|обучени", re.I)
 
 
 def _key_first(v, rx):
@@ -796,6 +803,8 @@ def render(g, tags, conts, cut=0):
         lines.append(f"⭐ {e(' · '.join(hl))}")
     if above and visible and priority:
         lines.append(f"{SCH} {e(visible)}")
+    if g.get("_tiers"):
+        lines += ["", "💰 <b>Условия оплаты</b>"] + ["• " + e(x) for x in g["_tiers"]]
     # подробности — в свёрнутом блоке
     blocks = []
     schedules = {}
@@ -837,6 +846,8 @@ def render(g, tags, conts, cut=0):
             [x for blk in blocks for b in blk if isinstance(b, list) for x in b[1:]]
     perks = [x for x in _list(g.get("perks"), 6, 70)
              if not _same(x, hl) and not any(_dup(x, html.unescape(re.sub(r"<[^>]+>", "", y))) for y in shown)]
+    if g.get("_training"):
+        perks.append(g["_training"])
     for item in moved:
         if not any(_same(item, [other]) for other in perks + shown):
             perks.append(item)
@@ -858,6 +869,9 @@ def render(g, tags, conts, cut=0):
     order = [("b", x) for x in reversed(bul) if not num(blocks[x[0]][x[1]])] + [("r", x) for x in reqs] + \
             [("p", k) for k in sorted(reversed(range(len(perks))), key=lambda k: bool(KEY_PERK_RE.search(perks[k])))] + \
             [("b", x) for x in reversed(bul) if num(blocks[x[0]][x[1]])]
+    if g.get("_tiers"):
+        # Keep concrete duties ahead of secondary requirements in a tight caption.
+        order = sorted(order, key=lambda x: x[0] != "r" or bool(KEY_REQ_RE.search(blocks[x[1][0]][x[1][1]][x[1][2]])))
     dropped_p = set()
     for kind, x in order[:cut]:
         if kind == "b":
@@ -1949,6 +1963,9 @@ def _beginner_note(src):
     for line in _benefit_lines(src):
         if re.search(r"без опыта.{0,12}не (?:бер|рассматр|приним)|не (?:бер[её]м|рассматриваем|принимаем) без опыта", line, re.I):
             return ""
+        if re.fullmatch(r"опыт: любой опыт|рассматриваются кандидаты как с опытом работы, так и без него", line, re.I):
+            explicit = True
+            continue
         if re.search(r"\bопыт\b(?! (?:работы )?не (?:обязателен|нужен|требуется|важен))"
                      r"(?:(?: работы)?$|.{0,45}\b(?:от \d|обязателен|не менее|не меньше|\d+ (?:лет|год|мес)))", line, re.I):
             return ""
@@ -2536,6 +2553,8 @@ def assemble(d, g):
                 and not re.search(r"\b(?:бармен|официант)\w*\b", base, re.I)):
             g["positions"][0]["title"] = "Бармен-официант"
         _review_fields(g, base)
+        import vacancy_terms
+        vacancy_terms.apply(g, list(_benefit_lines(base)))
         g = add_metro(g, base)
         d["no_place"] = not _s(g.get("place"))
     d.pop("local_summary", None)

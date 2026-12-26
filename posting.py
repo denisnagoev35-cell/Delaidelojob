@@ -1084,17 +1084,17 @@ def _cover_file(con, d):
     return None
 
 
-def _upload(chat, path, caption, markup):
+def _upload(chat, path, caption, markup, *, disable_notification=False):
     """sendPhoto файлом с диска (multipart), с подписью и кнопками."""
     with open(path, "rb") as f:
-        return _upload_bytes(chat, f.read(), caption, markup)
+        return _upload_bytes(chat, f.read(), caption, markup, disable_notification=disable_notification)
 
 
-def _upload_bytes(chat, data, caption, markup, tries=3):
+def _upload_bytes(chat, data, caption, markup, tries=3, *, disable_notification=False):
     """Загрузка фото; сеть иногда подвисает — до 3 попыток с паузой."""
     for i in range(tries):
         try:
-            return _upload_once(chat, data, caption, markup)
+            return _upload_once(chat, data, caption, markup, disable_notification=disable_notification)
         except B.TgUncertain:
             raise
         except B.TgError as e:
@@ -1105,10 +1105,12 @@ def _upload_bytes(chat, data, caption, markup, tries=3):
             time.sleep(2 * (i + 1))
 
 
-def _upload_once(chat, data, caption, markup):
+def _upload_once(chat, data, caption, markup, *, disable_notification=False):
     import uuid
     bd = "----ddpost" + uuid.uuid4().hex
     fields = {"chat_id": str(chat), "caption": caption, "parse_mode": "HTML"}
+    if disable_notification:
+        fields["disable_notification"] = "true"
     if markup:
         fields["reply_markup"] = json.dumps(markup, ensure_ascii=False)
     body = b"".join(f"--{bd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode()
@@ -1135,10 +1137,10 @@ def _upload_once(chat, data, caption, markup):
     return res["result"]
 
 
-def send_photo(con, chat, ref, caption, markup=None):
+def send_photo(con, chat, ref, caption, markup=None, *, disable_notification=False):
     """Фото по ссылке _cover_file(): встроенная обложка грузится с диска один раз, дальше — по file_id."""
     if not str(ref).startswith("cover:"):
-        return B.tg("sendPhoto", chat_id=chat, photo=ref, caption=caption, parse_mode="HTML", reply_markup=markup)
+        return B.tg("sendPhoto", chat_id=chat, photo=ref, caption=caption, parse_mode="HTML", reply_markup=markup, disable_notification=disable_notification)
     seed(con)
     r = con.execute("SELECT * FROM post_covers WHERE id=?", (int(ref[6:]),)).fetchone()
     if not r:
@@ -1146,13 +1148,13 @@ def send_photo(con, chat, ref, caption, markup=None):
     if r["file_id"]:
         try:
             return B.tg("sendPhoto", chat_id=chat, photo=r["file_id"], caption=caption, parse_mode="HTML",
-                        reply_markup=markup)
+                        reply_markup=markup, disable_notification=disable_notification)
         except B.TgUncertain:
             raise
         except B.TgError:
             if not r["path"]:
                 raise
-    m = _upload(chat, os.path.join(COVER_DIR, r["path"]), caption, markup)
+    m = _upload(chat, os.path.join(COVER_DIR, r["path"]), caption, markup, disable_notification=disable_notification)
     con.execute("UPDATE post_covers SET file_id=? WHERE id=?", (m["photo"][-1]["file_id"], r["id"]))
     con.commit()
     return m
@@ -1498,10 +1500,26 @@ def _original_rows(d, post_url=None):
     return rows
 
 
+def _fixed_sound(d):
+    return d.get("kind") == "index" or is_salary_index(d.get("text") or "")
+
+
+def _sound_rows(d, qid=0):
+    if _fixed_sound(d):
+        return []
+    label = "🔕 Без звука" if d.get("silent") else "🔔 Со звуком"
+    return [[(label, f"po:sound:{qid}:{int(not d.get('silent'))}")]]
+
+
+def _sound_params(d):
+    return {"disable_notification": True} if d.get("silent") and not _fixed_sound(d) else {}
+
+
 def _kb(con, d):
     if d.get("kind") == "button":
         rows = [*_original_rows(d),
                 [("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
+                *_sound_rows(d),
                 *_edit_rows(d),
                 [("🖼 Обложка", "po:original_cover")],
                 [("❌ Отмена", "po:cancel")]]
@@ -1509,6 +1527,7 @@ def _kb(con, d):
     back = [[(f"🕒 Вернуть на {time.strftime('%d.%m %H:%M', time.gmtime(d['requeue_at'] + MSK))}", "po:requeue")]] \
         if d.get("requeue_at") and d["requeue_at"] > time.time() else []
     return B.kb(back + [[("✅ Опубликовать", "po:pub"), ("🕒 Запланировать", "po:sched")],
+                 *_sound_rows(d),
                  [("🔁 Переписать ещё", "po:redo"), ("✏️ Исправить", "po:edit")],
                  [(("🖼 Обложки" if not d.get("cover") else f"🖼 Обложка: {_cover_label(con, d)}")[:60], "po:cover")],
                  [("❌ Отмена", "po:cancel")]])
@@ -1657,13 +1676,17 @@ def preview(con, uid, chat):
     if notes:   # отдельной строкой только предупреждения; сам пост — следующим сообщением
         B.send(chat, "\n".join(notes))
     fid = _cover_file(con, d)
+    message = None
     if fid and plain_len(text) <= CAPTION_MAX:
         try:
-            send_photo(con, chat, fid, text, _kb(con, d))
-            return
+            message = send_photo(con, chat, fid, text, _kb(con, d))
         except B.TgError as e:
             log.warning("posting preview photo: %s", e)
-    B.send(chat, text, _kb(con, d))
+    if message is None:
+        message = B.send(chat, text, _kb(con, d))
+    if isinstance(message, dict) and message.get("message_id"):
+        d["preview_mid"] = message["message_id"]
+        _set(con, uid, d)
 
 
 def start(con, msg, force=False):
@@ -1709,14 +1732,15 @@ def _start_rewrite(con, uid, chat, msg):
 
 
 def _send_original(chat, d, markup=None):
+    params = _sound_params(d) if chat == B.CHANNEL else {}
     if markup is None and (chat != B.CHANNEL or d.get("button")):
         rows = [[tuple(d["button"])]] if chat == B.CHANNEL else _original_rows(d)
         markup = B.kb(rows)
     if d.get("original_photo"):
         return B.tg("sendPhoto", chat_id=chat, photo=d["original_photo"], caption=d["original"],
-                    caption_entities=d["original_entities"], reply_markup=markup)
+                    caption_entities=d["original_entities"], reply_markup=markup, **params)
     return B.tg("sendMessage", chat_id=chat, text=d["original"],
-                entities=d["original_entities"], disable_web_page_preview=True, reply_markup=markup)
+                entities=d["original_entities"], disable_web_page_preview=True, reply_markup=markup, **params)
 
 
 def _publish_original(con, d):
@@ -2706,6 +2730,34 @@ def callback(con, uid, chat, mid, data):
         return
     parts = data.split(":")
     act = parts[1] if len(parts) > 1 else ""
+    if act == "sound":
+        if len(parts) != 4 or not parts[2].isdecimal() or parts[3] not in ("0", "1"):
+            return
+        qid, silent = int(parts[2]), parts[3] == "1"
+        if qid:
+            row = con.execute("SELECT * FROM post_queue WHERE id=? AND status='wait'", (qid,)).fetchone()
+            d = _queued_draft(row) if row else {}
+            if d:
+                d["text"] = row["text"]
+            if not d or _fixed_sound(d):
+                B.send(chat, "Пост недоступен. Проверь /ochered.")
+                return
+            d["silent"] = silent
+            changed = con.execute("UPDATE post_queue SET draft=? WHERE id=? AND status='wait' AND draft=?",
+                                  (json.dumps(d, ensure_ascii=False), qid, row["draft"]))
+            con.commit()
+            if not changed.rowcount:
+                B.send(chat, "Пост изменился. Проверь /ochered.")
+                return
+            _markup(chat, mid, _queue_kb(d, qid))
+        else:
+            d = _get(con, uid)
+            if d.get("preview_mid") != mid or d.get("wait") or _fixed_sound(d):
+                return
+            d["silent"] = silent
+            _set(con, uid, d)
+            _markup(chat, mid, _kb(con, d))
+        return
     if act == "be":
         _edit_button_action(con, uid, chat, mid, parts)
         return
@@ -2905,11 +2957,11 @@ def callback(con, uid, chat, mid, data):
         publish(con, uid, chat, mid, d)
 
 
-def _to_channel(con, text, fid):
+def _to_channel(con, text, fid, *, disable_notification=False):
     if fid:
-        return send_photo(con, B.CHANNEL, fid, text)
+        return send_photo(con, B.CHANNEL, fid, text, disable_notification=disable_notification)
     return B.tg("sendMessage", chat_id=B.CHANNEL, text=text, parse_mode="HTML",
-                disable_web_page_preview=True)
+                disable_web_page_preview=True, disable_notification=disable_notification)
 
 
 def _after(con, uid, m, note):
@@ -2953,7 +3005,7 @@ def publish(con, uid, chat, mid, d):
         if d.get("kind") == "button":
             m = _publish_original(con, d)
         else:
-            m = _to_channel(con, text, _cover_file(con, d))
+            m = _to_channel(con, text, _cover_file(con, d), **_sound_params(d))
     except B.TgUncertain:
         B.send(chat,"⚠️ Подтверждение публикации не получено. Проверь канал перед повторной отправкой — пост мог уже выйти.")
         return
@@ -3157,12 +3209,7 @@ def queue_list(con, chat):
     B.send(chat, "\n".join(lines), B.kb(btns))
 
 
-def queue_one(con, chat, qid):
-    r = con.execute("SELECT * FROM post_queue WHERE id=?", (qid,)).fetchone()
-    if not r or r["status"] != "wait":
-        B.send(chat, "Этот пост уже вышел или удалён.")
-        return
-    draft = _queued_draft(r)
+def _queue_kb(draft, qid):
     remove = ("🗑 Убрать из очереди", f"po:qdel:{qid}")
     rows = [[("🕒 Другое время", f"po:qtime:{qid}"), ("▶️ Сейчас", f"po:qnow:{qid}")], [remove],
             [("↩️ К очереди", "po:qlist")]]
@@ -3171,7 +3218,20 @@ def queue_one(con, chat, qid):
     else:
         rows.insert(0, [("✏️ Исправить текст", f"po:qedit:{qid}"), ("🖼 Обложка", f"po:qcov:{qid}")])
         rows[2].insert(0, ("🔁 Переписать ещё", f"po:qredo:{qid}"))
-    kbd = B.kb(rows)
+    if draft:
+        rows[0:0] = _sound_rows(draft, qid)
+    return B.kb(rows)
+
+
+def queue_one(con, chat, qid):
+    r = con.execute("SELECT * FROM post_queue WHERE id=?", (qid,)).fetchone()
+    if not r or r["status"] != "wait":
+        B.send(chat, "Этот пост уже вышел или удалён.")
+        return
+    draft = _queued_draft(r)
+    if draft:
+        draft["text"] = r["text"]
+    kbd = _queue_kb(draft, qid)
     head = f"🕒 <b>{fmt_at(r['at'])}</b>\n\n"
     if draft.get("kind") == "button":
         B.send(chat, head.rstrip(), kbd)
@@ -3294,11 +3354,12 @@ def _publish_q(con, r):
     # Правка могла завершиться после чтения очереди и до захвата публикации.
     r = con.execute("SELECT * FROM post_queue WHERE id=?", (r["id"],)).fetchone()
     draft = _queued_draft(r)
+    draft["text"] = r["text"]
     try:
         if draft.get("kind") == "button":
             m = _publish_original(con, draft)
         else:
-            m = _to_channel(con, r["text"], r["file_id"])
+            m = _to_channel(con, r["text"], r["file_id"], **_sound_params(draft))
     except B.TgError as e:
         uncertain=isinstance(e,B.TgUncertain)
         con.execute("UPDATE post_queue SET status=?, err=? WHERE id=?", ("uncertain" if uncertain else "error",str(e)[:300],r["id"]))

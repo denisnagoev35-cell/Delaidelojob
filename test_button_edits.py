@@ -101,8 +101,57 @@ class ButtonEdits(unittest.TestCase):
         self.assertNotIn(1, p._button_edits)
         self.assertEqual(p._get(self.db, 1)["original"], "Ок")
 
+    def test_sound_preview_and_new_post(self):
+        self.send.return_value = {"message_id": 45}
+        p._set(self.db, 1, {"text": "Бариста", "src": "Бариста"})
+        with patch.object(p, "checks", return_value=[]):
+            p.preview(self.db, 1, 1)
+        self.assertIn("🔔 Со звуком", str(self.send.call_args))
+        self.tap("po:sound:0:1", mid=40)
+        self.assertFalse(p._get(self.db, 1).get("silent"))
+        self.tap("po:sound:0:1")
+        self.assertIn("🔕 Без звука", str(self.tg.call_args))
+        self.tap("po:sound:0:0")
+        self.assertFalse(p._get(self.db, 1)["silent"])
+        self.tap("po:sound:0:1")
+        with patch.object(p, "guard", return_value=True):
+            self.tap("po:pub")
+        sent = [c for c in self.tg.call_args_list if c.args[0] == "sendMessage"]
+        self.assertTrue(sent[-1].kwargs["disable_notification"])
+        self.pick("bot")
+        self.assertFalse(p._get(self.db, 1).get("silent"))
+
+    def test_sound_queue_changes(self):
+        self.pick("bot")
+        self.tap("po:sound:0:1")
+        self.schedule()
+        row = self.row()
+        self.assertTrue(p._queued_draft(row)["silent"])
+        self.tap(f"po:sound:{row['id']}:0")
+        self.assertFalse(p._queued_draft(self.row())["silent"])
+        self.assertEqual(self.row()["at"], row["at"])
+        self.tg.reset_mock()
+        p._publish_q(self.db, row)
+        sent = [c for c in self.tg.call_args_list if c.args[0] == "sendMessage"]
+        self.assertFalse(sent[0].kwargs.get("disable_notification"))
+
+    def test_index_stays_audible(self):
+        for d in ({"kind": "index"}, {"text": "📊 Индексация зарплат"}):
+            self.assertFalse(p._sound_rows(d))
+            self.assertFalse(p._sound_params(dict(d, silent=True)))
+
+    def test_silent_cached_and_uploaded_photo(self):
+        p._to_channel(self.db, "Пост", "photo_id", disable_notification=True)
+        self.assertTrue(self.tg.call_args.kwargs["disable_notification"])
+        with patch.object(bot, "FastHTTPS") as http:
+            conn = http.return_value
+            conn.getresponse.return_value.read.return_value = b'{"ok":true,"result":{}}'
+            p._upload_bytes(bot.CHANNEL, b"photo", "Пост", None, disable_notification=True)
+            self.assertIn(b'name="disable_notification"\r\n\r\ntrue', conn.request.call_args.kwargs["body"])
+
     def test_scheduled_edits_and_stale_publish_snapshot(self):
         self.pick("bot_share")
+        self.tap("po:sound:0:1")
         self.schedule()
         before = self.row()
         self.tap(self.control("photo", True))
@@ -120,6 +169,7 @@ class ButtonEdits(unittest.TestCase):
         calls = [c for c in self.tg.call_args_list if c.args[0] == "sendPhoto"]
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].kwargs["caption"], "Новый текст")
+        self.assertTrue(calls[0].kwargs["disable_notification"])
 
     def test_stale_and_concurrent_changes(self):
         self.pick("bot")

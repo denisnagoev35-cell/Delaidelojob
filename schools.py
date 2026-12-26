@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import re
 import secrets
+import school_demo as demo
 import time
 
 SCHEMA = """
@@ -110,6 +111,8 @@ def remove_school(con,sid,expected):
         if summary(con,sid)!=tuple(expected):
             return False
         invalidate(con,"school_id",sid)
+        con.execute("UPDATE school_demo_links SET token=NULL WHERE school_id=?", (sid,))
+        demo.forget(sid)
         # New schools with the same spelling must get a fresh ID and empty statistics.
         con.execute("UPDATE school_links SET active=0,normalized=? WHERE id=?",
                     ("\x00archived:"+str(sid),sid))
@@ -203,7 +206,25 @@ def show(bot, con, uid, st, notice=""):
                     f"Опубликовали анкету — {profiles}\n\nДля каждого выпускника создай отдельную ссылку.")
             button("➕ Одноразовая ссылка","issue",sid)
             button("🎟 Приглашения","passes",sid,0)
+            button("👁 Демоверсия","demo",sid)
             button("🗑 Удалить школу","confirm_school",sid)
+    elif page=="demo":
+        sid=args[0]
+        school=con.execute("SELECT * FROM school_links WHERE id=? AND active=1",(sid,)).fetchone()
+        if not school:
+            st["stack"]=[["list",0]]
+            return show(bot,con,uid,st,"Школа недоступна.\n\n")
+        token=demo.link(con,sid)
+        text=f"👁 <b>Демоверсия</b> · {title(school)}\n\n"
+        if token:
+            url=f"https://t.me/{bot.BOT_USERNAME}?start=demo_{token}"
+            text+=f"Скопируй ссылку для представителей школы. Открывать можно многократно без подписки.\n\n<code>{url}</code>"
+            button("Отключить демоссылку","demo_off",sid,token)
+        else:
+            text+="Ссылки пока нет. Демо не расходует приглашения выпускников."
+            button("👁 Создать демоверсию","demo_on",sid)
+        text+="\n\n<b>За всё время, включая повторные переходы</b>\n"+demo.report(con,sid)
+        button("Обновить статистику","demo_refresh",sid)
     elif page=="passes":
         sid,offset=args
         items=con.execute("SELECT * FROM school_passes WHERE school_id=? AND id NOT IN (SELECT pass_id FROM removed_school_passes) ORDER BY id DESC LIMIT 7 OFFSET ?",
@@ -329,6 +350,13 @@ def callback(bot,con,cq):
         stack.pop()
     elif action=="root":
         st["stack"]=[["list",0]]
+    elif action in ("demo_on","demo_off","demo_refresh"):
+        if stack[-1]!=["demo",args[0]]:
+            return
+        if action=="demo_on":
+            demo.link(con,args[0],create=True)
+        elif action=="demo_off" and demo.link(con,args[0])==args[1]:
+            demo.revoke(con,args[0])
     elif action=="issue":
         pid=issue(con,args[0],st["nonce"])
         if not pid:

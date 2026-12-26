@@ -25,6 +25,7 @@ import remind as RM
 import zp as ZP
 import salary_compare as RC
 import schools as SC
+import school_demo as SD
 import graduate as GR
 import texts as T
 import ymconv as YM
@@ -236,6 +237,7 @@ def db_connect(path=None):
     IV.migrate_rewards(con)
     con.executescript(MB.SCHEMA)
     con.executescript(SC.SCHEMA)
+    con.executescript(SD.SCHEMA)
     con.executescript(GR.SCHEMA)
     # Keep channel-only events out of referral and reminder eligibility queries.
     con.execute("""CREATE TABLE IF NOT EXISTS channel_only_events(
@@ -651,6 +653,8 @@ def on_start(con, msg):
     uid = msg["from"]["id"]
     parts = (msg.get("text") or "").split(maxsplit=1)
     payload = parts[1] if len(parts) > 1 else ""
+    if payload.startswith("demo_"):
+        return SD.start(sys.modules[__name__],con,msg,payload)
     school = None
     if payload.startswith("sch_"):
         school = SC.claim(con, payload, uid)
@@ -878,6 +882,8 @@ def on_callback(con, cq):
     msg = cq.get("message") or {}
     chat_id = msg.get("chat", {}).get("id", uid)
     mid = msg.get("message_id")
+    if data.startswith("sd:"):
+        return SD.callback(sys.modules[__name__],con,cq)
     if data.startswith("gr:"):
         return GR.callback(sys.modules[__name__], con, cq)
     if data.startswith("sc:"):
@@ -1951,6 +1957,8 @@ def _answer(cq_id, text=None):
 
 
 def handle(con, upd):
+    if SD.intercept(sys.modules[__name__],con,upd):
+        return
     kind = next((k for k in upd if k != "update_id"), "?")
     if kind == "callback_query":
         log.info("update %s callback %s", upd.get("update_id"), upd["callback_query"].get("data"))
@@ -2070,6 +2078,7 @@ def main():
     while True:
         try:
             RC.expire()
+            SD.expire()
             # 25 с: запланированные посты выходят не позже чем через ~25 с после своей минуты
             updates = tg("getUpdates", offset=offset, timeout=25, allowed_updates=allowed)
         except TgError as e:

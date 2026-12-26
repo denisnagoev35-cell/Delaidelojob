@@ -31,6 +31,7 @@ import texts as T
 import ymconv as YM
 import membership as MB
 import retention as RT
+import weekly as WK
 import mail_audit as MA
 import delivery as DL
 
@@ -1133,6 +1134,7 @@ ADMIN_HELP = (
     "/empsubs — подписки работодателей\n\n"
     "🤝 <b>Позови друзей</b> (тест)\n"
     "/priglas_help — команды приглашений: экран, анонс, демо, выплата, /ref\n\n"
+    "📊 /weekly — проверка данных за две недели\n"
     "📈 /retention — удержание · /retention неделя · /retention месяц\n"
     "📊 /stats — статистика · /stats день · /stats неделя · /stats все\n"
     "❓ /help — этот список"
@@ -2051,6 +2053,8 @@ def _answer(cq_id, text=None):
 def handle(con, upd):
     msg = upd.get("message") or {}
     text = msg.get("text") or ""
+    if text.startswith("/") and text.split(maxsplit=1)[0].split("@")[0].lower()=="/weekly":
+        return WK.send_report(sys.modules[__name__],con,msg)
     if text.startswith("/") and text.split(maxsplit=1)[0].split("@")[0].lower()=="/retention":
         return RT.send_report(sys.modules[__name__],con,msg,text)
     if SD.intercept(sys.modules[__name__],con,upd):

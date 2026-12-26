@@ -249,6 +249,7 @@ def db_connect(path=None):
     con.execute("INSERT OR IGNORE INTO state(key,value) VALUES('channel_stats_since',?)",
                 (str(int(time.time())),))
     con.executescript(DL.SCHEMA)
+    con.executescript(WK.SCHEMA)
     MB.migrate(con)
     DL.recover(con)
     AN.recover_publications(con)
@@ -553,6 +554,8 @@ def home_kb(con, uid):
     if podbor_allowed(uid):
         rows.append([PODBOR_BTN])
     rows.append([("💰 Узнать свою зарплату", "salary:start")])
+    if WK.active(con,uid):
+        rows.append([("📊 Моя недельная сводка","wk:manage")])
     anketa = anketa_menu_btn(con, uid)
     if anketa:
         rows.append([anketa])
@@ -603,6 +606,7 @@ def final_kb(uid=None, con=None, prof=None):
     user = get_user(con, uid) if con is not None else None
     if user and user["profession"] == prof:
         top += RC.button(sys.modules[__name__], uid, prof, user["region"], user["exp"])
+        top += WK.offer(con,uid,prof,user["region"])
     anketa_btn = ("📝 Оставить анкету", "an:start") if uid is not None and AN.allowed(uid) \
         else ("📝 Оставить анкету", T.ANKETA_URL)
     invite = [[IV.menu_btn(uid, source="salary")]] if uid is not None and IV.enabled() and IV.allowed(uid) else []
@@ -895,6 +899,11 @@ def on_callback(con, cq):
     msg = cq.get("message") or {}
     chat_id = msg.get("chat", {}).get("id", uid)
     mid = msg.get("message_id")
+    if data.startswith("wk:"):
+        _answer(cq["id"])
+        if chat_id == uid and msg.get("chat",{}).get("type") == "private":
+            return WK.callback(sys.modules[__name__],con,uid,mid,data)
+        return
     if data.startswith("sd:"):
         return SD.callback(sys.modules[__name__],con,cq)
     if data.startswith("gr:"):
@@ -2206,6 +2215,10 @@ def main():
             subs_tick(con)
         except Exception:
             log.exception("subs_tick failed")
+        try:
+            WK.tick(sys.modules[__name__],con)
+        except Exception:
+            log.exception("weekly tick failed")
         try:
             GR.tick(sys.modules[__name__],con)
         except Exception:

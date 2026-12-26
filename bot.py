@@ -305,11 +305,13 @@ ALT_TAGS = {"hostess": ["#администратор", "#админ"], "kalyan":
 
 def fresh_vacancies(con, tag, limit=3, max_age_days=21, alt=()):
     since = int(time.time()) - max_age_days * 86400
-    rows = con.execute("SELECT message_id, text, tags FROM posts WHERE closed=0 AND date>=? "
+    rows = con.execute("SELECT message_id, text, tags, date FROM posts WHERE closed=0 AND date>=? "
                        "ORDER BY date DESC LIMIT 200", (since,)).fetchall()
     out = []
     for r in rows:
-        tags = r["tags"].split()
+        if PB.offer_expired(r):
+            continue
+        tags = (r["tags"] or "").split()
         if tag.lower() in tags or any(a in tags for a in alt):
             out.append(r)
         if len(out) >= limit:
@@ -1635,6 +1637,8 @@ def sub_kb():
 
 def sub_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
+    if data in ("sb:exp_off","sb:exp_on") and chat_id == uid:
+        return MA.toggle_experience(sys.modules[__name__],con,uid,mid,data=="sb:exp_on")
     if data.startswith(("sb:near:", "sb:filters:", "sb:unchanged:", "sb:stop:")):
         _, action, token = data.split(":",2)
         sub = con.execute("SELECT * FROM subs WHERE user_id=?", (uid,)).fetchone()
@@ -1680,7 +1684,8 @@ def sub_callback(con, uid, chat_id, mid, data):
             send(chat_id, "✅ <b>Персональная рассылка подключена!</b>\n\n"
                  "Как только появится подходящая вакансия, пришлю её сюда.\n\n"
                  f"<i>{html.escape(query_title(q))}</i>\n\n"
-                 "Не больше 3 отдельных сообщений в день, ночью не беспокою. "
+                 "До 3 отдельных вакансий в день. Остальные — в сводках. Ночью не беспокою. "
+                 + MA.experience_hint(con,uid,q) +
                  "Отписаться можно в один клик под любым сообщением рассылки.", sub_kb())
         else:
             instruction = ("Подпишись на канал, и я автоматически начну присылать подходящие тебе вакансии."
@@ -1988,6 +1993,9 @@ def subs_tick(con):
     slot = time.strftime("%Y-%m-%d ", now) + str(now.tm_hour)
     if now.tm_hour in DIGEST_HOURS:
         DL.run_slot(con,"vac",slot,"digest_slot","sub_queue","subs",send_digest)
+    if now.tm_hour == 20:
+        DL.run_slot(con,"exp_summary",slot,"exp_summary_slot","subs","subs",
+                    lambda db,uid: MA.experience_summary(sys.modules[__name__],db,uid))
     MA.tick(sys.modules[__name__], con, now.tm_hour)
     if now.tm_hour == 12:
         old = int(time.time()) - INACTIVE_DAYS * 86400

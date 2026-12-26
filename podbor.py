@@ -1181,6 +1181,9 @@ def describe(r, prof_names):
 
 # ---------- подбор ----------
 
+EXPERIENCE_UNKNOWN = "требования к опыту нужно уточнить"
+
+
 def compare(r, q):
     """Чем вакансия r не совпадает с запросом q (пустой список — подходит точно)."""
     diffs = []
@@ -1233,7 +1236,7 @@ def compare(r, q):
         elif months is not None and months > lower:
             diffs.append(f"нужен опыт от {months} мес.")
         elif r["noexp"] is None:
-            diffs.append("требования к опыту нужно уточнить")
+            diffs.append(EXPERIENCE_UNKNOWN)
     sch = q.get("schedule","any")
     options = r["schedule_options"] if "schedule_options" in r.keys() else ([r["schedule"]] if r["schedule"] else [])
     if sch in WANT_SCHEDULE:
@@ -1335,7 +1338,8 @@ def for_query(r, q):
                 v.update(noexp=o["noexp"],min_exp_months=o["min_exp_months"])
             if o["bonus_kind"]:
                 v["bonus"],v["bonus_kind"]=o["bonus"],o["bonus_kind"]
-        v.update(offer_text=o["offer_text"],shift_hours=o["shift_hours"])
+        v.update(offer_text=o["offer_text"],shift_hours=o["shift_hours"],
+                 shift_context=r["text"] if len(offers)==1 else o["title"]+" "+o["heading_pay"])
         if not ({"sal_min","sal_max","unit"} & manual.keys()):
             v["salary_conflict"]=o["salary_conflict"]
             v.update({k:o[k] for k in ("sal_min","sal_max","unit")})
@@ -1343,7 +1347,7 @@ def for_query(r, q):
         choices.append(apply_confirmed(r,v))
     def rank(v):
         d=compare(v,q)
-        return (bool(d),any(x in ("не Москва","другое место","место не указано","город нужно уточнить") for x in d),
+        return (offer_expired(v),bool(d),any(x in ("не Москва","другое место","место не указано","город нужно уточнить") for x in d),
                 len(d),-int(v.get("shift_eq") or 0))
     return min(choices,key=rank)
 
@@ -1365,25 +1369,48 @@ MONTHS = {"января":1,"февраля":2,"марта":3,"апреля":4,"�
 SHIFT_DATE = re.compile(r"(?<!\d)(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\s+("+"|".join(MONTHS)+r")(?:\s+(20\d{2}))?\b",re.I)
 
 
+ONE_OFF = re.compile(r"\b(?:разов\w*|одноразов\w*)\s+(?:смен|выход|работ)|\bподмен[ауы]\b", re.I)
+NUM_DATE = re.compile(r"(?<![\d.])(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\.(0?[1-9]|1[012])(?:\.(20\d\d|\d\d))?(?!\d)")
+MSK = datetime.timezone(datetime.timedelta(hours=3))
+
+
+def shift_dates(text, stamp):
+    """Calendar dates for explicitly marked one-off work, relative to publication in Moscow."""
+    if not ONE_OFF.search(text):
+        return set()
+    anchor = datetime.datetime.fromtimestamp(stamp, MSK).date()
+    dates = set()
+    for line in text.splitlines():
+        if not (ONE_OFF.search(line) or "⏰" in line or "⭐" in line or "📅" in line):
+            continue
+        line = re.sub(r"[—‑−]", "–", line)
+        # 10.00–12.00 and 10.00–12.30 are hours, not January/December.
+        line = re.sub(r"(?<![\d.])(?:[01]?\d|2[0-3])[.:]00\s*[-–]\s*(?:[01]?\d|2[0-3])[.:](?:00|30)(?!\d)", "", line)
+        for pattern in (SHIFT_DATE, NUM_DATE):
+            for m in pattern.finditer(line):
+                month = MONTHS[m[2].lower()] if pattern is SHIFT_DATE else int(m[2])
+                years = [2000+int(m[3])%100] if m[3] else range(anchor.year-1,anchor.year+2)
+                for d in re.findall(r"\d+",m[1]):
+                    options = []
+                    for y in years:
+                        try:
+                            options.append(datetime.date(y,month,int(d)))
+                        except ValueError:
+                            continue
+                    if options:
+                        dates.add(min(options,key=lambda x:abs((x-anchor).days)))
+    return dates
+
+
 def offer_expired(r, now=None):
     text = (r["offer_text"] if "offer_text" in r.keys() else r["text"]) or ""
-    if not re.search(r"разов\w*\s+(?:смен|выход|работ)|\bподмена\b",text,re.I):
+    if "shift_context" in r.keys():
+        text = r["shift_context"] + "\n" + text
+    if not ONE_OFF.search(text):
         return False
-    anchor=datetime.datetime.fromtimestamp(r["date"]+3*3600,datetime.timezone.utc).date()
-    today=datetime.datetime.fromtimestamp((time.time() if now is None else now)+3*3600,datetime.timezone.utc).date()
-    dates=[]
-    for line in text.splitlines():
-        if not (re.search(r"разов\w*\s+(?:смен|выход|работ)|\bподмена\b",line,re.I) or "⏰" in line):
-            continue
-        for m in SHIFT_DATE.finditer(line):
-            for day in re.findall(r"\d+",m.group(1)):
-                choices=[]
-                for year in ([int(m.group(3))] if m.group(3) else [anchor.year-1,anchor.year,anchor.year+1]):
-                    try: choices.append(datetime.date(year,MONTHS[m.group(2).lower()],int(day)))
-                    except ValueError: pass
-                if choices:
-                    dates.append(min(choices,key=lambda d:abs((d-anchor).days)))
-    return bool(dates and max(dates)<today)
+    dates = shift_dates(text, r["date"])
+    today = datetime.datetime.fromtimestamp(time.time() if now is None else now, MSK).date()
+    return bool(dates and max(dates) < today)
 
 
 def matching_unique(rows, q):

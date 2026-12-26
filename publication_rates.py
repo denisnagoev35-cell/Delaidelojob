@@ -4,35 +4,16 @@ import json
 import re
 import podbor as PB
 
-ONE_OFF = re.compile(r"\b(?:разов\w*|одноразов\w*)\s+(?:смен|выход|работ)|\bподмен[ауы]\b", re.I)
-NUM_DATE = re.compile(r"(?<![\d.])(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\.(0?[1-9]|1[012])(?:\.(20\d\d|\d\d))?(?!\d)")
-MSK = dt.timezone(dt.timedelta(hours=3))
+ONE_OFF = PB.ONE_OFF
+MSK = PB.MSK
 
 
 def shift_label(text, stamp, now):
     """Empty for regular work, None for past or unconfirmed one-offs."""
     if not ONE_OFF.search(text):
         return ""
-    anchor = dt.datetime.fromtimestamp(stamp, MSK).date()
     today = dt.datetime.fromtimestamp(now, MSK).date()
-    dates = set()
-    for line in text.splitlines():
-        if not (ONE_OFF.search(line) or "⏰" in line or "⭐" in line):
-            continue
-        line = line.replace("—", "–")
-        for pattern in (PB.SHIFT_DATE, NUM_DATE):
-            for m in pattern.finditer(line):
-                month = PB.MONTHS[m[2].lower()] if pattern is PB.SHIFT_DATE else int(m[2])
-                years = [2000+int(m[3])%100] if m[3] else range(anchor.year-1,anchor.year+2)
-                for d in re.findall(r"\d+",m[1]):
-                    options = []
-                    for y in years:
-                        try:
-                            options.append(dt.date(y,month,int(d)))
-                        except ValueError:
-                            continue
-                    if options:
-                        dates.add(min(options,key=lambda x:abs((x-anchor).days)))
+    dates = PB.shift_dates(text, stamp)
     future = sorted(d for d in dates if d >= today)
     return "разовая смена " + ", ".join(d.strftime("%d.%m") for d in future) if future else None
 

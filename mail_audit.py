@@ -48,6 +48,10 @@ def describe(bot, con, sub):
     stamp = lambda ts: time.strftime("%d.%m.%Y %H:%M",time.gmtime(ts+10800)) if ts else "—"
     lines = [label, f"{status} · {state}", f"Запрос с {stamp(start)} · отправлено вакансий {sent} · очередь {queue}",
              f"Открытые за 7 дней · точных {len(exact)} · похожих {len(near)}"]
+    batches = con.execute("SELECT data FROM events WHERE user_id=? AND type='sub_experience' AND ts>=?",
+                          (uid,start)).fetchall()
+    if batches:
+        lines.append(f"Отправлено в сводках с уточнением опыта — {sum(len(json.loads(x[0])) for x in batches)}")
     if last:
         lines.append("Последняя отправка по запросу · " + stamp(last))
     if exact and not sent:
@@ -180,12 +184,18 @@ def detail(bot, con, chat, uid):
         elif r["date"] >= start:
             status += " · нет записи об отправке и в очереди"
         lines.append(f'<a href="{bot.post_link(mid)}">№{mid}</a> · {stamp} · {status}')
-    unknown = [(r,d) for r,d in near if "требования к опыту нужно уточнить" in d]
+    unknown = [(r,d) for r,d in near if PB.EXPERIENCE_UNKNOWN in d]
     if unknown:
         lines += ["","<b>Опыт не удалось определить</b>"]
         for r,d in unknown:
             mid = r["message_id"]
             reason = "только опыт" if len(d)==1 else "есть и другие отличия"
+            delivery = con.execute("SELECT status FROM mail_delivery WHERE kind='vac' AND user_id=? AND item_id=?",
+                                   (uid,mid)).fetchone()
+            if delivery:
+                reason += " · " + ("отправлена" if delivery[0]=="sent" else "отправка не подтверждена")
+            elif r["date"] < start:
+                reason += " · до запроса"
             lines.append(f'<a href="{bot.post_link(mid)}">№{mid}</a> · {reason}')
     lines += ["","Условия сверены сейчас. На момент публикации они могли отличаться."]
     msg = ""
@@ -195,3 +205,107 @@ def detail(bot, con, chat, uid):
             msg = ""
         msg += line + "\n"
     bot.send(chat,msg.rstrip())
+
+
+def experience_enabled(con, uid):
+    return not con.execute("SELECT 1 FROM state WHERE key=?", (f"exp_off:{uid}",)).fetchone()
+
+
+def experience_hint(con, uid, q):
+    if q.get("exp") in ("none","lt1","1to3","gt3") and experience_enabled(con,uid):
+        return "Если нужно уточнить только опыт, пришлю такие вакансии отдельно в 20:00 МСК. "
+    return ""
+
+
+def toggle_experience(bot, con, uid, mid, enabled):
+    sub = con.execute("SELECT active FROM subs WHERE user_id=?", (uid,)).fetchone()
+    if not sub or not sub["active"]:
+        return bot.edit(uid,mid,"Рассылка выключена.",bot.kb([[bot.PODBOR_BTN]]))
+    key = f"exp_off:{uid}"
+    with con:
+        if enabled:
+            con.execute("DELETE FROM state WHERE key=?", (key,))
+        else:
+            con.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?, '1')", (key,))
+    text = "Сводка с уточнением опыта " + ("включена." if enabled else "выключена.")
+    button = ("🔕 Отключить эту сводку","sb:exp_off") if enabled else ("🔔 Вернуть сводку","sb:exp_on")
+    # Keep the original links accessible after opting out.
+    return bot.send(uid,text+" Остальные настройки рассылки сохранены.",bot.kb([[button]]))
+
+
+def experience_summary(bot, con, uid):
+    """One evening batch per user. Reserve vacancy IDs in the shared delivery ledger."""
+    now = int(time.time())
+    local = bot.msk_now()
+    if local.tm_hour != 20 or not bot.podbor_allowed(uid) or bot.pending_blocked(con,uid):
+        return
+    sub = con.execute("""SELECT * FROM subs WHERE user_id=? AND active=1
+                         AND paused_at IS NULL AND ping_at IS NULL""", (uid,)).fetchone()
+    if not sub or not experience_enabled(con,uid):
+        return
+    day = int(time.strftime("%Y%m%d",local))
+    if DL.seen(con,"exp_day",uid,day):
+        return
+    q = json.loads(sub["query"])
+    start = requested(con,sub)
+    if not start or q.get("exp") not in ("none","lt1","1to3","gt3"):
+        return
+    _, near = PB.match(con,q)
+    heading = ("🔎 <b>Вакансии с неясными требованиями к опыту</b>\n"
+               f"<i>{title(bot,q)}</i>\n\n"
+               "По остальным фильтрам всё подходит. Перед откликом уточни у работодателя, "
+               "какой опыт нужен.")
+    ids = []
+    text = heading
+    for row, diffs in near:
+        mid = row["message_id"]
+        if (diffs != [PB.EXPERIENCE_UNKNOWN] or not start <= row["date"] <= now
+                or DL.seen(con,"vac",uid,mid)):
+            continue
+        item = bot.vac_line(row)
+        if len((text+"\n\n"+item).encode("utf-16-le")) > 7600:
+            break
+        ids.append(mid)
+        text += "\n\n"+item
+        if len(ids) == 10:
+            break
+    if not ids:
+        return
+    member = bot.member(con,uid,0)
+    if member is None:
+        raise bot.TgError("membership unavailable")
+    if not member:
+        bot.pause_sub(con,sub)
+        return
+    markup = bot.kb([[("⚙️ Изменить запрос","sb:edit")],
+                     [("🔕 Отключить эту сводку","sb:exp_off")],
+                     [("🔕 Выключить всю рассылку","sb:off")]])
+    # Acquire both reservations in one SQLite transaction, including across restart.
+    stamps = [("exp_day",uid,day,now)] + [("vac",uid,i,now) for i in ids]
+    with con:
+        if any(DL.seen(con,k,u,i) for k,u,i,_ in stamps):
+            return
+        con.executemany("INSERT INTO mail_delivery VALUES(?,?,?,'sending',?)",stamps)
+    try:
+        bot.send(uid,text,markup)
+    except bot.TgUncertain:
+        status = "uncertain"
+    except bot.TgError as exc:
+        with con:
+            con.executemany("""DELETE FROM mail_delivery WHERE kind=? AND user_id=?
+                AND item_id=? AND status='sending'""",[s[:3] for s in stamps])
+        if isinstance(exc, bot.TgBlocked):
+            bot.set_pending_blocked(con,uid,True)
+            return
+        if DL.terminal(exc):
+            with con:
+                con.execute("UPDATE subs SET active=0 WHERE user_id=?", (uid,))
+            return
+        raise
+    else:
+        status = "sent"
+    with con:
+        DL.finish(con,"exp_day",uid,[day],status)
+        DL.finish(con,"vac",uid,ids,status)
+        if status=="sent":
+            con.execute("INSERT INTO events VALUES(?,?,?,?)",(now,uid,"sub_experience",json.dumps(ids)))

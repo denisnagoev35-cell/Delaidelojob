@@ -33,6 +33,13 @@ def _label(text):
     return re.sub(r"после (?:успешного прохождения |успешной )аттестации", "после аттестации", text)
 
 
+def _qualifiers(text):
+    """Match the audience and pay stage together, preserving any extra terms."""
+    text = " ".join(text.split())
+    parts = re.split(rf"\b({STAGE})\b", text, flags=re.I)
+    return frozenset(_label(part.strip(" ,")) for part in parts if part.strip(" ,"))
+
+
 def _without_echo(text, covered, medical):
     """Remove only complete restatements. Keep unknown qualifiers and other benefits."""
     pieces = re.split(r"([;,]\s+)", text)
@@ -47,7 +54,7 @@ def _without_echo(text, covered, medical):
         value = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", part)
         m = re.fullmatch(r"(?:(?:оплата|ставка)\s*:?\s*)?" + RATE +
                          r"(?:\s*[-–—:]?\s*(.*))?", value, re.I)
-        if m and (int(m[1]), UNIT[m[2].lower()], _label(m[3] or "")) in covered:
+        if m and (int(m[1]), UNIT[m[2].lower()], _qualifiers(m[3] or "")) in covered:
             continue
         if kept:
             kept.append(pieces[i-1])
@@ -91,8 +98,8 @@ def apply(g, lines):
         covered = set()
         if g.get("_tiers"):
             for amount, unit, label in rows:
-                for part in [""] + label.split(", "):
-                    covered.add((amount, unit, _label(part)))
+                for part in ["", label] + label.split(", "):
+                    covered.add((amount, unit, _qualifiers(part)))
         for obj, key in ((p, "details"), (g, "perks"), (g, "highlight")):
             if isinstance(obj.get(key), list):
                 obj[key] = [clean for item in obj[key] if isinstance(item, str)

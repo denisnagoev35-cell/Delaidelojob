@@ -71,3 +71,25 @@ class Terms(unittest.TestCase):
             g = dict(positions=[dict(title="Бариста")], perks=[item], _conditions=[])
             terms.apply(g,list(P._benefit_lines(SOURCE)))
             self.assertIn(item,g["perks"])
+
+    def test_training_and_audience_in_either_order(self):
+        P.init(bot)
+        for label in ("на период обучения для новичков", "для новичков на период обучения",
+                      "на период обучения для кандидатов без опыта работы"):
+            with self.subTest(label=label):
+                perks = [f"Оплата 300 ₽/час {label}; обучение профессии бариста с нуля"]
+                text = P.assemble(dict(src=SOURCE,tags=[]),
+                                  dict(positions=[dict(title="Бариста")],perks=perks))["text"]
+                self.assertEqual(text.count("300 ₽/час"),1)
+                self.assertIn("обучение профессии бариста с нуля",text.lower())
+                self.assertNotIn("✅ ;",text)
+
+    def test_extra_qualifiers_do_not_match(self):
+        import vacancy_terms as terms
+        for extra in ("на период обучения для новичков только ночью",
+                      "на период обучения для новичков + премия",
+                      "на период стажировки для новичков", "после аттестации для новичков"):
+            item = "Оплата 300 ₽/час " + extra
+            g = dict(positions=[dict(title="Бариста")], perks=[item], _conditions=[])
+            terms.apply(g,list(P._benefit_lines(SOURCE)))
+            self.assertIn(item,g["perks"])

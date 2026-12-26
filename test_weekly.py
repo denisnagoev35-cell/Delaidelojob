@@ -159,3 +159,37 @@ class Weekly(unittest.TestCase):
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0],2)
             self.assertEqual(self.db.execute("SELECT status FROM mail_delivery WHERE kind='weekly'").fetchone()[0],"uncertain")
+
+    def test_weekly_controls_reuse_original_message(self):
+        b.touch_user(self.db,1)
+        b.set_user(self.db,1,profession="cook",region="msk",exp="lt1")
+        for mod in (b.AN,b.IV,b.RM,b.ZP):
+            mod.init(b)
+        message={"chat":{"type":"private","id":1},"message_id":12,"text":"Разбор",
+                 "reply_markup":b.final_kb(1,self.db,"cook")}
+        def fake(method,**kw):
+            self.assertEqual(method,"editMessageText")
+            self.assertEqual((kw["chat_id"],kw["message_id"]),(1,12))
+            message.update(text=kw["text"],reply_markup=kw["reply_markup"])
+            return message
+        def tap(action):
+            buttons=[x.get("callback_data") for row in message["reply_markup"]["inline_keyboard"] for x in row]
+            self.assertIn(action,buttons)
+            b.on_callback(self.db,{"id":"a","from":{"id":1},"data":action,"message":message})
+        with patch.object(b,"tg",side_effect=fake), patch.object(b,"member",return_value=True), \
+                patch.object(b,"_answer"), patch.object(b,"send") as send:
+            self.assertIn("📈 Получать обзор за неделю",str(message))
+            tap("wk:ask:cook:msk")
+            tap("nav:full:cook")
+            self.assertFalse(w.active(self.db,1))
+            tap("wk:ask:cook:msk")
+            tap("wk:on:cook:msk")
+            tap("nav:full:cook")
+            tap("wk:manage:full")
+            tap("home:start")
+            tap("wk:manage")
+            tap("wk:off:cook:msk")
+            tap("home:start")
+            self.assertEqual(message["text"],b.welcome(self.db,1))
+            self.assertFalse(w.active(self.db,1))
+            send.assert_not_called()

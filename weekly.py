@@ -145,8 +145,8 @@ def offer(con,uid,prof,reg):
         return []
     sub = active(con,uid)
     if sub and (sub["profession"],sub["region"]) == (prof,reg):
-        return [[("📊 Моя недельная сводка","wk:manage")]]
-    return [[("📊 Получать обзор за неделю",f"wk:ask:{prof}:{reg}")]]
+        return [[("📈 Моя недельная сводка","wk:manage:full")]]
+    return [[("📈 Получать обзор за неделю",f"wk:ask:{prof}:{reg}")]]
 
 
 def snapshot(con,now):
@@ -161,7 +161,7 @@ def card(bot,data,prof,reg,preview=False):
     if count < 3:
         return None
     opened = details[reg,prof]
-    lines = [f"📊 <b>Обзор за неделю · {label(prof,reg)}</b>",
+    lines = [f"📈 <b>Обзор за неделю · {label(prof,reg)}</b>",
              f"{mid:%d.%m}–{stop-timedelta(days=1):%d.%m} · по публикациям канала","",
              f"Новых вакансий — <b>{count}</b>. Неделей ранее — {prev}."]
     entry = sum(row["noexp"]==1 and PB.parse_experience(
@@ -229,12 +229,12 @@ def callback(bot,con,uid,mid,data):
         return
     sub = active(con,uid)
     bot.touch_user(con,uid)
-    if data=="wk:manage":
+    if data in ("wk:manage","wk:manage:full"):
         if not sub:
-            return bot.send(uid,"Недельная сводка отключена.",bot.kb([bot.nav_row()]))
+            return bot.edit(uid,mid,"Недельная сводка отключена.",bot.kb([bot.nav_row()]))
         prof,reg = sub["profession"],sub["region"]
-        return bot.send(uid,f"📊 <b>Обзор за неделю · {label(prof,reg)}</b>\nПо понедельникам в 18:00 МСК, если появилось хотя бы три вакансии.",
-                        bot.kb([[("🔕 Отключить сводку",f"wk:off:{prof}:{reg}")],bot.nav_row()]))
+        return bot.edit(uid,mid,f"📈 <b>Обзор за неделю · {label(prof,reg)}</b>\nПо понедельникам в 18:00 МСК, если появилось хотя бы три вакансии.",
+                        bot.kb([[("🔕 Отключить сводку",f"wk:off:{prof}:{reg}")],bot.nav_row("nav:full:"+prof if data!="wk:manage" else None)]))
     parts=data.split(":")
     if len(parts)<4:
         return
@@ -248,12 +248,12 @@ def callback(bot,con,uid,mid,data):
         return show_jobs(bot,con,uid,prof,reg,int(args[0]),int(args[1]))
     if action=="ask":
         note = "\n\nЭта сводка заменит текущую — "+label(sub["profession"],sub["region"])+"." if sub else ""
-        return bot.send(uid,f"📊 <b>Обзор за неделю · {label(prof,reg)}</b>\n\n"
+        return bot.edit(uid,mid,f"📈 <b>Обзор за неделю · {label(prof,reg)}</b>\n\n"
                         "По понедельникам в 18:00 МСК пришлю число новых вакансий и ссылки на публикации. "
                         "Если ставок достаточно, покажу медиану и её изменение.\n\n"
                         "Если за неделю меньше трёх новых вакансий, пропущу выпуск. "
                         "Отключить можно одним нажатием. Персональная рассылка останется без изменений."+note,
-                        bot.kb([[("✅ Получать сводку","wk:on:"+key)],[("Не сейчас","wk:no:"+key)],bot.nav_row()]))
+                        bot.kb([[("✅ Получать сводку","wk:on:"+key)],bot.nav_row("nav:full:"+prof)]))
     if action=="no":
         return bot.edit(uid,mid,"Настройки оставил без изменений.",bot.kb([bot.nav_row()]))
     if action not in ("on","off"):
@@ -262,14 +262,14 @@ def callback(bot,con,uid,mid,data):
     if action=="off" and not same:
         return bot.edit(uid,mid,"Эта сводка уже отключена.",bot.kb([bot.nav_row()]))
     if action=="on" and same:
-        return bot.edit(uid,mid,"Этот обзор уже подключён.",bot.kb([[("🔕 Отключить сводку","wk:off:"+key)],bot.nav_row()]))
+        return bot.edit(uid,mid,"Этот обзор уже подключён.",bot.kb([[("🔕 Отключить сводку","wk:off:"+key)],bot.nav_row("nav:full:"+prof)]))
     ts=int(time.time())
     with con:
         con.execute("INSERT OR REPLACE INTO weekly_subs VALUES(?,?,?,?,?)",(uid,prof,reg,int(action=="on"),ts))
         con.execute("INSERT INTO events VALUES(?,?,?,?)",(ts,uid,"weekly_"+action,key))
     if action=="on":
         return bot.edit(uid,mid,f"✅ Недельная сводка подключена.\n{label(prof,reg)} · по понедельникам в 18:00 МСК.",
-                        bot.kb([[("🔕 Отключить сводку","wk:off:"+key)],bot.nav_row()]))
+                        bot.kb([[("🔕 Отключить сводку","wk:off:"+key)],bot.nav_row("nav:full:"+prof)]))
     return bot.edit(uid,mid,"🔕 Недельная сводка отключена. Остальные настройки сохранены.",bot.kb([bot.nav_row()]))
 
 

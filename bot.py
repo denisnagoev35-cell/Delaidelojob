@@ -559,7 +559,7 @@ def home_kb(con, uid):
         rows.append([PODBOR_BTN])
     rows.append([("💰 Узнать свою зарплату", "salary:start")])
     if WK.active(con,uid):
-        rows.append([("📊 Моя недельная сводка","wk:manage")])
+        rows.append([("📈 Моя недельная сводка","wk:manage")])
     anketa = anketa_menu_btn(con, uid)
     if anketa:
         rows.append([anketa])
@@ -1041,6 +1041,11 @@ def on_callback(con, cq):
         if len(parts) < 3 or parts[2] not in T.PROFESSIONS or parts[2] == "courier":
             return
         prof = parts[2]
+        if parts[1] == "full" and len(parts) == 3 and chat_id == uid:
+            if member(con, uid, 0) is True:
+                return edit(chat_id, mid, full_text(con, prof), final_kb(uid, con, prof))
+            return edit(chat_id, mid, T.NEED_SUB, kb([[("📢 Подписаться на канал", CHANNEL_INVITE)],
+                        [("🔓 Открыть полный разбор", "f:" + prof)], nav_row()]))
         if parts[1] == "region" and len(parts) == 3:
             RM.record_flow(con, uid, "salary_region", prof=prof)
             edit(chat_id, mid, T.ASK_REGION, salary_region_kb(prof))

@@ -28,6 +28,7 @@ MODE = os.environ.get("POST_MODE", "on").strip().lower()
 MODEL = os.environ.get("YANDEX_POST_MODEL", "").strip() or PB.YC_MODEL
 FOOTER = ("📝 Ищешь работу? Оставь анкету: t.me/delaijobchat\n"
           "💼 Разместить вакансию: t.me/delaidelojob?direct")
+VACANCY_LABELS = "📝 Оставить анкету · 💼 Разместить вакансию"
 TEXT_MAX, CAPTION_MAX = 4096, 1024
 MIN_LEN = 60     # короче — это не вакансия, а обычное сообщение боту
 
@@ -2383,6 +2384,12 @@ def _review_conditions(g, pos, src):
         notes.append("💳 Посменная оплата возможна по договорённости")
 
 
+def vacancy_footer():
+    bot = html.escape(B.BOT_USERNAME.lstrip("@"), quote=True)
+    return (f'📝 <a href="https://t.me/{bot}?start=anketa">Оставить анкету</a> · '
+            '💼 <a href="https://t.me/delaidelojob?direct">Разместить вакансию</a>')
+
+
 def assemble(d, g):
     """Сырой ответ нейросети (или None) + исходник → пост в d["text"]. Без сети и базы: так же пересобираются
     образцы (/obrazcy) при проверке правок."""
@@ -2431,6 +2438,10 @@ def assemble(d, g):
         if short:
             d["local_summary"] = True
         d["text"] = short or build(tidy(PB.CONTACT_RE.sub("", base)), d["tags"], d["contacts"])
+    # Keep the original caption budget, trimming and fallback choices.
+    old = html.escape(FOOTER)
+    if d["text"].endswith(old):
+        d["text"] = d["text"][:-len(old)] + vacancy_footer()
     return d
 
 
@@ -2645,6 +2656,9 @@ def keep_details(old, new):
     → (html, вернули ли блок). Пустые блоки и лишние пустые строки убираем."""
     new = re.sub(r"<blockquote[^>]*>\s*</blockquote>", "", new or "")
     new = re.sub(r"\n{3,}", "\n\n", "\n".join(l.rstrip() for l in new.split("\n"))).strip()
+    # A plain-text copy may lose Telegram text_link entities in both editors.
+    if new.endswith(VACANCY_LABELS) and (old or "").endswith(vacancy_footer()):
+        new = new[:-len(VACANCY_LABELS)] + vacancy_footer()
     old_b = BLOCK_RE.search(old or "")
     if not old_b or BLOCK_RE.search(new):
         return new, False

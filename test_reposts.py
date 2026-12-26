@@ -43,6 +43,32 @@ class Reposts(unittest.TestCase):
         b.PB.store(self.db,mid,ts,body,fields,"rules")
         return rp.stored(self.db,mid)
 
+    def test_vacancy_footer(self):
+        p = b.PO
+        src = "Ищем повара\nСтавка 5000 ₽ за смену\nГрафик 2/2\nм. Тульская\nОтклик @cafe_one"
+        with patch.object(p, "B", b), patch.object(b, "BOT_USERNAME", "example_bot"):
+            for g, error in [(None, False), (None, True), (dict(positions=[
+                    dict(title="Повар", pay="5000 ₽ за смену", schedule="2/2")]), False)]:
+                d = p.assemble(dict(src=src, tags=["#повар"], rewrite_error=error), g)
+                text = d["text"]
+                self.assertEqual(d["contacts"], ["@cafe_one"])
+                self.assertTrue(text.endswith("📩 <b>Отклик:</b> @cafe_one\n\n" + p.vacancy_footer()))
+                self.assertIn('href="https://t.me/example_bot?start=anketa"', text)
+                self.assertIn('href="https://t.me/delaidelojob?direct"', text)
+                self.assertNotIn("delaijobchat", text)
+                plain = src + "\n" + p.VACANCY_LABELS
+                edited, _ = p.keep_details(text, p.auto_format(plain))
+                self.assertTrue(edited.endswith(p.vacancy_footer()))
+                self.assertNotIn(p.VACANCY_LABELS, p.clean(plain))
+
+    def test_legacy_and_compact_footer_are_one_vacancy(self):
+        self.post(1, BODY + "\n" + b.PO.FOOTER, age=2*DAY)
+        self.post(2, BODY + "\n" + b.PO.VACANCY_LABELS)
+        self.assertEqual([x[2] for x in rp.history(self.db,NOW)], [2])
+        for rows in (b.DG.pick(self.db), b.ZP.rows(self.db, "cook"),
+                     b.fresh_vacancies(self.db, "#повар")):
+            self.assertEqual([x["message_id"] for x in rows], [2])
+
     def test_instant_and_new_user(self):
         self.post(1)
         b.notify_subscribers(self.db,1)

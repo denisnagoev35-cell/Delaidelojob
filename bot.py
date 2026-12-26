@@ -403,6 +403,8 @@ def pending_blocked(con, uid):
 def set_pending_blocked(con, uid, blocked):
     key = f"pending_blocked:{uid}"
     if blocked:
+        con.execute("UPDATE subs SET paused_at=coalesce(paused_at,?),ping_at=NULL "
+                    "WHERE user_id=? AND active=1", (int(time.time()),uid))
         con.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?, '1')", (key,))
     else:
         con.execute("DELETE FROM state WHERE key=?", (key,))
@@ -1113,7 +1115,7 @@ ADMIN_HELP = (
     "/reparse [дни] — переразобрать посты за 14 дней (или за указанные)\n\n"
     "🔔 <b>Подборка и рассылка</b>\n"
     "/podbor — подборка вакансий\n"
-    "/rass — подписки на новые вакансии и очередь\n"
+    "/rass — рассылка и очередь · /rass ID — детали запроса\n"
     "/testrass — показать себе рассылку, как её видит соискатель\n\n"
     "📰 <b>Дайджест</b>\n"
     "/digest — превью дайджеста (сам выходит по понедельникам в 15:00)\n"
@@ -1212,7 +1214,10 @@ def on_admin(con, msg, text):
         on_testrass(con, msg)
     elif cmd == "/rass":
         if chat == msg.get("from", {}).get("id"):
-            MA.report(sys.modules[__name__], con, chat)
+            if args and args[0].isdigit() and len(args[0]) <= 18:
+                MA.detail(sys.modules[__name__], con, chat, int(args[0]))
+            else:
+                MA.report(sys.modules[__name__], con, chat)
     elif cmd == "/vac" and args and args[0].isdigit():
         send(chat, vac_card(con, int(args[0])))
     elif cmd == "/mesto" and len(args) >= 2 and args[0].isdigit():
@@ -1780,7 +1785,7 @@ def _route_vacancy(con, message_id, before):
 
 def deliver(con, sub, r, force=False):
     """Сразу, если день и лимит не исчерпан; иначе — в очередь до сводки.
-    Рассылка — только подписчикам канала: отписался → пауза, вакансии копятся до возвращения."""
+    Рассылка — только подписчикам канала: отписался → пауза, копим вакансии за последние 7 дней."""
     uid = sub["user_id"]
     mid = r["message_id"]
     if DL.seen(con,"vac",uid,mid):
@@ -1788,6 +1793,8 @@ def deliver(con, sub, r, force=False):
     # Persist the item before attempting any network send.
     con.execute("INSERT OR IGNORE INTO sub_queue VALUES(?,?,?)",(uid,mid,int(time.time())))
     con.commit()
+    if not force and pending_blocked(con,uid):
+        return "paused"
     if not force and uid not in ADMIN_IDS:
         state = member(con, uid)
         if state is not True:
@@ -1823,7 +1830,9 @@ def deliver(con, sub, r, force=False):
     except TgError as e:
         DL.release(con,"vac",uid,ids)
         log.warning("deliver %s: %s", uid, e)
-        if DL.terminal(e):
+        if isinstance(e,TgBlocked):
+            set_pending_blocked(con,uid,True)
+        elif DL.terminal(e):
             con.execute("UPDATE subs SET active=0 WHERE user_id=?", (uid,))
             con.commit()
         return "error"
@@ -1837,7 +1846,7 @@ def deliver(con, sub, r, force=False):
 
 PAUSE_TEXT = ("⏸ <b>Рассылка вакансий на паузе</b>\n\n"
               "Она работает для подписчиков канала — а тебя там сейчас нет. "
-              "Вернись, и я пришлю всё, что вышло под твой запрос, пока тебя не было.")
+              "Когда вернёшься, я проверю накопившиеся вакансии за последние 7 дней и пришлю те, что ещё открыты и подходят тебе.")
 
 
 def pause_sub(con, sub):
@@ -1850,6 +1859,8 @@ def pause_sub(con, sub):
     try:
         send(uid, PAUSE_TEXT, kb([[("📢 Вернуться в канал", CHANNEL_INVITE)],
                                   [("🔕 Выключить", "sb:off")]]))
+    except TgBlocked:
+        set_pending_blocked(con,uid,True)
     except TgError as e:
         log.warning("pause %s: %s", uid, e)
 
@@ -1860,6 +1871,9 @@ def resume_sub(con, uid, confirm=False):
     sub = con.execute("SELECT active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
     if not sub or not sub["active"] or sub["paused_at"] is None:
         return 0
+    if con.execute("SELECT 1 FROM sub_queue WHERE user_id=?", (uid,)).fetchone():
+        if not QUIET_TO <= msk_now().tm_hour < QUIET_FROM:
+            return 0
     try:
         n = send_digest(con, uid, force=True)
     except TgBlocked:
@@ -1891,7 +1905,7 @@ def resume_sub(con, uid, confirm=False):
 
 def send_digest(con, uid, force=False):
     sub0 = con.execute("SELECT * FROM subs WHERE user_id=?", (uid,)).fetchone()
-    if not sub0 or not sub0["active"]:
+    if not sub0 or not sub0["active"] or (not force and pending_blocked(con,uid)):
         return 0
     if not force and uid not in ADMIN_IDS:
         state = member(con, uid)
@@ -1904,8 +1918,8 @@ def send_digest(con, uid, force=False):
             return resume_sub(con, uid)
     rows = con.execute(
         "SELECT v.*, p.text FROM sub_queue q JOIN vac v ON v.message_id=q.message_id "
-        "JOIN posts p ON p.message_id=q.message_id WHERE q.user_id=? AND p.closed=0 ORDER BY v.date DESC, v.message_id DESC",
-        (uid,)).fetchall()
+        "JOIN posts p ON p.message_id=q.message_id WHERE q.user_id=? AND p.closed=0 AND v.date>=? ORDER BY v.date DESC, v.message_id DESC",
+        (uid,int(time.time())-MA.WEEK)).fetchall()
     # Re-evaluate queued posts against the current query: filters could have changed
     # or the post could have been edited/closed since it entered the queue.
     q = json.loads(sub0["query"])
@@ -1929,8 +1943,11 @@ def send_digest(con, uid, force=False):
         return 0
     except TgError as e:
         DL.release(con,"vac",uid,ids)
-        if force and isinstance(e, TgBlocked):
-            raise
+        if isinstance(e, TgBlocked):
+            set_pending_blocked(con,uid,True)
+            if force:
+                raise
+            return 0
         if DL.terminal(e):
             con.execute("UPDATE subs SET active=0 WHERE user_id=?",(uid,))
             con.commit()
@@ -1976,8 +1993,13 @@ def subs_tick(con):
         old = int(time.time()) - INACTIVE_DAYS * 86400
         for r in con.execute("SELECT s.user_id, s.ping_at FROM subs s JOIN users u ON u.id=s.user_id "
                              "WHERE s.active=1 AND u.last_seen<?", (old,)).fetchall():
+            if pending_blocked(con,r["user_id"]):
+                continue
             if r["ping_at"] is None:
-                ping_inactive(con, r["user_id"])
+                try:
+                    ping_inactive(con, r["user_id"])
+                except TgBlocked:
+                    set_pending_blocked(con,r["user_id"],True)
             elif r["ping_at"] < time.time() - PING_WAIT_DAYS * 86400:
                 con.execute("UPDATE subs SET active=0 WHERE user_id=?", (r["user_id"],))
                 con.commit()

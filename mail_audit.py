@@ -50,6 +50,9 @@ def describe(bot, con, sub):
              f"Открытые за 7 дней · точных {len(exact)} · похожих {len(near)}"]
     if last:
         lines.append("Последняя отправка по запросу · " + stamp(last))
+    if exact and not sent:
+        earlier = sum(r["date"] < start for r,_ in exact)
+        lines.append(f"До запроса {earlier} · с момента запроса {len(exact)-earlier}")
     if not exact:
         reasons = Counter(d for _, diffs in near for d in diffs)
         lines.append("Частые отличия · " + ", ".join(f"{escape(d)} ({n})" for d,n in reasons.most_common(2))
@@ -64,7 +67,7 @@ def report(bot, con, chat):
     queue = con.execute("SELECT count(*) FROM sub_queue").fetchone()[0]
     msg = (f"🔔 <b>Рассылка · активны {len(active)} из {len(rows)}</b>\n"
            f"Из них на паузе {paused} · в очереди вакансий {queue}\n"
-           "Включая тестовые запросы. Время МСК. Показаны текущие совпадения.")
+           "Включая тестовые запросы. Время МСК. Показаны текущие совпадения.\nПодробно — /rass ID")
     for sub in rows:
         try:
             block = describe(bot, con, sub)
@@ -115,7 +118,9 @@ def check(bot, con, sub, now):
         DL.record_uncertain(con,"no_match",uid,ids)
     except bot.TgError as exc:
         DL.release(con,"no_match",uid,ids)
-        if DL.terminal(exc):
+        if isinstance(exc, bot.TgBlocked):
+            bot.set_pending_blocked(con,uid,True)
+        elif DL.terminal(exc):
             con.execute("UPDATE subs SET active=0 WHERE user_id=?",(uid,))
             con.commit()
         log.warning("search notice %s: %s",uid,exc)
@@ -133,6 +138,10 @@ def tick(bot, con, hour):
     if not bot.QUIET_TO <= hour < bot.QUIET_FROM or now < _next_check:
         return
     _next_check = now + 3600
+    # Retain queued items for the same rolling window as the selection.
+    with con:
+        con.execute("""DELETE FROM sub_queue WHERE message_id IN
+            (SELECT message_id FROM vac WHERE date<?)""",(now-WEEK,))
     rows = con.execute("""SELECT s.* FROM subs s JOIN users u ON u.id=s.user_id
         WHERE s.active=1 AND s.paused_at IS NULL AND s.created<=? AND u.last_seen>=?""",
         (now-WEEK,now-bot.INACTIVE_DAYS*86400)).fetchall()
@@ -141,3 +150,48 @@ def tick(bot, con, hour):
             check(bot,con,sub,now)
         except Exception:
             log.exception("search notice for %s",sub["user_id"])
+
+
+def detail(bot, con, chat, uid):
+    """Explain today's matches without assuming what the parser saw at publication."""
+    sub = con.execute("SELECT * FROM subs WHERE user_id=?", (uid,)).fetchone()
+    if not sub or not sub["active"]:
+        return bot.send(chat,"Активного запроса с таким ID нет.")
+    start = requested(con,sub)
+    q = json.loads(sub["query"])
+    exact, near = PB.match(con,q)
+    lines = [describe(bot,con,sub), "", "<b>Точные совпадения за 7 дней</b>"]
+    if not exact:
+        lines.append("Нет")
+    for r,_ in exact:
+        mid = r["message_id"]
+        stamp = time.strftime("%d.%m %H:%M",time.gmtime(r["date"]+10800))
+        delivery = con.execute("""SELECT status,ts FROM mail_delivery WHERE kind='vac'
+            AND user_id=? AND item_id=?""",(uid,mid)).fetchone()
+        queued = con.execute("SELECT 1 FROM sub_queue WHERE user_id=? AND message_id=?",(uid,mid)).fetchone()
+        status = "до запроса" if r["date"] < start else "с момента запроса"
+        if delivery:
+            status += " · " + {"sent":"отправлена","uncertain":"исход неизвестен",
+                                 "sending":"отправка начата"}.get(delivery["status"],"статус неизвестен")
+            if delivery["ts"] < start:
+                status += " по прежнему запросу"
+        elif queued:
+            status += " · в очереди"
+        elif r["date"] >= start:
+            status += " · нет записи об отправке и в очереди"
+        lines.append(f'<a href="{bot.post_link(mid)}">№{mid}</a> · {stamp} · {status}')
+    unknown = [(r,d) for r,d in near if "требования к опыту нужно уточнить" in d]
+    if unknown:
+        lines += ["","<b>Опыт не удалось определить</b>"]
+        for r,d in unknown:
+            mid = r["message_id"]
+            reason = "только опыт" if len(d)==1 else "есть и другие отличия"
+            lines.append(f'<a href="{bot.post_link(mid)}">№{mid}</a> · {reason}')
+    lines += ["","Условия сверены сейчас. На момент публикации они могли отличаться."]
+    msg = ""
+    for line in lines:
+        if len((msg+line).encode("utf-16-le")) > 7600:
+            bot.send(chat,msg.rstrip())
+            msg = ""
+        msg += line + "\n"
+    bot.send(chat,msg.rstrip())

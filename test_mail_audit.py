@@ -183,3 +183,80 @@ class MailAudit(unittest.TestCase):
             with patch.object(b.PB,"match",return_value=([],[None]*n)):
                 self.check()
             self.assertIn(f"Есть {n} {noun}.",self.send.call_args.args[1])
+
+    def test_explicit_and_unknown_experience(self):
+        for raw in ("Опыт: не требуется","Опыт работы — не обязателен","Можно без опыта"):
+            self.assertEqual(b.PB.parse_experience(raw),(1,0))
+        for raw in ("Не рассматриваем кандидатов без опыта","Кандидатов без опыта работы не рассматриваем",
+                    "Без опыта — не берем","Без опыта не рассматриваются"):
+            self.assertEqual(b.PB.parse_experience(raw),(0,None))
+        for raw in ("Обучение на месте","Опыт от года не обязателен","Опыт приветствуется","Официант, Москва"):
+            self.assertEqual(b.PB.parse_experience(raw),(None,None))
+        self.assertEqual(b.PB.parse_experience("Опыт: от 6 месяцев"),(0,6))
+
+    def test_block_during_delivery_and_recovery(self):
+        self.post(pay=5000)
+        self.send.side_effect = b.TgBlocked("bot was blocked by the user")
+        b.notify_subscribers(self.c,10)
+        self.assertTrue(b.pending_blocked(self.c,1))
+        self.assertEqual(self.c.execute("SELECT active FROM subs").fetchone()[0],1)
+        self.assertEqual(b.send_digest(self.c,1),0)
+        self.send.assert_called_once()
+        self.send.reset_mock(side_effect=True)
+        b.handle(self.c,{"my_chat_member":{"chat":{"type":"private","id":1},
+                                           "new_chat_member":{"status":"member"}}})
+        self.assertFalse(b.pending_blocked(self.c,1))
+        self.member.return_value = False
+        with patch.object(b,"_next_membership",0):
+            b.membership_tick(self.c)
+        self.send.assert_not_called()
+        self.member.return_value = True
+        with patch.object(b,"msk_now",return_value=time.gmtime(23*3600)),patch.object(b,"_next_membership",0):
+            b.membership_tick(self.c)
+        self.send.assert_not_called()
+        with patch.object(b,"_next_membership",0):
+            b.membership_tick(self.c)
+        self.assertTrue(b.DL.seen(self.c,"vac",1,10))
+        self.assertIsNone(self.c.execute("SELECT paused_at FROM subs").fetchone()[0])
+        b.notify_subscribers(self.c,10)
+        self.send.assert_called_once()
+
+    def test_digest_block_and_optout(self):
+        self.post(pay=5000)
+        self.c.execute("INSERT INTO sub_queue VALUES(1,10,1)")
+        self.send.side_effect = b.TgBlocked("bot was blocked by the user")
+        self.assertEqual(b.send_digest(self.c,1),0)
+        self.assertTrue(b.pending_blocked(self.c,1))
+        self.c.execute("UPDATE subs SET active=0")
+        b.set_pending_blocked(self.c,1,False)
+        b.complete_pending(self.c,1)
+        self.send.assert_called_once()
+        self.assertEqual(self.c.execute("SELECT active FROM subs").fetchone()[0],0)
+
+    def test_expiry(self):
+        self.post(pay=5000,age=ma.WEEK+60)
+        self.c.execute("INSERT INTO sub_queue VALUES(1,10,1)")
+        b.set_pending_blocked(self.c,1,True)
+        ma.tick(b,self.c,13)
+        self.assertFalse(self.c.execute("SELECT 1 FROM sub_queue").fetchone())
+        self.send.assert_not_called()
+
+    def test_detail_dates_and_status(self):
+        self.post(pay=5000)
+        self.c.execute("PRAGMA query_only=ON")
+        def detail():
+            b.on_admin(self.c,{"from":{"id":7},"chat":{"id":7}},"/rass 1")
+            msg = self.send.call_args.args[1]
+            ElementTree.fromstring("<root>"+msg+"</root>")
+            return msg
+        self.assertIn("с момента запроса · нет записи",detail())
+        self.c.execute("PRAGMA query_only=OFF")
+        b.event(self.c,1,"sub_on")
+        self.assertIn("до запроса",detail())
+        self.c.execute("INSERT INTO sub_queue VALUES(1,10,1)")
+        self.assertIn("в очереди",detail())
+        self.c.execute("INSERT INTO mail_delivery VALUES('vac',1,10,'uncertain',1)")
+        self.assertIn("исход неизвестен",detail())
+        self.c.execute("UPDATE vac SET noexp=NULL")
+        self.assertIn("только опыт",detail())
+        self.member.assert_not_called()

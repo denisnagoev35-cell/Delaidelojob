@@ -325,12 +325,17 @@ def parse_schedule(text):
 def parse_experience(text):
     """Only explicit acceptance/requirement; don't confuse routine training with no experience."""
     t = _norm(text)
-    if re.search(r"(?:не\s*(?:берем|рассматриваем|принимаем)\s+без опыта|без опыта\s+не\s*(?:берем|рассматриваем|принимаем))", t):
+    t = re.sub(r"\b(опыт(?: работы)?)\s*[:—–-]\s*", r"\1 ", t)
+    # Check explicit exclusions before the positive substring "без опыта".
+    denial = r"не\s*(?:берем|рассматриваем|принимаем|подходят|рассматриваются|принимаются)"
+    if re.search(rf"(?:{denial}\s+(?:(?:кандидатов|людей|соискателей)\s+)?без опыта\b|"
+                 rf"без опыта(?: работы)?[\s—–-]+{denial}\b)", t):
         return 0, None
     if re.search(r"без опыта|#безопыта|научим\s+с нуля|с нуля|опыт(?: работы)?\s+(?:любой|не обязател\w*|не требу\w*|не важен)|опыт не важен", t):
         return 1, 0
     # "опыт приветствуется/будет преимуществом" is not a mandatory requirement.
     required = re.sub(r"опыт(?: работы)?[^\n.;]{0,80}(?:приветствуется|желател\w*|будет (?:плюсом|преимуществом)|будет вашим преимуществом)", "", t)
+    required = re.sub(r"\bопыт(?: работы)? от (?:года|полугода|\d+ (?:лет|год\w*|месяц\w*)) не обязател\w*", "", required)
     months = None
     m = re.search(r"опыт[^\n.;]{0,65}?(?:от|не менее|минимум)\s*(\d+(?:[.,]\d+)?)\s*(месяц\w*|мес\b|год\w*|лет|г\b)", required)
     if m:

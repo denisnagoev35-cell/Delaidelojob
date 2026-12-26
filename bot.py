@@ -1435,6 +1435,12 @@ def pb_q_exp(chat_id, mid, prefix=""):
          kb([[(name, f"pb:e:{k}")] for k, name in T.EXPERIENCE.items()] + [nav_row("pb:b:w")]))
 
 
+def pb_back(st, default):
+    if st and st.get("route") and "_previous" in st and not st.get("done"):
+        return "pb:prev:" + st["route"]
+    return default
+
+
 def pb_q_salary(chat_id, mid, st=None):
     title = "4/5 · 💰 Сколько хочешь за смену (минимум)?"
     if st and st.get("origin"):
@@ -1442,7 +1448,7 @@ def pb_q_salary(chat_id, mid, st=None):
         title = f"🔎 <b>Подберём вакансии под тебя</b>\n{summary}\n\n💰 Сколько хочешь получать за смену минимум?"
     edit(chat_id, mid, title,
          kb([[(f"от {PB.money(v)} ₽" if v else "Не важно", f"pb:s:{v}") for v in PB_SALARY[i:i + 2]]
-             for i in range(0, len(PB_SALARY), 2)] + [nav_row("pb:b:e")]))
+             for i in range(0, len(PB_SALARY), 2)] + [nav_row(pb_back(st, "pb:b:e"))]))
 
 
 def pb_q_sched(chat_id, mid, st=None):
@@ -1459,7 +1465,7 @@ def pb_city_prompt(con, uid, chat_id, mid, st, error=False):
     if not error and st.get("origin"):
         text = ("📍 В каком городе Подмосковья ищешь работу?\n"
                 "Напиши название, например Химки.")
-    sent = edit(chat_id, mid, text, kb([nav_row("pb:b:w")]), strict=True)
+    sent = edit(chat_id, mid, text, kb([nav_row(pb_back(st, "pb:b:w"))]), strict=True)
     if chat_id == uid:
         st["city_mid"] = sent["message_id"] if isinstance(sent, dict) else mid
     pb_set(con, uid, st)
@@ -1494,8 +1500,12 @@ def pb_quick(con, uid, chat_id, mid, data):
     st = dict(prof=prof, exp=exp, origin=source, _previous=previous, route=secrets.token_hex(8))
     transition(con, uid, st, "start")
     event(con, uid, "pb_start", source)
+    if source == "rate":
+        saved = RC.last(con, uid)
+        if saved and (saved["prof"], saved["reg"], saved["exp"]) == (prof, reg, exp):
+            st["return_revision"] = saved["revision"]
     if reg == "mo":
-        st.update(step="city", wait="city")
+        st.update(step="city", wait="city", city_first=True)
         return pb_city_prompt(con, uid, chat_id, mid, st)
     st.update(step="s", place="msk")
     pb_set(con, uid, st)
@@ -1609,6 +1619,8 @@ def pb_after(con, uid, chat_id, mid, st, step):
     if st.get("done") or step == "g":
         st["done"] = True
         st.pop("_previous", None)
+        st.pop("return_revision", None)
+        st.pop("city_first", None)
         st.setdefault("place", "any")
         st.pop("step", None)
         st.pop("wait", None)
@@ -1620,11 +1632,40 @@ def pb_after(con, uid, chat_id, mid, st, step):
         pb_question(chat_id, mid, st, st["step"])
 
 
+def pb_quick_back(con, uid, chat_id, mid, st):
+    if chat_id != uid or "_previous" not in st or st.get("done"):
+        return
+    if st.get("step") == "s" and st.get("city_first"):
+        st.update(step="city", wait="city")
+        return pb_city_prompt(con, uid, chat_id, mid, st)
+    pb_set(con, uid, st["_previous"])
+    RM.record_flow(con, uid, "other")
+    if st.get("origin") == "rate":
+        rev = st.get("return_revision")
+        if rev and RC.allowed(sys.modules[__name__], uid):
+            return RC.callback(sys.modules[__name__], con, uid, chat_id, "rc:jobs:" + rev, mid)
+        return edit(chat_id, mid, welcome(con, uid), home_kb(con, uid))
+    prof = st["prof"]
+    if member(con, uid, 0) is True:
+        return edit(chat_id, mid, full_text(con, prof), final_kb(uid, con, prof))
+    return edit(chat_id, mid, T.NEED_SUB, kb([[("📢 Подписаться на канал", CHANNEL_INVITE)],
+                                             [("🔓 Открыть полный разбор", "f:" + prof)], nav_row()]))
+
+
 def pb_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
     st.pop("city_mid", None)
     st.pop("confirm", None)
     _, step, val = (data.split(":", 2) + ["", "", ""])[:3]
+    if step == "prev":
+        if st.get("route") == val:
+            return pb_quick_back(con, uid, chat_id, mid, st)
+        return
+    # Already sent salary/city prompts used the five-question flow's callbacks.
+    if "_previous" in st and st.get("origin") and step == "b" and (
+            (val == "e" and st.get("step") == "s") or
+            (val == "w" and st.get("step") == "city")):
+        return pb_quick_back(con, uid, chat_id, mid, st)
     if step == "quick":
         return pb_quick(con, uid, chat_id, mid, data)
     if step in ("c", "b"):  # изменить фильтр либо вернуться к предыдущему вопросу

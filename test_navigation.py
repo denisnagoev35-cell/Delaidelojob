@@ -297,3 +297,41 @@ class NavigationTests(unittest.TestCase):
             self.press(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"])
             self.assertEqual(b.sub_state(self.db,1,b.pb_get(self.db,1)),"same")
             self.assertEqual(b.pb_get(self.db,1)["place"],"Химки")
+
+    def test_quick_back_to_full_without_repeating_questions(self):
+        old = dict(prof="bar",exp="none",place="msk",salary=0,schedule="any",done=True)
+        b.pb_set(self.db,1,old)
+        with patch.object(b,"_answer"), patch.object(b,"podbor_allowed",return_value=True), \
+                patch.object(b,"member",return_value=True) as member, patch.object(b,"edit") as edit:
+            self.press("e:cook:msk:lt1")
+            def back():
+                self.press(edit.call_args.args[3]["inline_keyboard"][-1][0]["callback_data"])
+            self.press("pb:quick:full:cook:msk:lt1")
+            self.press("pb:s:4000")
+            back()
+            self.assertIn("минимум",edit.call_args.args[2])
+            back()
+            self.assertEqual(edit.call_args.args[2],b.full_text(self.db,"cook"))
+            self.assertEqual(b.pb_get(self.db,1),old)
+            self.press("pb:quick:full:cook:mo:lt1")
+            b.pb_city_text(self.db,{"chat":{"id":1},"from":{"id":1}},"Химки")
+            back()
+            self.assertEqual(b.pb_get(self.db,1)["wait"],"city")
+            back()
+            self.assertEqual(b.pb_get(self.db,1),old)
+            self.press("pb:quick:full:cook:msk:lt1")
+            member.return_value=False
+            self.press("pb:b:e")
+            self.assertEqual(edit.call_args.args[2],b.T.NEED_SUB)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE type='full'").fetchone()[0],0)
+
+    def test_quick_back_to_higher_rates(self):
+        with patch.object(b,"_answer"), patch.object(b,"podbor_allowed",return_value=True), \
+                patch.object(b.RC,"MODE","on"), patch.object(b,"member",return_value=True), \
+                patch.object(b,"edit") as edit, patch.object(b.RC,"higher",return_value="Ставки выше"):
+            b.RC.remember(self.db,1,dict(prof="cook",reg="msk",exp="lt1",rate=3000,
+                unit="shift",hours=12,shifts=15,tips=None,revision="a"*16))
+            self.press("pb:quick:rate:cook:msk:lt1")
+            self.press(edit.call_args.args[3]["inline_keyboard"][-1][0]["callback_data"])
+            self.assertEqual(edit.call_args.args[2],"Ставки выше")
+            self.assertEqual(b.pb_get(self.db,1),{})

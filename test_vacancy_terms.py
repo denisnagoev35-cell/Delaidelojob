@@ -93,3 +93,26 @@ class Terms(unittest.TestCase):
             g = dict(positions=[dict(title="Бариста")], perks=[item], _conditions=[])
             terms.apply(g,list(P._benefit_lines(SOURCE)))
             self.assertIn(item,g["perks"])
+
+    def test_all_preview_variants_together(self):
+        P.init(bot)
+        for label in ("450 ₽/час для опытных", "Для опытных — 450 ₽/час",
+                      "450 ₽/час для сотрудников с опытом", "Опытным специалистам: 450 ₽/час"):
+            with self.subTest(label=label):
+                perks = ["Оплата 300 ₽/час на период обучения для новичков",
+                         "400 ₽/час после аттестации", label + "; бесплатное питание"]
+                text = P.assemble(dict(src=SOURCE,tags=[]),
+                    dict(positions=[dict(title="Бариста")],perks=perks))["text"]
+                body = text.split("<blockquote")[1]
+                self.assertNotIn("₽",body)
+                self.assertIn("бесплатное питание",body.lower())
+                self.assertIn("450 ₽/час — с опытом работы от одного года",text)
+
+    def test_experience_rate_with_qualifications(self):
+        import vacancy_terms as terms
+        for item in ("450 ₽/час для опытных ночью", "450 ₽/час с опытом от 2 лет",
+                     "450 ₽/час для опытных + 10%", "450 ₽/смену для опытных",
+                     "Опытным — 500 ₽/час", "Доплата 450 ₽/час для опытных"):
+            g = dict(positions=[dict(title="Бариста")], perks=[item], _conditions=[])
+            terms.apply(g,list(P._benefit_lines(SOURCE)))
+            self.assertIn(item,g["perks"])

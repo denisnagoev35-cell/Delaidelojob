@@ -28,6 +28,8 @@ def tiers(lines):
 def _label(text):
     text = re.sub(r"^(?:для )?(?:кандидатов |сотрудников )?", "", text.casefold())
     text = re.sub(r"^новичк(?:ов|ам|и)$", "без опыта", text)
+    if re.fullmatch(r"опытн(?:ых|ым|ые)(?: (?:кандидат|сотрудник|специалист|работник)(?:ов|ам|и))?", text):
+        return "с опытом"
     text = text.replace("опытом работы", "опытом").replace("опыта работы", "опыта")
     text = re.sub(r"от (?:(?:одного|1) )?года$", "от года", text)
     return re.sub(r"после (?:успешного прохождения |успешной )аттестации", "после аттестации", text)
@@ -38,6 +40,19 @@ def _qualifiers(text):
     text = " ".join(text.split())
     parts = re.split(rf"\b({STAGE})\b", text, flags=re.I)
     return frozenset(_label(part.strip(" ,")) for part in parts if part.strip(" ,"))
+
+
+def _rate_echo(value, covered):
+    # Compare one whole clause against a single rate. Do not mix qualifiers
+    # across tiers, or drop extra amounts, premiums or shift conditions.
+    value = re.sub(r"^(?:оплата|ставка)\s*:?\s*", "", value, flags=re.I)
+    rates = list(re.finditer(r"(?<![\d.,])" + RATE + r"\b", value, re.I))
+    if len(rates) != 1:
+        return False
+    rate = rates[0]
+    parts = (value[:rate.start()], value[rate.end():])
+    qualifiers = frozenset().union(*(_qualifiers(x.strip(" –—-:")) for x in parts))
+    return (int(rate[1]), UNIT[rate[2].lower()], qualifiers) in covered
 
 
 def _without_echo(text, covered, medical):
@@ -52,9 +67,7 @@ def _without_echo(text, covered, medical):
                 r"(?:мед\.?\s*книжки|медицинской книжки)", part, re.I):
             continue
         value = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", part)
-        m = re.fullmatch(r"(?:(?:оплата|ставка)\s*:?\s*)?" + RATE +
-                         r"(?:\s*[-–—:]?\s*(.*))?", value, re.I)
-        if m and (int(m[1]), UNIT[m[2].lower()], _qualifiers(m[3] or "")) in covered:
+        if covered and _rate_echo(value, covered):
             continue
         if kept:
             kept.append(pieces[i-1])
@@ -99,7 +112,12 @@ def apply(g, lines):
         if g.get("_tiers"):
             for amount, unit, label in rows:
                 for part in ["", label] + label.split(", "):
-                    covered.add((amount, unit, _qualifiers(part)))
+                    qualifiers = _qualifiers(part)
+                    covered.add((amount, unit, qualifiers))
+                    # A general audience label is redundant when the visible
+                    # tier already specifies its minimum experience.
+                    if any(q.startswith("с опытом от ") for q in qualifiers):
+                        covered.add((amount, unit, frozenset({"с опытом"})))
         for obj, key in ((p, "details"), (g, "perks"), (g, "highlight")):
             if isinstance(obj.get(key), list):
                 obj[key] = [clean for item in obj[key] if isinstance(item, str)

@@ -30,6 +30,7 @@ import graduate as GR
 import texts as T
 import ymconv as YM
 import membership as MB
+import retention as RT
 import delivery as DL
 
 log = logging.getLogger("ddbot")
@@ -1127,6 +1128,7 @@ ADMIN_HELP = (
     "/empsubs — подписки работодателей\n\n"
     "🤝 <b>Позови друзей</b> (тест)\n"
     "/priglas_help — команды приглашений: экран, анонс, демо, выплата, /ref\n\n"
+    "📈 /retention — удержание · /retention неделя · /retention месяц\n"
     "📊 /stats — статистика · /stats день · /stats неделя · /stats все\n"
     "❓ /help — этот список"
 )
@@ -1970,6 +1972,10 @@ def _answer(cq_id, text=None):
 
 
 def handle(con, upd):
+    msg = upd.get("message") or {}
+    text = msg.get("text") or ""
+    if text.startswith("/") and text.split(maxsplit=1)[0].split("@")[0].lower()=="/retention":
+        return RT.send_report(sys.modules[__name__],con,msg,text)
     if SD.intercept(sys.modules[__name__],con,upd):
         return
     kind = next((k for k in upd if k != "update_id"), "?")

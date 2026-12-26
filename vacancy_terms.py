@@ -75,10 +75,55 @@ def _without_echo(text, covered, medical):
     return "".join(kept).strip()
 
 
+_SHIFT = r"\d{1,2}/\d{1,2}"
+_OPTIONS = rf"{_SHIFT}(?:(?:\s*[,;]\s*|\s+или\s+){_SHIFT})+"
+_CHOICE = r"на (?:выбор|ваше усмотрение|усмотрение сотрудника)"
+_FREE = re.compile(r"(?:возможность )?бесплатно пользоваться услугами (.+)", re.I)
+
+
+def _choice(role, lines):
+    # Only an explicit offer to the applicant, never an employer's discretion.
+    matches = set()
+    for line in lines:
+        match = re.fullmatch(rf"(?:график(?: работы)?\s*[:–—-]?\s*)?({_OPTIONS})"
+                             rf"\s*[,;–—-]?\s*{_CHOICE}", line, re.I)
+        if match:
+            matches.add(tuple(dict.fromkeys(re.findall(_SHIFT, match[1]))))
+    if len(matches) != 1:
+        return
+    options = matches.pop()
+    schedule = str(role.get("schedule") or "").strip()
+    if len(options) < 2:
+        return
+    if schedule and (not re.fullmatch(rf"(?:{_OPTIONS}|{_SHIFT})(?:\s*[,;–—-]?\s*{_CHOICE})?", schedule, re.I)
+                     or not set(re.findall(_SHIFT, schedule)).issubset(options)):
+        return
+    role["schedule"] = ", ".join(options[:-1]) + " или " + options[-1] + " — на выбор"
+
+
+def _polish(items):
+    result = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        if re.fullmatch(r"стабильн(?:ая (?:заработная плата|зарплата|зп)|ый доход)", item.strip(" .;!"), re.I):
+            continue
+        free = _FREE.fullmatch(item)
+        if free:
+            item = "Бесплатное пользование услугами " + free[1]
+        if item not in result:
+            result.append(item)
+    return result
+
+
 def apply(g, lines):
+    for obj, key in [(g, "perks"), (g, "highlight")] + [(r, "details") for r in g["positions"]]:
+        if isinstance(obj, dict) and isinstance(obj.get(key), list):
+            obj[key] = _polish(obj[key])
     if len(g["positions"]) != 1 or not isinstance(g["positions"][0], dict):
         return
     p = g["positions"][0]
+    _choice(p, lines)
     g.pop("_tiers", None)
     g.pop("_training", None)
     rows = tiers(lines)

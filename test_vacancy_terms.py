@@ -116,3 +116,34 @@ class Terms(unittest.TestCase):
             g = dict(positions=[dict(title="Бариста")], perks=[item], _conditions=[])
             terms.apply(g,list(P._benefit_lines(SOURCE)))
             self.assertIn(item,g["perks"])
+
+    def test_bereg(self):
+        P.init(bot)
+        src = """Ресторан «Берег» приглашает на работу официантов
+• Стабильная заработная плата - 3000 выход + % от банкетов + чай;
+• График работы - 2/2; 3/3; 5/2, на ваше усмотрение;
+• Возможность бесплатно пользоваться услугами Строгино Wake park
+• Корпоративное питание и форма
+Тел. +7 (985) 574-77-73"""
+        role = dict(title="Официант", schedule="2/2; 3/3; 5/2", pay="3000 ₽ за смену + % от банкетов + чай",
+                    details=["Стабильная заработная плата", "Возможность профессионального развития"])
+        perks = ["Бесплатно пользоваться услугами Строгино Wake park", "Корпоративное питание и форма"]
+        text = P.assemble(dict(src=src,tags=[]),dict(positions=[role],perks=perks))["text"]
+        self.assertIn("2/2, 3/3 или 5/2 — на выбор", text)
+        self.assertNotIn("Стабильная заработная плата",text)
+        self.assertIn("Бесплатное пользование услугами Строгино Wake park",text)
+        self.assertIn("корпоративное питание и форма",text.lower())
+        self.assertIn("3 000 ₽ за смену + % от банкетов + чай",text)
+        self.assertIn("Оставить анкету</a>\n💼",text)
+
+    def test_schedule_and_salary_guards(self):
+        import vacancy_terms as terms
+        for line, schedule in [("График 2/2, 5/2", "2/2, 5/2"),
+                               ("График 2/2, 5/2 на усмотрение работодателя", "2/2, 5/2"),
+                               ("График 2/2, 5/2 на выбор", "2/2, 5/2 с 10:00 до 22:00")]:
+            p = dict(schedule=schedule, details=["Стабильная зарплата от 90 000 ₽"])
+            g = dict(positions=[p], perks=["Стабильная зарплата", "Бесплатно пользоваться услугами клуба по будням"])
+            terms.apply(g,[line])
+            self.assertEqual(p["schedule"],schedule)
+            self.assertEqual(p["details"],["Стабильная зарплата от 90 000 ₽"])
+            self.assertEqual(g["perks"],["Бесплатное пользование услугами клуба по будням"])

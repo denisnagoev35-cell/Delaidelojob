@@ -1,4 +1,5 @@
 """Private, read-only analytics for recorded bot users. No Telegram lookups."""
+from channel_exits import channel_report
 from collections import Counter, defaultdict
 from html import escape
 import time
@@ -191,6 +192,7 @@ def report(con,excluded,labels,period="",now=None):
         group=[joined[u] for u,events in firstday.items()
                if (events<={"result","full"} if k=="only_salary" else k in events)]
         lines.append(f"{label} — {metric(group,7,now)}")
+    lines += [""] + channel_report(con, excluded, since, now)
     return [line.replace(" — —"," — нет данных") for line in lines]+["","Прочерк означает, что данных пока недостаточно. События до начала учёта не видны.",HELP]
 
 
@@ -202,8 +204,9 @@ def send_report(bot,con,msg,text):
     args=text.lower().split()[1:]
     lines=report(con,bot.ADMIN_IDS|bot.TESTER_IDS,bot.YM.DIRECT_LABELS," ".join(args))
     chunk=""
-    for line in lines:
-        if len((chunk+line+"\n").encode("utf-16-le"))>7800:
+    for i,line in enumerate(lines):
+        block = "\n".join(lines[i:]) if line.startswith("📢 <b>Выходы из канала") else line
+        if chunk and len((chunk+block+"\n").encode("utf-16-le"))>7800:
             bot.send(uid,chunk.rstrip())
             chunk=""
         chunk+=line+"\n"

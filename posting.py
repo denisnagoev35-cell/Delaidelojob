@@ -28,7 +28,7 @@ MODE = os.environ.get("POST_MODE", "on").strip().lower()
 MODEL = os.environ.get("YANDEX_POST_MODEL", "").strip() or PB.YC_MODEL
 FOOTER = ("📝 Ищешь работу? Оставь анкету: t.me/delaijobchat\n"
           "💼 Разместить вакансию: t.me/delaidelojob?direct")
-VACANCY_LABELS = "📝 Оставить анкету · 💼 Разместить вакансию"
+VACANCY_LABELS = "📝 Оставить анкету\n💼 Разместить вакансию"
 TEXT_MAX, CAPTION_MAX = 4096, 1024
 MIN_LEN = 60     # короче — это не вакансия, а обычное сообщение боту
 
@@ -2530,7 +2530,7 @@ def _review_conditions(g, pos, src):
 
 def vacancy_footer():
     bot = html.escape(B.BOT_USERNAME.lstrip("@"), quote=True)
-    return (f'📝 <a href="https://t.me/{bot}?start=anketa">Оставить анкету</a> · '
+    return (f'📝 <a href="https://t.me/{bot}?start=anketa">Оставить анкету</a>\n'
             '💼 <a href="https://t.me/delaidelojob?direct">Разместить вакансию</a>')
 
 
@@ -2803,8 +2803,12 @@ def keep_details(old, new):
     new = re.sub(r"<blockquote[^>]*>\s*</blockquote>", "", new or "")
     new = re.sub(r"\n{3,}", "\n\n", "\n".join(l.rstrip() for l in new.split("\n"))).strip()
     # A plain-text copy may lose Telegram text_link entities in both editors.
-    if new.endswith(VACANCY_LABELS) and (old or "").endswith(vacancy_footer()):
-        new = new[:-len(VACANCY_LABELS)] + vacancy_footer()
+    footer = vacancy_footer()
+    if (old or "").endswith((footer, footer.replace("\n", " · "))):
+        for labels in (VACANCY_LABELS, VACANCY_LABELS.replace("\n", " · ")):
+            if new.endswith(labels):
+                new = new[:-len(labels)] + footer
+                break
     old_b = BLOCK_RE.search(old or "")
     if not old_b or BLOCK_RE.search(new):
         return new, False

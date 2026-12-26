@@ -15,6 +15,7 @@ TOKEN = re.compile(r"@\w+|\d+(?:[.:,]\d+)+|\w+|[%₽$€/+]", re.U)
 @lru_cache(maxsize=4096)
 def normalized(text):
     text = unicodedata.normalize("NFKC",html.unescape(text)).casefold().replace("ё","е")
+    text = re.sub(r"(?m)^📝 оставить анкету[ \t]*\r?\n💼 разместить вакансию[ \t\r]*$", "", text)
     blocks = []
     for line in text.splitlines():
         line = re.sub(r"^[^\w@#+]+","",line)

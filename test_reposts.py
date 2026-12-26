@@ -55,6 +55,7 @@ class Reposts(unittest.TestCase):
                 self.assertTrue(text.endswith("📩 <b>Отклик:</b> @cafe_one\n\n" + p.vacancy_footer()))
                 self.assertIn('href="https://t.me/example_bot?start=anketa"', text)
                 self.assertIn('href="https://t.me/delaidelojob?direct"', text)
+                self.assertIn("Оставить анкету</a>\n💼 <a ", text)
                 self.assertNotIn("delaijobchat", text)
                 plain = src + "\n" + p.VACANCY_LABELS
                 edited, _ = p.keep_details(text, p.auto_format(plain))
@@ -62,6 +63,8 @@ class Reposts(unittest.TestCase):
                 self.assertNotIn(p.VACANCY_LABELS, p.clean(plain))
 
     def test_legacy_and_compact_footer_are_one_vacancy(self):
+        old = b.PO.VACANCY_LABELS.replace("\n", " · ")
+        self.assertEqual(rp.normalized(BODY + "\n" + old), rp.normalized(BODY + "\n" + b.PO.VACANCY_LABELS))
         self.post(1, BODY + "\n" + b.PO.FOOTER, age=2*DAY)
         self.post(2, BODY + "\n" + b.PO.VACANCY_LABELS)
         self.assertEqual([x[2] for x in rp.history(self.db,NOW)], [2])

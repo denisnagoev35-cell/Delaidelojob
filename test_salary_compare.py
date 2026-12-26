@@ -44,6 +44,37 @@ class RateTests(unittest.TestCase):
             self.assertEqual(edit.call_args.args[:3],(1,43,"FULL"))
             send.assert_not_called()
 
+    def test_delete_prompt_cancel_stale_and_confirm(self):
+        def tap(action):
+            b.on_callback(self.db, {"id":"q", "from":{"id":1}, "data":action,
+                                    "message":{"chat":{"id":1}, "message_id":21}})
+
+        def ask():
+            rev = rc.last(self.db,1)["revision"]
+            tap("rc:forget:" + rev)
+            self.assertEqual(rc.last(self.db,1)["revision"],rev)
+            self.assertFalse(rc.message(b,self.db,1,"3456"))
+            buttons = edit.call_args.args[3]["inline_keyboard"][0]
+            self.assertEqual([x["text"] for x in buttons],["Отмена","Да, удалить"])
+            return [x["callback_data"] for x in buttons]
+
+        rc.remember(self.db,1,dict(self.s,revision="a"*16))
+        with patch.object(b,"_answer"), patch.object(b,"member",return_value=True), patch.object(b,"edit") as edit:
+            cancel, confirm = ask()
+            tap(cancel)
+            self.assertIn("Изменить ставку",str(edit.call_args))
+            tap(confirm)
+            self.assertEqual(rc.last(self.db,1)["rate"],3000)
+            _, confirm = ask()
+            rc.remember(self.db,1,dict(self.s,revision="b"*16,rate=4000))
+            tap(confirm)
+            self.assertEqual(rc.last(self.db,1)["rate"],4000)
+            _, confirm = ask()
+            tap(confirm)
+            self.assertIsNone(rc.last(self.db,1))
+            self.assertIn(b.welcome(self.db,1),edit.call_args.args[2])
+            self.assertEqual(edit.call_args.args[3],b.home_kb(self.db,1))
+
     def test_jobs_navigation(self):
         def tap(data):
             b.on_callback(self.db, {"id":"q", "from":{"id":1}, "data":data,
@@ -81,6 +112,8 @@ class RateTests(unittest.TestCase):
             tap(back)
             self.assertIn("заменён", edit.call_args.args[2])
             tap("rc:forget:" + "b"*16)
+            tap(edit.call_args.args[3]["inline_keyboard"][0][1]["callback_data"])
+            self.assertIsNone(rc.last(self.db,1))
             tap(back)
             self.assertIn("удалён", edit.call_args.args[2])
 
@@ -583,6 +616,8 @@ class RateTests(unittest.TestCase):
             rc.resume(b,self.db,1)
             self.assertIn("5 100",send.call_args.args[1])
             rc.callback(b,self.db,1,1,"rc:forget:"+rc.last(self.db,1)["revision"])
+            self.assertIsNotNone(rc.last(self.db,1))
+            rc.callback(b,self.db,1,1,send.call_args.args[2]["inline_keyboard"][0][1]["callback_data"])
             self.assertIsNone(rc.last(self.db,1))
             self.assertNotIn(1,rc.sessions)
             self.assertEqual(self.db.execute("select count(*) from rate_answers").fetchone()[0],1)

@@ -618,15 +618,34 @@ def callback(bot, con, uid, chat, data, mid=None):
                 if mid and sessions.get(uid, {}).get("screen_id") == mid:
                     clear(uid)
         return
-    if len(parts) == 3 and parts[1] == "forget":
+    if len(parts) == 3 and parts[1] in ("forget", "delete"):
         saved = last(con, uid)
-        if saved and saved["revision"] == parts[2]:
-            with con:
-                con.execute("DELETE FROM state WHERE key=?", (f"rate:last:{uid}",))
+        if parts[1] == "forget" and saved and saved["revision"] == parts[2]:
+            pending = dict(step="confirm_delete", revision=parts[2], screen_id=mid,
+                           token=secrets.token_hex(8), until=time.monotonic() + TTL)
+            screen(bot, uid, pending,
+                   "🗑 <b>Удалить последний расчёт из профиля?</b>\n\n"
+                   "Восстановить его не получится. Анкета и подписки сохранятся.",
+                   bot.kb([[("Отмена", "rc:result:" + parts[2]),
+                            ("Да, удалить", "rc:delete:" + pending["token"])]]))
+            sessions[uid] = pending
+            return
+        if parts[1] == "delete":
+            pending = sessions.get(uid, {})
+            if (pending.get("step") != "confirm_delete" or pending.get("token") != parts[2]
+                    or pending.get("screen_id") != mid):
+                if not pending or pending.get("screen_id") != mid:
+                    show("Подтверждение устарело. Ничего не удалено.", bot.home_kb(con, uid))
+                return
             clear(uid)
-            show("Расчёт удалён из профиля.", bot.home_kb(con, uid))
-        else:
-            show("Этот расчёт уже удалён или заменён.", bot.home_kb(con, uid))
+            if saved and saved["revision"] == pending["revision"]:
+                with con:
+                    deleted = con.execute("DELETE FROM state WHERE key=? AND json_extract(value,'$.revision')=?",
+                                          (f"rate:last:{uid}", pending["revision"])).rowcount
+                if deleted:
+                    show("✅ Расчёт удалён из профиля.\n\n" + bot.welcome(con, uid), bot.home_kb(con, uid))
+                    return
+        show("Этот расчёт уже удалён или заменён.", bot.home_kb(con, uid))
         return
     result = len(parts) == 3 and parts[1] == "result"
     if result or data == "rc:last" or (len(parts) == 5 and parts[1] in ("start", "new") and button(bot, uid, *parts[2:])):
@@ -674,7 +693,7 @@ def callback(bot, con, uid, chat, data, mid=None):
 def message(bot, con, uid, text, message_id=None):
     expire()
     s = sessions.get(uid)
-    if not s or s["step"] in ("locked", "done", "unit", "prof", "reg", "exp") or not text:
+    if not s or s["step"] in ("locked", "done", "unit", "prof", "reg", "exp", "confirm_delete") or not text:
         return False
     if not allowed(bot, uid):
         clear(uid)

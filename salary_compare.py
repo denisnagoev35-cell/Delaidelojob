@@ -436,7 +436,7 @@ def access(bot, con, uid, s):
     else:
         text = "Telegram пока не подтвердил подписку. Попробуй ещё раз чуть позже."
     rows.append([("📊 Открыть сравнение", retry)])
-    rows.append(bot.nav_row())
+    rows.append(bot.nav_row(bot.parent_screen(con, uid, s.get("screen_id"), "rate")))
     screen(bot, uid, s, text, bot.kb(rows))
     if member is False:
         sessions[uid]["screen_id"] = s.get("screen_id")
@@ -513,15 +513,21 @@ def prompt(bot, con, uid, s, error=None):
         rows.append([("🗑 Удалить мой расчёт", "rc:forget:" + s["revision"])])
         g = bot.GR.active(con, uid)
         full = bot.GR.key(g, "full") if g and g["prof"] == s["prof"] and g["exp"] else "f:" + s["prof"]
-        rows.append([("🔓 Полный разбор", full)])
+        if bot.parent_screen(con, uid, s.get("screen_id"), "rate") != "nav:full:" + s["prof"]:
+            rows.append([("🔓 Полный разбор", full)])
     back = None
     if step in ("unit", "rate", "hours", "shifts", "tips"):
         text = f"{T.PROFESSIONS[s['prof']]['name']} · {T.REGIONS[s['reg']]}\n\n" + text
-    if step == "unit" and not s.get("restart"):
+    if step == "done" or (step == "unit" and not s.get("restart")):
         g = bot.GR.active(con, uid)
-        back = bot.GR.key(g, "salary") if g else f"nav:result:{s['prof']}:{s['reg']}:{s['exp']}"
+        back = bot.parent_screen(con, uid, s.get("screen_id"), "rate")
+        if g and g["prof"] == s["prof"]:
+            back = bot.GR.key(g, "salary")
+        elif not back and step == "unit":
+            back = f"nav:result:{s['prof']}:{s['reg']}:{s['exp']}"
     elif step == "prof":
-        back = "rc:last" if last(con, uid) else None
+        previous = last(con, uid)
+        back = "rc:result:" + previous["revision"] if previous else None
     elif step != "done":
         back = cb("back")
     rows.append(bot.nav_row(back))

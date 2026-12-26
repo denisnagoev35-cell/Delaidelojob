@@ -335,3 +335,75 @@ class NavigationTests(unittest.TestCase):
             self.press(edit.call_args.args[3]["inline_keyboard"][-1][0]["callback_data"])
             self.assertEqual(edit.call_args.args[2],"Ставки выше")
             self.assertEqual(b.pb_get(self.db,1),{})
+
+    def menu_simulator(self):
+        for obj,key,value in [(b,"member",True),(b,"podbor_allowed",True),(b.AN,"allowed",True),
+                              (b.AN,"emp_allowed",True),(b.IV,"enabled",True),(b.IV,"allowed",True),
+                              (b.IV,"month_closed",False),(b,"_answer",None)]:
+            p=patch.object(obj,key,return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+        for mod in (b.IV,b.RC):
+            p=patch.object(mod,"MODE","on")
+            p.start()
+            self.addCleanup(p.stop)
+        b.RC.clear(1)
+        self.addCleanup(b.RC.clear,1)
+        screen={"chat":{"type":"private","id":1},"message_id":51,"text":"Меню",
+                "reply_markup":b.home_kb(self.db,1)}
+        def fake(method,**kw):
+            self.assertEqual(method,"editMessageText")
+            self.assertEqual((kw["chat_id"],kw["message_id"]),(1,51))
+            screen.update(text=kw["text"],reply_markup=kw.get("reply_markup"))
+            return screen
+        p=patch.object(b,"tg",side_effect=fake)
+        p.start()
+        self.addCleanup(p.stop)
+        def tap(*path):
+            for target in path:
+                choices=[x["callback_data"] for row in screen["reply_markup"]["inline_keyboard"]
+                         for x in row if "callback_data" in x]
+                self.assertTrue(all(len(x.encode())<=64 for x in choices))
+                action=next((x for x in choices if x==target or target.endswith(":") and x.startswith(target)),None)
+                self.assertIsNotNone(action,(target,choices))
+                b.on_callback(self.db,{"id":"q","from":{"id":1},"message":screen,"data":action})
+        return screen,tap
+
+    def test_same_message_contextual_returns(self):
+        screen,tap=self.menu_simulator()
+        tap("salary:start","emp","ae:start","emp","salary:start","an:start","salary:start",
+            "iv:open","iv:terms:menu","iv:back:menu","salary:start","pb:start","salary:start",
+            "p:cook","r:cook:msk","e:cook:msk:lt1")
+        preview=screen["text"]
+        tap("restart","nav:result:cook:msk:lt1")
+        self.assertEqual(screen["text"],preview)
+        tap("rc:start:cook:msk:lt1","nav:result:cook:msk:lt1","f:cook")
+        full=screen["text"]
+        tap("rc:start:cook:msk:lt1","nav:full:cook","an:start","nav:full:cook")
+        self.assertEqual(screen["text"],full)
+        tap("wk:ask:cook:msk","wk:on:cook:msk","wk:off:cook:msk","nav:full:cook")
+        self.assertEqual(screen["text"],full)
+        tap("nav:result:cook:msk:lt1","nav:exp:cook:msk","nav:region:cook","salary:start","home:start")
+        self.assertEqual(screen["text"],b.welcome(self.db,1))
+
+    def test_search_submenus_and_mailing_in_place(self):
+        screen,tap=self.menu_simulator()
+        tap("pb:start","pb:p:cook","pb:w:msk","pb:e:lt1","pb:s:4000","pb:g:part")
+        before=b.pb_get(self.db,1)
+        tap("an:start","nav:jobs","iv:open:jobs","iv:terms:jobs","iv:back:jobs","nav:jobs",
+            "pb:again","pb:p:bar","pb:b:p","nav:jobs")
+        self.assertEqual(b.pb_get(self.db,1),before)
+        for key in ("w","e","s","g"):
+            tap("pb:c:"+key,"pb:b:")
+            self.assertEqual(b.pb_get(self.db,1),before)
+        tap("sb:want:","nav:jobs","sb:off","sb:edit")
+        self.assertEqual(b.sub_state(self.db,1,b.pb_get(self.db,1)),"none")
+        tap("home:start")
+        self.assertEqual(screen["text"],b.welcome(self.db,1))
+
+    def test_employer_back_to_place_and_filters(self):
+        screen,tap=self.menu_simulator()
+        tap("emp","ae:start","ae:p:cook","ae:w:msk","ae:on","ae:off",
+            "ae:p:cook","ae:w:mo","ae:p:cook","ae:new","emp","home:start")
+        self.assertFalse(b.AN.waiting(self.db,1))
+        self.assertEqual(screen["text"],b.welcome(self.db,1))

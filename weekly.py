@@ -224,7 +224,7 @@ def show_jobs(bot,con,uid,prof,reg,end,page):
     bot.send(uid,text,kb)
 
 
-def callback(bot,con,uid,mid,data):
+def callback(bot,con,uid,mid,data,back=None):
     if not bot.get_user(con,uid):
         return
     sub = active(con,uid)
@@ -259,8 +259,10 @@ def callback(bot,con,uid,mid,data):
     if action not in ("on","off"):
         return
     same = sub and (sub["profession"],sub["region"])==(prof,reg)
+    if back != "nav:full:" + prof:
+        back = None
     if action=="off" and not same:
-        return bot.edit(uid,mid,"Эта сводка уже отключена.",bot.kb([bot.nav_row()]))
+        return bot.edit(uid,mid,"Эта сводка уже отключена.",bot.kb([bot.nav_row(back)]))
     if action=="on" and same:
         return bot.edit(uid,mid,"Этот обзор уже подключён.",bot.kb([[("🔕 Отключить сводку","wk:off:"+key)],bot.nav_row("nav:full:"+prof)]))
     ts=int(time.time())
@@ -270,7 +272,7 @@ def callback(bot,con,uid,mid,data):
     if action=="on":
         return bot.edit(uid,mid,f"✅ Недельная сводка подключена.\n{label(prof,reg)} · по понедельникам в 18:00 МСК.",
                         bot.kb([[("🔕 Отключить сводку","wk:off:"+key)],bot.nav_row("nav:full:"+prof)]))
-    return bot.edit(uid,mid,"🔕 Недельная сводка отключена. Остальные настройки сохранены.",bot.kb([bot.nav_row()]))
+    return bot.edit(uid,mid,"🔕 Недельная сводка отключена. Остальные настройки сохранены.",bot.kb([bot.nav_row(back)]))
 
 
 def tick(bot,con):

@@ -204,17 +204,18 @@ def kb_contact(username):
 
 
 def kb_preview():
-    return B.kb([[("✅ Опубликовать", "an:pub")], [("✏️ Заполнить заново", "an:restart"), ("Отмена", "an:cancel")]])
+    return B.kb([[("✅ Опубликовать", "an:pub")], [("✏️ Заполнить заново", "an:restart"), ("Отмена", "an:cancel")],
+                 [("⬅️ К выбору контакта", "an:contact")]])
 
 
-def kb_mine():
+def kb_mine(back=None):
     return B.kb([[("✏️ Изменить (заполнить заново)", "an:restart")], [("🗑 Удалить анкету и данные", "an:del")],
-                 [("🏠 В меню", "home:start")]])
+                 B.nav_row(back)])
 
 
 # ---------- соискатель ----------
 
-def start(con, uid, chat_id, mid=None, *, graduate=None):
+def start(con, uid, chat_id, mid=None, *, graduate=None, back=None):
     if not allowed(uid):
         B.edit(chat_id, mid, "📝 Анкеты скоро появятся. Пока можно посмотреть вакансии 👇", B.professions_kb(uid))
         return
@@ -229,7 +230,7 @@ def start(con, uid, chat_id, mid=None, *, graduate=None):
     if mine:
         d = json.loads(mine["data"])
         B.edit(chat_id, mid, "📝 <b>Твоя анкета</b> — так её видят в чате:\n\n" + public_text(d) +
-               "\n\n✏️ Чтобы изменить, заполни заново: старая анкета заменится новой.", kb_mine())
+               "\n\n✏️ Чтобы изменить, заполни заново: старая анкета заменится новой.", kb_mine(back))
         return
     if graduate:
         return B.edit(chat_id,mid,INTRO.format(url=CONSENT_URL),
@@ -237,7 +238,7 @@ def start(con, uid, chat_id, mid=None, *, graduate=None):
                   [("← Назад",f"gr:{graduate}:profile")]]))
     st_set(con, f"an:{uid}", {})
     B.edit(chat_id, mid, INTRO.format(url=CONSENT_URL),
-           B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], [("🏠 В меню", "home:start")]]))
+           B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], B.nav_row(back)]))
     B.event(con, uid, "anketa_open")
 
 
@@ -321,6 +322,11 @@ def callback(con, cq, uid, chat_id, mid, data):
     user = cq.get("from", {})
     if d.get("_screen") and step not in ("fs", "pb", "del") and (
             d.get("_mid") != mid or d.get("_paused") or step in ("ok", "restart", "pub")):
+        return
+    if step == "contact":
+        if d.get("consent") and d.get("prof") and not d.get("_screen") and d.get("_mid") == mid:
+            form_screen(uid, chat_id, d, "contact")
+            st_set(con, f"an:{uid}", d)
         return
     if step == "back":
         if not d.get("_screen"):
@@ -510,7 +516,9 @@ def preview(con, uid, chat_id, d):
     if d.get("photo"):
         B.tg("sendPhoto", chat_id=chat_id, photo=d["photo"], caption="📸 Фото к анкете")
     if d.get("photo") or d.get("phone"):
-        B.send(chat_id, txt, kb_preview())
+        sent = B.send(chat_id, txt, kb_preview())
+        if isinstance(sent, dict) and sent.get("message_id"):
+            d["_mid"] = sent["message_id"]
     else:
         _question(uid, chat_id, d, txt, kb_preview())
     if not my_anketa(con, uid):
@@ -1082,7 +1090,7 @@ def emp_sub_state(con, uid, q):
     return "same" if json.loads(r["query"]) == q else "other"
 
 
-def emp_show(con, uid, chat_id, mid, q):
+def emp_show(con, uid, chat_id, mid, q, *, notice=""):
     found = emp_find(con, q)
     lines = [f"📋 <b>Анкеты: {html.escape(emp_q_title(q))}</b>", f"<i>за {EMP_DAYS} дней, свежие сверху</i>", ""]
     shown = found[:EMP_LIST_MAX]
@@ -1101,7 +1109,9 @@ def emp_show(con, uid, chat_id, mid, q):
     rows.append([{"none": ("🔔 Присылать новые анкеты", "ae:on"), "same": ("🔕 Выключить уведомления", "ae:off"),
                   "other": ("🔔 Присылать по этому запросу", "ae:on")}[state]])
     rows.append([("⚙️ Изменить запрос", "ae:new")])
-    rows.append([("🏠 В меню", "home:start")])
+    if notice:
+        lines.append(notice)
+    rows.append(B.nav_row("ae:p:" + q["prof"]))
     B.edit(chat_id, mid, "\n".join(lines), B.kb(rows))
     B.event(con, uid, "emp_list", json.dumps(q, ensure_ascii=False))
 
@@ -1143,9 +1153,8 @@ def emp_callback(con, uid, chat_id, mid, data):
                     (uid, json.dumps(q, ensure_ascii=False), int(time.time())))
         con.commit()
         B.event(con, uid, "emp_sub_on", json.dumps(q, ensure_ascii=False))
-        emp_show(con, uid, chat_id, mid, q)
-        B.send(chat_id, f"🔔 <b>Готово!</b> Новые анкеты «{html.escape(emp_q_title(q))}» пришлю сюда, как только появятся.\n\n"
-                        f"Не больше {EMP_DAILY_MAX} в день, ночью не беспокою — утром пришлю сводку.")
+        emp_show(con, uid, chat_id, mid, q,
+                 notice=f"Не больше {EMP_DAILY_MAX} в день. Ночью не беспокою, утром пришлю сводку.")
     elif step == "off":
         con.execute("UPDATE emp_subs SET active=0 WHERE user_id=?", (uid,))
         con.execute("DELETE FROM emp_queue WHERE user_id=?", (uid,))

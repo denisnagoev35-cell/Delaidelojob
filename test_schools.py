@@ -188,6 +188,16 @@ class Schools(unittest.TestCase):
         self.click(b.GR.key(g,op),51)
 
     @patch.object(b,"edit")
+    def test_graduate_nested_return(self,edit):
+        g=self.graduate()
+        self.press(g,"set:salary:lt1:msk")
+        self.press(g,"jobs:full")
+        for op in ("alerts:jobs:full","adjust:alerts:jobs:full","exp:alerts:lt1:jobs:full",
+                   "set:alerts:lt1:msk:jobs:full","jobs:full","adjust:jobs:full","jobs:full","full"):
+            self.assertIn(b.GR.key(g,op),str(edit.call_args.args[3]))
+            self.press(g,op)
+
+    @patch.object(b,"edit")
     def test_graduate_navigation(self,edit):
         before=b.home_kb(self.db,52)
         b.pb_set(self.db,51,{"prof":"courier","done":True})

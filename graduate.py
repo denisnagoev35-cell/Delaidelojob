@@ -176,13 +176,21 @@ def callback(bot,con,cq):
         if bot.AN.st_get(con,f"an:{uid}").get("consent"):
             return show("У тебя уже есть черновик. Продолжи его в исходном сообщении, чтобы не потерять ответы.",[back])
     origins=("jobs","salary","alerts","profile")
+    # Keep the entry path while the graduate edits experience and region.
+    suffix = ""
+    if action in ("adjust","exp","set"):
+        for tail in (["jobs","full"], ["jobs","home"], ["full"]):
+            if args[1:] and args[-len(tail):] == tail and len(args)>len(tail):
+                suffix = ":" + ":".join(tail)
+                args = args[:-len(tail)]
+                break
     if action in ("adjust","exp","set"):
         if not args or args[0] not in origins:
             return
         origin=args[0]
         if action=="exp" and len(args)==2 and args[1] in bot.T.EXPERIENCE:
-            rows=[btn(label,f"set:{origin}:{args[1]}:{reg}") for reg,label in bot.T.REGIONS.items()]
-            return show(bot.T.ASK_REGION if origin=="salary" else "📍 Где ищешь работу?",rows+[btn("← Назад","adjust:"+origin)])
+            rows=[btn(label,f"set:{origin}:{args[1]}:{reg}"+suffix) for reg,label in bot.T.REGIONS.items()]
+            return show(bot.T.ASK_REGION if origin=="salary" else "📍 Где ищешь работу?",rows+[btn("← Назад","adjust:"+origin+suffix)])
         if action=="set" and len(args)==3 and args[1] in bot.T.EXPERIENCE and args[2] in bot.T.REGIONS:
             with con:
                 if (g["exp"],g["reg"])!=(args[1],args[2]):
@@ -190,15 +198,16 @@ def callback(bot,con,cq):
                 con.execute("UPDATE grad_profiles SET experience=?,region=? WHERE pass_id=?",(args[1],args[2],pid))
             g=lookup(con,uid,pid)
             action=origin
+            args=suffix.split(":")[1:]
         else:
             action="adjust"
     if action=="adjust" or (action in origins and not g["exp"]):
         origin=origin if action=="adjust" else action
-        rows=[btn(label,f"exp:{origin}:{e}") for e,label in bot.T.EXPERIENCE.items()]
+        rows=[btn(label,f"exp:{origin}:{e}"+suffix) for e,label in bot.T.EXPERIENCE.items()]
         text=caption(bot,g)+"\n\nКакой у тебя опыт работы по этой профессии? Учтём и работу до курса."
         if g["alerts"]:
             text+="\nИзменения применятся и к уведомлениям этого кабинета."
-        return show(text,rows+[btn("← Назад",origin if g["exp"] else "home")])
+        return show(text,rows+[btn("← Назад",origin+suffix if g["exp"] else "home")])
     if not g["exp"]:
         return home(bot,con,uid,mid,g)
     reg,exp=g["reg"],g["exp"]
@@ -238,6 +247,8 @@ def callback(bot,con,cq):
             body="🔎 <b>Вакансии за 7 дней</b>\n\n"+"\n\n".join(bot.vac_line(r) for r,_ in exact[:bot.PB_MAX])
         bot.event(con,uid,"graduate_jobs",prof)
         origin="full" if args==["full"] else "home"
+        if origin=="full":
+            adjust=btn("Изменить опыт и регион","adjust:jobs:full")
         return show(intro+body,[btn("🔔 Уведомления","alerts:jobs:"+origin),adjust,btn("← Назад",origin)])
     if action in ("alerts","on","off"):
         suffix=":jobs:"+("full" if args[1:]==["full"] else "home") if args[:1]==["jobs"] else ""
@@ -260,7 +271,7 @@ def callback(bot,con,cq):
             rows.append(btn("🔔 Включить уведомления","on"+suffix))
         if args[:1]==["jobs"]:
             back=btn("← Назад","jobs:full" if args[1:]==["full"] else "jobs")
-        return show(intro+body,rows+[btn("Изменить опыт и регион","adjust:alerts"),back])
+        return show(intro+body,rows+[btn("Изменить опыт и регион","adjust:alerts"+suffix),back])
 
 
 def disable(con,pid):

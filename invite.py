@@ -228,12 +228,12 @@ def announcement(price=PRICE):
             "👇 Вместе со ссылкой получишь готовое сообщение для друзей.")
 
 
-def ann_kb(src="ann"):
+def ann_kb(src="ann", back=None):
     rows = [[("💸 Получить свою ссылку", "iv:get:" + src)],
             [("ℹ️ Условия и выплаты", "iv:terms:" + src)],
             [("Не интересно", "iv:no")]]
     if src in ("menu", "salary", "jobs"):
-        rows.append([("🏠 В меню", "iv:home")])
+        rows.append(B.nav_row(back) if back else [("🏠 В меню", "iv:home")])
     return B.kb(rows)
 
 
@@ -297,11 +297,11 @@ def screen(con, ln):
             "Сообщение уже готово. Выбери чат, проверь текст и отправь его знакомому.")
 
 
-def screen_kb(ln, post_id=None):
+def screen_kb(ln, post_id=None, back=None):
     return B.kb([[("📤 Отправить друзьям", share_url(ln["link"]))],
                  [("🔗 Отправить только ссылку", share_url(ln["link"], None))],
-                 [("💰 Мой заработок", "iv:wallet")],
-                 [("ℹ️ Условия и выплаты", "iv:terms:link")], B.nav_row()])
+                 *([] if back == "iv:wallet" else [[("💰 Мой заработок", "iv:wallet")]]),
+                 [("ℹ️ Условия и выплаты", "iv:terms:link")], B.nav_row(back)])
 
 
 def wallet(con, ln):
@@ -367,10 +367,11 @@ def start_from_post(con, uid, chat_id, payload):
 
 def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="link"):
     ln = get_link(con, uid)
+    back = B.parent_screen(con, uid, mid, "invite")
     if post_id:
         source = f"post{post_id}"
     if not ln:
-        t, markup = (CLOSED_TEXT, None) if month_closed(con) else (announcement(), ann_kb(source))
+        t, markup = (CLOSED_TEXT, None) if month_closed(con) else (announcement(), ann_kb(source, back))
     elif view == "history":
         rows = con.execute("SELECT created, amount, status FROM inv_pay WHERE link_id=? ORDER BY id DESC LIMIT 20",
                            (ln["id"],)).fetchall()
@@ -383,12 +384,12 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
         markup = B.kb([[("📤 Пригласить друзей", "iv:link")],
                        [("📋 История выплат", "iv:history")],
                        [("ℹ️ Условия и выплаты", "iv:terms:wallet")],
-                       [("🏠 В меню", "iv:home")]])
+                       B.nav_row(back)])
     elif month_closed(con) or counts(con, ln["id"])["counted"] >= ln["cap"]:
         t = CLOSED_TEXT if month_closed(con) else f"Лимит ссылки исчерпан. Напиши {CONTACT}."
         markup = B.kb([[("💰 Мой заработок", "iv:wallet")]])
     else:
-        t, markup = screen(con, ln), screen_kb(ln)
+        t, markup = screen(con, ln), screen_kb(ln, back="iv:wallet" if view == "link" or source == "link" else back)
     if mid:
         B.edit(chat_id, mid, t, markup or B.kb([[("🏠 В меню", "iv:home")]]))
     else:
@@ -430,7 +431,7 @@ def callback(con, uid, chat_id, mid, data):
         B.event(con, uid, "invite_ann_no")
         B.edit(chat_id, mid, "Понял, больше не напомню 👍", B.kb([[("🏠 В меню", "iv:home")]]))
     elif action == "home":
-        B.edit(chat_id, mid, "Главное меню", B.home_kb(con, uid))
+        B.edit(chat_id, mid, B.welcome(con, uid), B.home_kb(con, uid))
     elif action == "terms":
         B.event(con, uid, "invite_terms", src)
         rows = [] if ln else [[("💸 Получить свою ссылку", "iv:get:" + src)]]

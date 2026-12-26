@@ -202,7 +202,7 @@ def bootstrap(con):
 def sample(snap, s):
     if not snap:
         return [], None
-    rows = snap["groups"].get(f"{s['prof']}:msk:{s['unit']}", [])
+    rows = snap["groups"].get(f"{s['prof']}:{s['reg']}:{s['unit']}", [])
     level = {"none": 1, "1to3": 0, "gt3": 0}.get(s["exp"])
     if level is not None:
         subset = [r for r in rows if r[1] == level]
@@ -227,11 +227,21 @@ def window(snap, key):
 
 def period_label(s, snap):
     date = time.strftime("%d.%m.%Y", time.gmtime(snap["stamp"] + 10800))
-    period = window(snap, f"{s['prof']}:msk:{s['unit']}")
+    period = window(snap, f"{s['prof']}:{s['reg']}:{s['unit']}")
     return f"весь архив на {date}" if period == "весь архив" else f"{period} на {date}"
 
 
+def moscow_available(s, snap):
+    minimum = max(5, ZP.MIN)
+    return (s["reg"] == "mo" and len(sample(snap, s)[0]) < minimum
+            and len(sample(snap, dict(s, reg="msk"))[0]) >= minimum)
+
+
 def report(s, snap):
+    region = T.REGIONS[s["reg"]]
+    where = "Москве" if s["reg"] == "msk" else "Московской области"
+    whose = "Москвы" if s["reg"] == "msk" else "Московской области"
+    target = "с Москвой" if s["reg"] == "msk" else "с Московской областью"
     rate, hours, shifts = s["rate"], s["hours"], s["shifts"]
     unit = s["unit"]
     name = T.PROFESSIONS[s["prof"]]["name"]
@@ -247,13 +257,13 @@ def report(s, snap):
     if s.get("tips"):
         total = rate + converted(dict(s, rate=s["tips"], unit="shift"), unit)["rate"]
         lines.append(f"С доплатами — около {number(total)} ₽ {ZP.UNIT_TXT[unit]}.")
-    lines += ["", f"📍 <b>Сравнение с Москвой · {UNITS[unit].lower()}</b>"]
+    lines += ["", f"📍 <b>Сравнение {target} · {UNITS[unit].lower()}</b>"]
     observations, level = sample(snap, s)
     values = [r[0] for r in observations]
     n = len(values)
     share = "Я проверил ставку по вакансиям HoReCa. Сравни свою в «Делай Дело JOB»."
     if n < max(5, ZP.MIN):
-        lines += [f"В Москве пока мало данных для сравнения ({n} из {max(5, ZP.MIN)})."]
+        lines += [f"В {where} пока мало данных для сравнения ({n} из {max(5, ZP.MIN)})."]
     else:
         med = ZP._q(values, .5)
         diff = round(rate - med, 8)
@@ -262,21 +272,21 @@ def report(s, snap):
         percent = f"{pct:.1f}".replace(".", ",").removesuffix(",0") if pct >= .05 else "менее 0,1"
         verdict = f"{label} медианы на {percent}%" if diff else "на уровне медианы"
         higher_count = sum(round(v - rate, 8) > 0 for v in values)
-        lines += [f"Медиана по Москве — <b>{number(med)} ₽ {ZP.UNIT_TXT[unit]}</b>",
+        lines += [f"Медиана по {where} — <b>{number(med)} ₽ {ZP.UNIT_TXT[unit]}</b>",
                   f"Твоя ставка {verdict}.",
                   f"Ставки выше твоей в архиве — {higher_count} из {n} ({higher_count/n:.0%})."]
         if diff:
             lines.append(f"Разница — ≈ {number(abs(diff))} ₽ {ZP.UNIT_TXT[unit]}.")
-        lines += ["", f"Москва · {period_label(s, snap)} · {level}.",
+        lines += ["", f"{region} · {period_label(s, snap)} · {level}.",
                   "В статистику входят и закрытые вакансии.",
                   "Сравниваем предложения без чаевых и процентов. Для вилки берём середину, для одной границы — её значение."]
         if unit == "shift":
             lines.append("Смены у работодателей могут отличаться по длительности.")
         elif unit == "month":
             lines.append("Графики у работодателей могут отличаться.")
-        share = f"Моя ставка {verdict} по вакансиям Москвы ({name}). А твоя?"
+        share = f"Моя ставка {verdict} по вакансиям {whose} ({name}). А твоя?"
     if snap and n < max(5, ZP.MIN):
-        lines.append(f"Москва · {period_label(s, snap)}.")
+        lines.append(f"{region} · {period_label(s, snap)}.")
     if unit != "hour" and snap:
         hourly = converted(s, "hour")
         sample_h, group_h = sample(snap, hourly)
@@ -285,7 +295,7 @@ def report(s, snap):
             delta = round(hourly["rate"] - med_h, 8)
             relation = "выше" if delta > 0 else "ниже"
             diff_h = f"{relation} на {number(abs(delta))} ₽/ч" if abs(delta) >= .5 else "на уровне медианы"
-            lines += ["", f"🕐 <b>За час в Москве</b> · медиана {number(med_h)} ₽/ч",
+            lines += ["", f"🕐 <b>За час в {where}</b> · медиана {number(med_h)} ₽/ч",
                       f"Твоя ставка без доплат {diff_h}.",
                       f"Вакансий: {len(sample_h)} · {period_label(hourly, snap)} · {group_h}."]
     lines.append("\nСумму твоей ставки в сообщение для друзей не включаем.")
@@ -342,7 +352,8 @@ def higher(bot, con, s):
     title = f"{T.PROFESSIONS[s['prof']]['name']} · {T.REGIONS[s['reg']]}"
     if len(observations) >= max(5, ZP.MIN):
         med = ZP._q([r[0] for r in observations], .5)
-        title += (f"\n\n{number(med)} ₽ {ZP.UNIT_TXT[s['unit']]} — медиана по Москве "
+        where = "Москве" if s["reg"] == "msk" else "Московской области"
+        title += (f"\n\n{number(med)} ₽ {ZP.UNIT_TXT[s['unit']]} — медиана по {where} "
                   f"({period_label(s, snap)}). В расчёт входят и закрытые вакансии.")
     return title + "\n\n" + jobs_status(s, jobs)
 
@@ -483,6 +494,8 @@ def prompt(bot, con, uid, s, error=None):
     else:
         snap = current(con)
         text, share = report(s, snap)
+        if moscow_available(s, snap):
+            rows.append([("📊 Сравнить с Москвой", cb("moscow"))])
         url = "https://t.me/share/url?" + urlencode({"url": f"https://t.me/{bot.BOT_USERNAME}?start=salary_compare", "text": share})
         if bot.podbor_allowed(uid):
             jobs = check_jobs(bot, con, s)
@@ -544,13 +557,23 @@ def advance(bot, con, uid, s, value):
             return
         s.update(unit=value, step="rate")
     elif step == "done":
-        if value == "change":
+        if value == "moscow":
+            snap = current(con)
+            if not moscow_available(s, snap):
+                return prompt(bot, con, uid, s)
+            text, _ = report(dict(s, reg="msk"), snap)
+            screen(bot, uid, s, "📍 Отдельное сравнение. Твой регион остаётся прежним.\n\n" + text,
+                   bot.kb([bot.nav_row("rc:result:" + s["revision"])]))
+            bot.event(con, uid, "rate_moscow_view", s["prof"])
+        elif value == "change":
             changed = dict(s, step="rate", changing=True)
             prompt(bot, con, uid, changed)
             sessions[uid] = changed
         elif value == "jobs" and bot.podbor_allowed(uid):
             g = bot.GR.active(con, uid)
-            jobs = ("🔎 Подобрать вакансии", bot.GR.key(g, "jobs")) if g and g["prof"] == s["prof"] else bot.PODBOR_BTN
+            jobs = (("🔎 Подобрать вакансии", bot.GR.key(g, "jobs"))
+                    if g and g["prof"] == s["prof"]
+                    else bot.search_button("rate", s["prof"], s["reg"], s["exp"]))
             rows = [[jobs],
                     [("⬅️ К расчёту", "rc:result:" + s["revision"]), ("🏠 В меню", "home:start")]]
             screen(bot, uid, s, higher(bot, con, s), bot.kb(rows))

@@ -324,7 +324,7 @@ class Schools(unittest.TestCase):
         self.assertIn(b.GR.key(g,"jobs"),str(edit.call_args.args[3]))
         self.press(g,"main")
         b.RC.advance(b,self.db,51,s,"jobs")
-        self.assertIn(b.PODBOR_BTN[1],str(edit.call_args.args[3]))
+        self.assertIn("pb:quick:rate:barista:msk:lt1",str(edit.call_args.args[3]))
 
     @patch.object(b,"edit")
     def test_grad_index_and_gate(self,edit):

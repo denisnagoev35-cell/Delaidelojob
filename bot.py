@@ -5,6 +5,8 @@
 данные в SQLite. Настройки берутся из файла окружения (см. ddbot.env.example).
 """
 import html
+import hashlib
+import secrets
 import http.client
 import json
 import logging
@@ -630,23 +632,26 @@ def share_url():
     return "https://t.me/share/url?" + urllib.parse.urlencode({"url": link, "text": SHARE_TEXT})
 
 
+def search_button(source, prof, reg, exp):
+    return (PODBOR_BTN[0], f"pb:quick:{source}:{prof}:{reg}:{exp}")
+
+
 def final_kb(uid=None, con=None, prof=None):
-    top = [[PODBOR_BTN]] if uid is not None and podbor_allowed(uid) else []
     user = get_user(con, uid) if con is not None else None
-    if user and user["profession"] == prof:
-        top += RC.button(sys.modules[__name__], uid, prof, user["region"], user["exp"])
-        top += WK.offer(con,uid,prof,user["region"])
-    anketa_btn = ("📝 Оставить анкету", "an:start") if uid is not None and AN.allowed(uid) \
-        else ("📝 Оставить анкету", T.ANKETA_URL)
-    invite = [[IV.menu_btn(uid, source="salary")]] if uid is not None and IV.enabled() and IV.allowed(uid) else []
-    return kb(top + [
-        [("📢 Все вакансии в канале", CHANNEL_INVITE)]] + invite + [
-        [("📤 Отправить другу", share_url())],
-        [anketa_btn],
-        [("🛵 Подработка курьером", T.COURIER_URL)],
-        [("🔁 Другая профессия", "restart"), ("🏪 Я работодатель", "emp")],
-        report_nav(user, prof),
-    ])
+    known = (user and user["profession"] == prof and user["region"] in T.REGIONS
+             and user["exp"] in T.EXPERIENCE and prof in T.PROFESSIONS and prof != "courier")
+    rows = []
+    if uid is not None and podbor_allowed(uid):
+        rows.append([search_button("full", prof, user["region"], user["exp"]) if known else PODBOR_BTN])
+    if known:
+        rows += RC.button(sys.modules[__name__], uid, prof, user["region"], user["exp"])
+        rows += WK.offer(con, uid, prof, user["region"])
+    if uid is not None and AN.allowed(uid):
+        rows.append([anketa_menu_btn(con, uid)])
+    else:
+        rows.append([("📝 Оставить анкету", T.ANKETA_URL)])
+    rows += [[("📢 Все вакансии в канале", CHANNEL_INVITE)], report_nav(user, prof)]
+    return kb(rows)
 
 
 def result_text(prof_key, region_key, exp_key, con=None, uid=None):
@@ -930,9 +935,14 @@ def on_callback(con, cq):
     msg = cq.get("message") or {}
     chat_id = msg.get("chat", {}).get("id", uid)
     mid = msg.get("message_id")
+    actions = [item.get("callback_data", "")
+               for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []) for item in row]
+    from_full = any(a.startswith("pb:quick:full:") for a in actions)
     if data.startswith("wk:"):
         _answer(cq["id"])
         if chat_id == uid and msg.get("chat",{}).get("type") == "private":
+            if from_full and data.startswith("wk:ask:"):
+                event(con, uid, "from_full_weekly")
             return WK.callback(sys.modules[__name__],con,uid,mid,data)
         return
     if data.startswith("sd:"):
@@ -941,8 +951,6 @@ def on_callback(con, cq):
         return GR.callback(sys.modules[__name__], con, cq)
     if data.startswith("sc:"):
         return SC.callback(sys.modules[__name__], con, cq)
-    actions = [item.get("callback_data", "")
-               for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []) for item in row]
     # Never replace separate notifications, shared posts or media with a menu.
     menu_mid = mid if chat_id == uid and msg.get("text") and any(
         a.startswith(("rc:", "p:", "pb:c:", "salary:", "home:")) or a in ("emp", "restart")
@@ -951,6 +959,11 @@ def on_callback(con, cq):
     touch_user(con, uid)
     if new_user:
         member(con, uid, 0, initial=True)
+    if data.startswith("rc:start:") and chat_id == uid:
+        if from_full:
+            event(con, uid, "from_full_compare")
+        elif any(a.startswith("f:") for a in actions):
+            event(con, uid, "from_preview_compare")
     if data in ("sb:on", "rm:mail"):
         event(con, uid, "mail_click", data)
     if data in ("home:start", "restart", "salary:start") or data.startswith(("nav:", "p:", "r:", "e:")):
@@ -982,6 +995,8 @@ def on_callback(con, cq):
         IV.callback(con, uid, chat_id, mid, data)
         return
     if data == "an:start":
+        if from_full and chat_id == uid:
+            event(con, uid, "from_full_form")
         AN.start(con, uid, chat_id, menu_mid)
     elif data.startswith("an:req:"):
         AN.req_callback(con, uid, chat_id, mid, data)
@@ -1377,6 +1392,11 @@ def pb_set(con, uid, d):
 
 def pb_leave_city(con, uid):
     st = pb_get(con, uid)
+    if st.pop("confirm", None):
+        pb_set(con, uid, st)
+    if "_previous" in st:
+        pb_set(con, uid, st["_previous"])
+        return
     if st.get("wait") == "city":
         st.pop("wait")
         st.pop("city_mid", None)
@@ -1415,20 +1435,30 @@ def pb_q_exp(chat_id, mid, prefix=""):
          kb([[(name, f"pb:e:{k}")] for k, name in T.EXPERIENCE.items()] + [nav_row("pb:b:w")]))
 
 
-def pb_q_salary(chat_id, mid):
-    edit(chat_id, mid, "4/5 · 💰 Сколько хочешь за смену (минимум)?",
+def pb_q_salary(chat_id, mid, st=None):
+    title = "4/5 · 💰 Сколько хочешь за смену (минимум)?"
+    if st and st.get("origin"):
+        summary = MA.title(sys.modules[__name__], dict(st, salary=0, schedule="any"))
+        title = f"🔎 <b>Подберём вакансии под тебя</b>\n{summary}\n\n💰 Сколько хочешь получать за смену минимум?"
+    edit(chat_id, mid, title,
          kb([[(f"от {PB.money(v)} ₽" if v else "Не важно", f"pb:s:{v}") for v in PB_SALARY[i:i + 2]]
              for i in range(0, len(PB_SALARY), 2)] + [nav_row("pb:b:e")]))
 
 
-def pb_q_sched(chat_id, mid):
-    edit(chat_id, mid, "5/5 · 🕒 Какой график нужен?",
+def pb_q_sched(chat_id, mid, st=None):
+    title = "5/5 · 🕒 Какой график нужен?"
+    if st and st.get("origin"):
+        title = MA.title(sys.modules[__name__], dict(st, schedule="any")) + "\n\n🕒 Какой график нужен?"
+    edit(chat_id, mid, title,
          kb([[(n, f"pb:g:{k}")] for n, k in PB_SCHED] + [nav_row("pb:b:s")]))
 
 
 def pb_city_prompt(con, uid, chat_id, mid, st, error=False):
     text = ("Не нашёл такой город в МО 🙈 Напиши как на карте, например Красногорск"
             if error else "2/5 · 🏙 Напиши город, например Химки")
+    if not error and st.get("origin"):
+        text = ("📍 В каком городе Подмосковья ищешь работу?\n"
+                "Напиши название, например Химки.")
     sent = edit(chat_id, mid, text, kb([nav_row("pb:b:w")]), strict=True)
     if chat_id == uid:
         st["city_mid"] = sent["message_id"] if isinstance(sent, dict) else mid
@@ -1438,6 +1468,38 @@ def pb_city_prompt(con, uid, chat_id, mid, st, error=False):
 PB_ASK = {"p": pb_q_prof, "w": pb_q_place,
           "e": pb_q_exp, "s": pb_q_salary, "g": pb_q_sched}
 PB_STEPS = (("p", "prof"), ("w", "place"), ("e", "exp"), ("s", "salary"), ("g", "schedule"))
+
+
+def pb_question(chat_id, mid, st, step):
+    if step in ("s", "g") and st.get("origin") and all(st.get(k) for k in ("prof","place","exp")):
+        return PB_ASK[step](chat_id, mid, st)
+    return PB_ASK.get(step, pb_q_prof)(chat_id, mid)
+
+
+def transition(con, uid, st, step):
+    if st.get("route") and st.get("origin") in ("full", "rate"):
+        event(con, uid, "search_route", f"{st['origin']}:{st['route']}:{step}")
+
+
+def pb_quick(con, uid, chat_id, mid, data):
+    parts = data.split(":")
+    if chat_id != uid or len(parts) != 6:
+        return
+    source, prof, reg, exp = parts[2:]
+    if (source not in ("full","rate") or prof not in T.PROFESSIONS or prof == "courier"
+            or reg not in T.REGIONS or exp not in T.EXPERIENCE):
+        return
+    pb_leave_city(con, uid)
+    previous = pb_get(con, uid)
+    st = dict(prof=prof, exp=exp, origin=source, _previous=previous, route=secrets.token_hex(8))
+    transition(con, uid, st, "start")
+    event(con, uid, "pb_start", source)
+    if reg == "mo":
+        st.update(step="city", wait="city")
+        return pb_city_prompt(con, uid, chat_id, mid, st)
+    st.update(step="s", place="msk")
+    pb_set(con, uid, st)
+    pb_question(chat_id, mid, st, "s")
 
 
 def pb_open(con, uid, chat_id, mid=None):
@@ -1454,15 +1516,20 @@ def pb_continue(con, uid, chat_id, mid):
                               next((step for step, key in PB_STEPS if key not in st), "g"))
     if step == "city":
         return pb_city_prompt(con, uid, chat_id, mid, st)
-    PB_ASK.get(step, pb_q_prof)(chat_id, mid)
+    pb_question(chat_id, mid, st, step)
 
 
-def pb_result_kb(sub_state="none", uid=None, offer_anketa=False):
+def query_id(q):
+    return hashlib.sha256(json.dumps(pb_query(q), sort_keys=True).encode()).hexdigest()[:16]
+
+
+def pb_result_kb(sub_state="none", uid=None, offer_anketa=False, query=None):
     """sub_state: none — не подписан; same — подписан на этот запрос; other — подписан на другой."""
-    bell = {"none": ("🔔 Получать новые подходящие вакансии", "sb:on"),
+    action = "sb:want:" + query_id(query) if query else "sb:on"
+    bell = {"none": ("🔔 Получать такие вакансии", action),
             "same": ("🔕 Отписаться", "sb:off"),
             "pending": ("📢 Подписаться на канал", CHANNEL_INVITE),
-            "other": ("🔔 Получать вакансии по этому запросу", "sb:on")}[sub_state]
+            "other": ("🔔 Изменить условия рассылки", action)}[sub_state]
     return kb([
         [bell],
         *([[("🔕 Отменить рассылку", "sb:off")]] if sub_state == "pending" else []),
@@ -1506,6 +1573,11 @@ def pb_courier(chat_id, mid):
                                          [("🆕 Другая профессия", "pb:new"), ("🏠 В меню", "home:start")]]))
 
 
+def mail_offer(st):
+    return ("🔔 <b>Не пропусти новые предложения</b>\n" + MA.title(sys.modules[__name__], st)
+            + "\nВключи персональную рассылку, и я пришлю сюда новые вакансии по этим условиям.")
+
+
 def pb_show(con, uid, chat_id, mid, st):
     if st.get("prof") == "courier":
         pb_courier(chat_id, mid)
@@ -1517,12 +1589,15 @@ def pb_show(con, uid, chat_id, mid, st):
     elif state == "pending":
         text += "\n\n🔔 <i>Запрос сохранён. Рассылка включится автоматически после подтверждения подписки на канал.</i>"
     else:
-        text += "\n\n🔔 Включи персональную рассылку, и я сообщу, когда появится подходящая вакансия."
+        text += "\n\n" + mail_offer(st)
+        if state == "other":
+            text += "\nСейчас у тебя другая рассылка. Для замены попрошу подтверждение."
     offer_anketa = AN.allowed(uid) and not AN.my_anketa(con, uid)
     if offer_anketa:
         text += "\n\n📝 Создай анкету, чтобы работодатели сами могли с тобой связаться."
-    edit(chat_id, mid, text, pb_result_kb(state, uid, offer_anketa))
+    edit(chat_id, mid, text, pb_result_kb(state, uid, offer_anketa, st))
     event(con, uid, "podbor", json.dumps(st, ensure_ascii=False))
+    transition(con, uid, st, "shown")
 
 
 # порядок вопросов; после первой выдачи (done) меняется только один параметр и сразу новая выдача
@@ -1533,21 +1608,25 @@ def pb_after(con, uid, chat_id, mid, st, step):
     event(con, uid, "pb_" + step)
     if st.get("done") or step == "g":
         st["done"] = True
+        st.pop("_previous", None)
         st.setdefault("place", "any")
         st.pop("step", None)
         st.pop("wait", None)
         pb_set(con, uid, st)
         pb_show(con, uid, chat_id, mid, st)
     else:
-        st["step"] = PB_NEXT[step]
+        st["step"] = "s" if step == "w" and st.get("origin") and st.get("exp") else PB_NEXT[step]
         pb_set(con, uid, st)
-        PB_ASK[st["step"]](chat_id, mid)
+        pb_question(chat_id, mid, st, st["step"])
 
 
 def pb_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
     st.pop("city_mid", None)
+    st.pop("confirm", None)
     _, step, val = (data.split(":", 2) + ["", "", ""])[:3]
+    if step == "quick":
+        return pb_quick(con, uid, chat_id, mid, data)
     if step in ("c", "b"):  # изменить фильтр либо вернуться к предыдущему вопросу
         choosing_city = st.get("wait") == "city"
         st.pop("wait", None)
@@ -1557,7 +1636,7 @@ def pb_callback(con, uid, chat_id, mid, data):
         elif val in PB_ASK and val != "city":
             st["step"] = val
             pb_set(con, uid, st)
-            PB_ASK[val](chat_id, mid)
+            pb_question(chat_id, mid, st, val)
     elif step == "new":
         st = {"step": "p"}
         event(con, uid, "pb_start")
@@ -1567,6 +1646,9 @@ def pb_callback(con, uid, chat_id, mid, data):
         st = {"prof": "courier"}
         pb_courier(chat_id, mid)
     elif step == "p" and val in T.PROFESSIONS:
+        if st.get("prof") != val:
+            st.pop("origin", None)
+            st.pop("route", None)
         st["prof"] = val
         st.pop("wait", None)
         pb_after(con, uid, chat_id, mid, st, "p")
@@ -1592,7 +1674,7 @@ def pb_callback(con, uid, chat_id, mid, data):
             missing = next(step for step, key in PB_STEPS if key not in st)
             st["step"] = missing
             pb_set(con, uid, st)
-            PB_ASK[missing](chat_id, mid)
+            pb_question(chat_id, mid, st, missing)
             return
         st["schedule"] = val
         pb_after(con, uid, chat_id, mid, st, "g")
@@ -1733,7 +1815,23 @@ def sub_callback(con, uid, chat_id, mid, data):
                             [("🕒 График","pb:c:g"),("🧑‍🍳 Опыт","pb:c:e")],
                             [("🆕 Новый поиск","pb:new")]]))
         data = "sb:off" if action == "stop" else "sb:edit"
-    if data == "sb:on":
+    if data.startswith(("sb:want:", "sb:replace:", "sb:keepold:")):
+        if chat_id != uid:
+            return
+        _, action, token = data.split(":", 2)
+        if action == "keepold":
+            if st.get("confirm") == token:
+                st.pop("confirm")
+                pb_set(con, uid, st)
+            return edit(chat_id, mid, "Рассылку оставил без изменений.", kb([[PODBOR_BTN], nav_row()]))
+        if token.split(":")[0] != query_id(st):
+            return edit(chat_id, mid, "Условия поиска изменились. Открой актуальную подборку.", kb([[PODBOR_BTN], nav_row()]))
+        if action == "want":
+            event(con, uid, "mail_click", st.get("origin", "search"))
+            transition(con, uid, st, "click")
+            RM.record_action(con, uid, "sb:on")
+            data = "sb:on"
+    if data == "sb:on" or data.startswith("sb:replace:"):
         if not (st.get("done") and not st.get("step") and st.get("prof") in T.PROFESSIONS and st["prof"] != "courier"):
             event(con, uid, "mail_stale")
             send(chat_id, "Открой актуальную подборку, чтобы включить рассылку.", kb([[PODBOR_BTN], nav_row()]))
@@ -1741,6 +1839,24 @@ def sub_callback(con, uid, chat_id, mid, data):
         q = pb_query(st)
         previous = con.execute("SELECT query, active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
         same = bool(previous and previous["active"] and json.loads(previous["query"]) == q)
+        replacing = previous and previous["active"] and not same
+        if replacing:
+            old = json.loads(previous["query"])
+            token = query_id(q) + ":" + query_id(old)
+            if data == "sb:on":
+                st["confirm"] = token
+                pb_set(con, uid, st)
+                return edit(chat_id, mid, "🔔 <b>Заменить текущую рассылку?</b>\n\nСейчас\n"
+                            + MA.title(sys.modules[__name__], old) + "\n\nНовые условия\n"
+                            + MA.title(sys.modules[__name__], q),
+                            kb([[("Да, заменить", "sb:replace:" + token)],
+                                [("Оставить прежнюю", "sb:keepold:" + token)], nav_row()]))
+            if data != "sb:replace:" + token or st.get("confirm") != token:
+                return edit(chat_id, mid, "Подтверждение устарело. Рассылка не изменилась.", kb([[PODBOR_BTN], nav_row()]))
+            st.pop("confirm")
+            pb_set(con, uid, st)
+        elif data.startswith("sb:replace:"):
+            return edit(chat_id, mid, "Статус рассылки изменился. Открой подборку заново.", kb([[PODBOR_BTN], nav_row()]))
         checked = True if uid in ADMIN_IDS else member(con, uid, 0)
         paused = None if checked is True else (previous["paused_at"] if same and previous["paused_at"] is not None else int(time.time()))
         con.execute("INSERT INTO subs(user_id, query, active, created, day, sent_today, ping_at, paused_at) "
@@ -1750,6 +1866,7 @@ def sub_callback(con, uid, chat_id, mid, data):
         con.commit()
         if not same:
             event(con, uid, "sub_on", json.dumps(q, ensure_ascii=False))
+            transition(con, uid, st, "requested")
         if checked is True and (not same or previous["paused_at"] is not None):
             event(con, uid, "sub_ready")
         pb_show(con, uid, chat_id, mid, st)
@@ -1777,7 +1894,7 @@ def sub_callback(con, uid, chat_id, mid, data):
     elif data == "sb:edit":
         r = con.execute("SELECT query FROM subs WHERE user_id=?", (uid,)).fetchone()
         if r:
-            st.update(json.loads(r["query"]))
+            st = json.loads(r["query"])
             st["done"] = True
             st.pop("step", None)
             st.pop("wait", None)

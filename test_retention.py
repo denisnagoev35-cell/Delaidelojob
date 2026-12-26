@@ -124,3 +124,21 @@ class Report(unittest.TestCase):
                 msg=call.args[1]
                 self.assertLessEqual(len(msg.encode("utf-16-le")),8192)
                 self.assertEqual(msg.count("<b>"),msg.count("</b>"))
+
+    def test_ordered_routes_cannot_mix_searches(self):
+        for uid in (1,2,3):
+            self.user(uid)
+        def record(uid, route, step, age=0):
+            self.db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                            (NOW-age,uid,"search_route",f"full:{route}:{step}"))
+        for uid in (1,2):
+            for route in ("a","b"):
+                for step in ("start","shown","shown","click","requested"):
+                    record(uid,route,step)
+        record(3,"c","start",9*D)
+        record(3,"c","shown")
+        record(3,"d","start")
+        record(3,"c","click")
+        record(3,"d","requested")
+        self.assertIn("Из полного разбора · 2 → 1 → 1 → 1",self.report("неделя",skip=(2,)))
+        self.assertIn("Из полного разбора · 3 → 3 → 3 → 2",self.report())

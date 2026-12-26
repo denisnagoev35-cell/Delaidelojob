@@ -45,7 +45,7 @@ class SearchTest(unittest.TestCase):
             self.assertTrue(st["done"])
             self.assertEqual(st["exp"],"1to3")
             self.assertNotIn("step",st)
-            self.assertIn("Получать новые подходящие вакансии",str(edit.call_args.args[3]))
+            self.assertIn("Получать такие вакансии",str(edit.call_args.args[3]))
             self.assertIn("персональную рассылку",edit.call_args.args[2])
             bot.pb_callback(self.db,1,1,5,"pb:c:s")
             bot.pb_callback(self.db,1,1,5,"pb:b:e")

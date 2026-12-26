@@ -118,7 +118,7 @@ class Flow(unittest.TestCase):
         self.add(2,-10000)
         self.add(3,baseline=True)
         self.assertIn(iv.CTA,str(bot.home_kb(self.db,1)))
-        self.assertIn("iv:open:salary",str(bot.final_kb(1)))
+        self.assertNotIn("iv:open:salary",str(bot.final_kb(1)))
         self.assertIn("iv:open:jobs",str(bot.pb_result_kb(uid=1)))
         self.assertFalse(iv.ann_due(self.db,self.t+2729))
         self.assertEqual([r["id"] for r in iv.ann_due(self.db,self.t+2730)], [1])

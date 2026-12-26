@@ -74,7 +74,7 @@ class NavigationTests(unittest.TestCase):
                            "rc:start:barista:msk:lt1","hour"):
                 tap(action)
             b.RC.message(b,self.db,1,"350",52)
-            for action in ("12","15","skip","jobs","result","jobs","pb:start","home:start","emp","home:start"):
+            for action in ("12","15","skip","jobs","result","jobs","pb:quick:rate:barista:msk:lt1","home:start","emp","home:start"):
                 tap(action)
             self.assertEqual(screen["text"],b.welcome(self.db,1))
             self.assertEqual(b.RC.last(self.db,1)["rate"],350)
@@ -239,3 +239,61 @@ class NavigationTests(unittest.TestCase):
                 self.assertEqual(edit.call_args.args[2],a.ASK_PLACE)
                 self.press("an:back")
                 self.assertEqual(edit.call_args.args[2],a.ASK_NAME)
+
+    def test_quick_full_search_and_opt_in(self):
+        with patch.object(b,"_answer"), patch.object(b,"podbor_allowed",return_value=True), \
+                patch.object(b,"member",return_value=True), patch.object(b,"send"), \
+                patch.object(b,"edit",return_value={"message_id":51}) as edit:
+            self.press("e:cook:msk:lt1")
+            self.press("f:cook")
+            markup=b.final_kb(1,self.db,"cook")
+            self.assertNotIn("Я работодатель",str(markup))
+            self.assertNotIn("Подработка курьером",str(markup))
+            self.assertIn("wk:ask:cook:msk",str(markup))
+            self.press(markup["inline_keyboard"][0][0]["callback_data"])
+            for fragment in ("Повар","Москва","До 1 года","минимум"):
+                self.assertIn(fragment,edit.call_args.args[2])
+            self.press("pb:s:5000")
+            self.assertIn("график",edit.call_args.args[2])
+            self.press("pb:g:shift")
+            self.assertIn("5 000", edit.call_args.args[2])
+            self.assertIsNone(self.db.execute("SELECT 1 FROM subs").fetchone())
+            self.press(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"])
+            self.assertEqual(b.sub_state(self.db,1,b.pb_get(self.db,1)),"same")
+            report="\n".join(b.RT.report(self.db,set(),{}))
+            self.assertIn("Из полного разбора · 1 → 1 → 1 → 1",report)
+            self.assertIn("Из сравнения ставок · 0 → 0 → 0 → 0",report)
+
+    def test_quick_region_and_preserve_subscription(self):
+        old=dict(prof="bar",exp="none",place="msk",salary=0,schedule="any",done=True)
+        b.pb_set(self.db,1,old)
+        with patch.object(b,"_answer"), patch.object(b,"podbor_allowed",return_value=True), \
+                patch.object(b,"member",return_value=True), patch.object(b,"send"), \
+                patch.object(b,"edit",return_value={"message_id":51}) as edit:
+            self.press("sb:on")
+            self.press("pb:quick:rate:cook:mo:lt1")
+            self.assertIn("городе Подмосковья",edit.call_args.args[2])
+            self.press("home:start")
+            self.assertEqual(b.pb_get(self.db,1),old)
+            self.press("pb:quick:rate:cook:mo:lt1")
+            b.pb_city_text(self.db,{"chat":{"id":1},"from":{"id":1}},"Химки")
+            self.assertIn("Химки",edit.call_args.args[2])
+            self.assertIn("минимум",edit.call_args.args[2])
+            self.press("pb:s:4000")
+            self.press("pb:g:part")
+            request = edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"]
+            self.press(request)
+            msg = edit.call_args.args
+            self.assertIn("Химки",msg[2])
+            self.assertIn("Бармен",msg[2])
+            confirm, cancel = [r[0]["callback_data"] for r in msg[3]["inline_keyboard"][:2]]
+            self.press(cancel)
+            self.assertEqual(b.sub_state(self.db,1,old),"same")
+            self.press("pb:s:6000")
+            self.press(confirm)
+            self.press(request)
+            self.assertEqual(b.sub_state(self.db,1,old),"same")
+            self.press("sb:on")
+            self.press(edit.call_args.args[3]["inline_keyboard"][0][0]["callback_data"])
+            self.assertEqual(b.sub_state(self.db,1,b.pb_get(self.db,1)),"same")
+            self.assertEqual(b.pb_get(self.db,1)["place"],"Химки")

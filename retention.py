@@ -128,10 +128,24 @@ def report(con,excluded,labels,period="",now=None):
     firstday=defaultdict(set)
     last={}
     new={u:r["first_seen"] for u,r in users.items() if r["first_seen"]>=since}
-    for uid,ts,kind in con.execute("""SELECT user_id,ts,type FROM events
+    routes = {}
+    reached = defaultdict(set)
+    steps = ("start", "shown", "click", "requested")
+    for uid,ts,kind,data in con.execute("""SELECT user_id,ts,type,data FROM events
             WHERE ts BETWEEN ? AND ? ORDER BY ts,rowid""",(since,now)):
         if uid not in users:
             continue
+        if kind in ("from_preview_compare","from_full_compare","from_full_weekly","from_full_form"):
+            reached[kind].add(uid)
+        if kind == "search_route":
+            parts = (data or "").split(":")
+            if len(parts) == 3 and parts[0] in ("full","rate"):
+                source, route, step = parts
+                key = (uid,source,route)
+                index = routes.get(key,0)
+                if index < len(steps) and step == steps[index]:
+                    routes[key] = index+1
+                    reached[source,step].add(uid)
         day=(ts+10800)//DAY
         if kind in FEATURES:
             usage[kind][uid].add(day)
@@ -156,6 +170,14 @@ def report(con,excluded,labels,period="",now=None):
     lines+=["","🛠 <b>Функции за период</b>","Пользователи · из них в разные дни"]
     for k,label in FEATURES.items():
         lines.append(f"{label} — {len(usage[k])} · {sum(len(s)>1 for s in usage[k].values())}")
+    lines += ["", "🔀 <b>Переходы после расчёта</b>",
+              "Уникальные пользователи с начала учёта за выбранный период.",
+              f"Нажали «Мне недоплачивают?» из результата — {len(reached['from_preview_compare'])} · из разбора — {len(reached['from_full_compare'])}",
+              f"Из разбора открыли предложение сводки — {len(reached['from_full_weekly'])} · раздел анкет — {len(reached['from_full_form'])}",
+              "Начали подбор → получили подборку → нажали 🔔 → запросили рассылку",
+              "По порядку в одном поиске. Замена рассылки учитывается после подтверждения."]
+    for source,label in (("full","Из полного разбора"), ("rate","Из сравнения ставок")):
+        lines.append(label + " · " + " → ".join(str(len(reached[source,k])) for k in steps))
     lines+=[""]+mailing(con,excluded,since,now)
     lines+=["","🚪 <b>Последнее событие до первого выхода</b>","После вступления. Причина выхода неизвестна."]
     kinds=Counter(last.values())

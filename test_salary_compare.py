@@ -91,7 +91,7 @@ class RateTests(unittest.TestCase):
                 rows = edit.call_args.args[3]["inline_keyboard"]
                 self.assertEqual([[x["text"] for x in row] for row in rows],
                                  [[b.PODBOR_BTN[0]], ["⬅️ К расчёту", "🏠 В меню"]])
-                self.assertEqual(rows[0][0]["callback_data"], "pb:start")
+                self.assertEqual(rows[0][0]["callback_data"], "pb:quick:rate:cook:msk:1to3")
                 back, home = [x["callback_data"] for x in rows[1]]
                 rc.clear(1)
                 tap(back)
@@ -301,7 +301,7 @@ class RateTests(unittest.TestCase):
         self.assertIn("350 ₽ в час",hourly)
         self.assertNotIn("пересчитана",hourly)
         self.assertEqual(rc.converted(dict(self.s,unit="month",rate=60000),"hour")["rate"],250)
-        self.assertIn("Медиана по Москве",rc.report(dict(self.s,reg="mo"),z)[0])
+        self.assertIn("В Московской области пока мало данных",rc.report(dict(self.s,reg="mo"),z)[0])
 
     def test_flow(self):
         def cb(data):
@@ -424,7 +424,7 @@ class RateTests(unittest.TestCase):
         for exp, expected in [("none",300),("1to3",500),("gt3",500)]:
             values, _ = rc.sample(z,dict(self.s,unit="hour",exp=exp))
             self.assertEqual([x[0] for x in values],[expected]*5)
-        self.assertEqual(rc.sample(z,dict(self.s,unit="hour",reg="mo")),rc.sample(z,dict(self.s,unit="hour")))
+        self.assertEqual(rc.sample(z,dict(self.s,unit="hour",reg="mo"))[0],[])
 
     def test_delivery_failure_then_retry(self):
         rc.sessions[1]=dict(self.s,step="tips",token="t",until=time.monotonic()+60)
@@ -547,17 +547,26 @@ class RateTests(unittest.TestCase):
         self.put(10,350,55,unit="hour",body="⏰ гибкий график")
         z=rc.snapshot(self.db,"2026-12")
         self.assertEqual(z["windows"]["cook:msk:hour"],90)
-        self.assertIn("90 дней",rc.report(dict(self.s,reg="mo",unit="hour"),z)[0])
+        self.assertIn("90 дней",rc.report(dict(self.s,reg="msk",unit="hour"),z)[0])
         self.put(11,4000,2)
         z=rc.snapshot(self.db,"2026-12")
         self.assertEqual(z["windows"]["cook:msk:shift"],30)
-        self.assertEqual(len(rc.sample(z,dict(self.s,reg="mo"))[0]),5)
-        main, by_hour = rc.report(dict(self.s, reg="mo"), z)[0].split("🕐")
+        self.assertEqual(len(rc.sample(z,dict(self.s,reg="mo"))[0]),4)
+        main, by_hour = rc.report(dict(self.s, reg="msk"), z)[0].split("🕐")
         self.assertIn("30 дней", main)
         self.assertNotIn("60 дней", main)
         self.assertIn("60 дней", by_hour)
         self.assertNotIn("30 дней", by_hour)
-        self.assertEqual(rc.sample(z,self.s),rc.sample(z,dict(self.s,reg="mo")))
+        self.assertNotEqual(rc.sample(z,self.s),rc.sample(z,dict(self.s,reg="mo")))
+        self.assertTrue(rc.moscow_available(dict(self.s,reg="mo"),z))
+        self.put(999,8600,1,city="Химки")
+        z=rc.snapshot(self.db,"2026-12")
+        self.assertFalse(rc.moscow_available(dict(self.s,reg="mo"),z))
+        mo, shared = rc.report(dict(self.s,reg="mo"),z)
+        self.assertIn("Медиана по Московской области — <b>8 200", mo)
+        self.assertIn("30 дней",mo)
+        self.assertIn("За час в Московской области",mo)
+        self.assertIn("Московской области",shared)
 
     def test_personal_equivalents_do_not_change_job_filter(self):
         for i in range(5):
@@ -570,8 +579,14 @@ class RateTests(unittest.TestCase):
         with patch.object(b,"send") as send:
             rc.prompt(b,self.db,1,s)
             text=str(send.call_args)
+            self.assertIn("Сравнить с Москвой",text)
+            self.assertNotIn("350 ₽ в час",text)
+            rc.remember(self.db,1,s)
+            rc.advance(b,self.db,1,s,"moscow")
+            text = str(send.call_args)
             self.assertIn("350 ₽ в час",text)
             self.assertIn("5 из 6",text)
+            self.assertEqual(rc.last(self.db,1)["reg"],"mo")
             self.assertIn("3 600 ₽ за смену", text)
             self.assertIn("72 000 ₽ в месяц", text)
             for term in ("Сравнить по твоему графику","пересчитан","₽/смена","₽/мес."):

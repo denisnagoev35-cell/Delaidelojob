@@ -142,7 +142,7 @@ def text(con, u, kind=None):
     if kind == "podbor_continue":
         return "👋 Ты начал искать работу, но не закончил подборку. Давай продолжим?"
     if kind == "mail_offer":
-        return "🔔 Хочешь получать новые вакансии под свой запрос? Подключи рассылку — бот будет присылать их автоматически."
+        return B.mail_offer(B.pb_get(con, u["id"]))
     if kind == "mail_wait":
         return "🔔 Твоя рассылка вакансий ждёт тебя. Подпишись на канал — бот включит её автоматически."
     if kind == "home":
@@ -161,11 +161,11 @@ def text(con, u, kind=None):
             "Полный разбор зарплаты тоже ждёт тебя: подпишись на канал — бот пришлёт его автоматически.")
 
 
-def markup(prof=None, kind="salary_join"):
+def markup(prof=None, kind="salary_join", query=None):
     action = {
         "salary_continue": ("💰 Продолжить расчёт", "rm:salary"),
         "podbor_continue": ("🔎 Продолжить подбор", "rm:podbor"),
-        "mail_offer": ("🔔 Включить рассылку", "rm:mail"),
+        "mail_offer": ("🔔 Получать такие вакансии", "rm:mail:" + B.query_id(query) if query else "rm:mail"),
         "home": ("🔎 Открыть бот", "home:start"),
         "mail_wait": ("📢 Открыть канал", B.CHANNEL_INVITE),
         "salary_join": ("📢 Открыть канал", B.CHANNEL_INVITE),
@@ -224,7 +224,8 @@ def tick(con):
         kind = scenario(con, u)
         if not kind:
             continue
-        body,keyboard=text(con,u,kind),markup(kind=kind)
+        query = B.pb_get(con, uid) if kind == "mail_offer" else None
+        body,keyboard=text(con,u,kind),markup(kind=kind, query=query)
         _mark(con,uid,"sending")
         try:
             B.send(uid,body,keyboard)
@@ -278,8 +279,14 @@ def callback(con, uid, chat_id, mid, data):
     elif data == "rm:podbor" and B.podbor_allowed(uid):
         B.pb_continue(con, uid, chat_id, mid)
         B.event(con, uid, "remind_return", "podbor")
-    elif data == "rm:mail" and B.podbor_allowed(uid):
+    elif (data == "rm:mail" or data.startswith("rm:mail:")) and B.podbor_allowed(uid):
         st = B.pb_get(con, uid)
+        if data != "rm:mail" and data != "rm:mail:" + B.query_id(st):
+            return B.edit(chat_id, mid, "Запрос изменился. Проверь актуальную подборку.",
+                          B.kb([[B.PODBOR_BTN], B.nav_row()]))
+        if data != "rm:mail":
+            B.event(con, uid, "mail_click", "rm:mail")
+            B.transition(con, uid, st, "click")
         if st.get("done") and st.get("prof") in WHO:
             active = con.execute("SELECT active FROM subs WHERE user_id=?", (uid,)).fetchone()
             if not active or not active["active"]:

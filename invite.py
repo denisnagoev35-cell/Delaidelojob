@@ -301,7 +301,7 @@ def screen_kb(ln, post_id=None):
     return B.kb([[("📤 Отправить друзьям", share_url(ln["link"]))],
                  [("🔗 Отправить только ссылку", share_url(ln["link"], None))],
                  [("💰 Мой заработок", "iv:wallet")],
-                 [("ℹ️ Условия и выплаты", "iv:terms:link")]])
+                 [("ℹ️ Условия и выплаты", "iv:terms:link")], B.nav_row()])
 
 
 def wallet(con, ln):
@@ -377,13 +377,13 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
         names = {"paid":"выплачено", "ask":"нужны реквизиты", "wait":"на проверке", "rejected":"отклонено"}
         lines = [f"{time.strftime('%d.%m.%Y', time.gmtime(r['created']+10800))} · {_rub(r['amount'])} · {names[r['status']]}" for r in rows]
         t = "📋 <b>Последние заявки на выплату</b>\n" + ("\n".join(lines) or "Заявок пока нет.")
-        markup = B.kb([[("← Назад", "iv:wallet")]])
+        markup = B.kb([B.nav_row("iv:wallet")])
     elif view == "wallet":
         t = wallet(con, ln)
         markup = B.kb([[("📤 Пригласить друзей", "iv:link")],
                        [("📋 История выплат", "iv:history")],
                        [("ℹ️ Условия и выплаты", "iv:terms:wallet")],
-                       [("← Главное меню", "iv:home")]])
+                       [("🏠 В меню", "iv:home")]])
     elif month_closed(con) or counts(con, ln["id"])["counted"] >= ln["cap"]:
         t = CLOSED_TEXT if month_closed(con) else f"Лимит ссылки исчерпан. Напиши {CONTACT}."
         markup = B.kb([[("💰 Мой заработок", "iv:wallet")]])
@@ -435,7 +435,7 @@ def callback(con, uid, chat_id, mid, data):
         B.event(con, uid, "invite_terms", src)
         rows = [] if ln else [[("💸 Получить свою ссылку", "iv:get:" + src)]]
         rows += [[("💬 Задать вопрос", "https://t.me/" + CONTACT.lstrip("@"))],
-                 [("← Назад", "iv:back:" + src)]]
+                 B.nav_row("iv:back:" + src)]
         B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(), B.kb(rows))
     elif action == "get":
         if not ln:
@@ -448,7 +448,7 @@ def callback(con, uid, chat_id, mid, data):
                     msg = ("Не удалось проверить подписку. Попробуй ещё раз." if member is None
                            else "Подпишись на канал и нажми «Проверить подписку».")
                     B.edit(chat_id, mid, msg, B.kb([[("Подписаться на канал", B.CHANNEL_INVITE)],
-                            [("Проверить подписку", "iv:get:" + src)], [("← Назад", "iv:back:" + src)]]))
+                            [("Проверить подписку", "iv:get:" + src)], B.nav_row("iv:back:" + src)]))
                     return
             try:
                 ln = create_link(con, uid, str(uid))

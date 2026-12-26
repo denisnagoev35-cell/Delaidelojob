@@ -546,6 +546,8 @@ def anketa_menu_btn(con, uid):
     if uid is None or not AN.allowed(uid):
         return None
     title = "📝 Моя анкета" if con is not None and AN.my_anketa(con, uid) else "📝 Создать анкету соискателя"
+    if con is not None and AN.st_get(con, f"an:{uid}").get("_paused"):
+        title = "📝 Продолжить анкету"
     return (title, "an:start")
 
 
@@ -565,6 +567,33 @@ def home_kb(con, uid):
     return kb(rows)
 
 
+def nav_row(back=None):
+    return ([("⬅️ Назад", back)] if back else []) + [("🏠 В меню", "home:start")]
+
+
+def salary_region_kb(prof, exp=None):
+    return kb([[(name, f"e:{prof}:{reg}:{exp}" if exp in T.EXPERIENCE else f"r:{prof}:{reg}")
+                for reg, name in T.REGIONS.items()], nav_row("salary:start")])
+
+
+def salary_exp_kb(prof, reg):
+    return kb([[(name, f"e:{prof}:{reg}:{k}")] for k, name in T.EXPERIENCE.items()]
+              + [nav_row("nav:region:" + prof)])
+
+
+def salary_preview(con, uid, chat_id, mid, prof, reg, exp):
+    rows = [[("🔓 Открыть полный разбор", f"f:{prof}")]]
+    rows += RC.button(sys.modules[__name__], uid, prof, reg, exp)
+    rows += [[("🔁 Другая профессия", "restart")], nav_row(f"nav:exp:{prof}:{reg}")]
+    edit(chat_id, mid, result_text(prof, reg, exp, con, uid), kb(rows))
+
+
+def report_nav(user, prof):
+    if user and user["profession"] == prof and user["region"] in T.REGIONS and user["exp"] in T.EXPERIENCE:
+        return nav_row(f"nav:result:{prof}:{user['region']}:{user['exp']}")
+    return nav_row("salary:start")
+
+
 def professions_kb(uid=None, con=None, back=False):
     keys = list(T.PROFESSIONS)
     rows = RC.menu(sys.modules[__name__], con, uid)
@@ -581,7 +610,7 @@ def professions_kb(uid=None, con=None, back=False):
         rows.append([IV.menu_btn(uid, con)])
     rows.append([("🏪 Я работодатель", "emp")])
     if back:
-        rows.append([("⬅️ Главное меню", "home:start")])
+        rows.append([("🏠 В меню", "home:start")])
     return kb(rows)
 
 
@@ -616,7 +645,7 @@ def final_kb(uid=None, con=None, prof=None):
         [anketa_btn],
         [("🛵 Подработка курьером", T.COURIER_URL)],
         [("🔁 Другая профессия", "restart"), ("🏪 Я работодатель", "emp")],
-        [("🏠 В меню", "home:start")],
+        report_nav(user, prof),
     ])
 
 
@@ -637,7 +666,7 @@ def result_text(prof_key, region_key, exp_key, con=None, uid=None):
                            range=html.escape(rng), source=html.escape(source), exp_note=note)
     if RC.button(sys.modules[__name__], uid, prof_key, region_key, exp_key):
         text = text.removesuffix(" — открыт для подписчиков канала.").rstrip(".")
-        text += (".\n\n📊 Мне недоплачивают? — узнай, сколько предлагают за такую же работу в Москве."
+        text += (".\n\n📊 Мне недоплачивают? — узнай, сколько предлагают за такую же работу в выбранном регионе."
                  "\n\n⭐ Обе функции доступны подписчикам канала.")
     return text
 
@@ -672,6 +701,7 @@ def on_start(con, msg):
     payload = parts[1] if len(parts) > 1 else ""
     if payload.startswith("demo_"):
         return SD.start(sys.modules[__name__],con,msg,payload)
+    pb_leave_city(con, uid)
     school = None
     if payload.startswith("sch_"):
         school = SC.claim(con, payload, uid)
@@ -720,7 +750,8 @@ def on_start(con, msg):
         if payload == "kandidaty" and AN.emp_allowed(uid):
             AN.emp_start(con, uid, chat)
             return
-        AN.st_set(con, f"an:{uid}", None)   # /start посреди анкеты — начинаем с чистого листа
+        if not AN.st_get(con, f"an:{uid}").get("_paused"):
+            AN.st_set(con, f"an:{uid}", None)
         AN.st_set(con, f"ac:{uid}", None)
     if site_entry and site_entry[2] == "podbor":
         if podbor_allowed(uid):
@@ -745,7 +776,7 @@ def on_start(con, msg):
         exp_txt = "" if prof == "staff" else f" · опыт: {T.EXPERIENCE[exp].lower()}"   # хозу опыт на сайте не спрашиваем
         send(chat, f"{p['emoji']} <b>{p['name']}</b>{exp_txt}\n\n"
                    f"Осталось одно — {T.ASK_REGION[2:].lower()}",
-             kb([[(name, f"e:{prof}:{k}:{exp}") for k, name in T.REGIONS.items()]]))
+             salary_region_kb(prof, exp))
         return
     if salary_source(source) or (site_entry and site_entry[2] == "salary"):
         RM.record_flow(con, uid, "salary_begin")
@@ -922,6 +953,8 @@ def on_callback(con, cq):
         member(con, uid, 0, initial=True)
     if data in ("sb:on", "rm:mail"):
         event(con, uid, "mail_click", data)
+    if data in ("home:start", "restart", "salary:start") or data.startswith(("nav:", "p:", "r:", "e:")):
+        pb_leave_city(con, uid)
     if not data.startswith("rc:"):
         RC.clear(uid)
         RM.record_action(con, uid, data)
@@ -977,6 +1010,7 @@ def on_callback(con, cq):
     elif data in ("restart", "salary:start"):
         edit(chat_id, mid, salary_welcome(), professions_kb(uid, con, back=True))
     elif data == "home:start":
+        AN.pause_form(con, uid, chat_id, mid)
         g=GR.active(con,uid)
         if g and chat_id == uid:
             return GR.home(sys.modules[__name__],con,uid,mid,g)
@@ -987,18 +1021,32 @@ def on_callback(con, cq):
         edit(chat_id, menu_mid, T.EMPLOYER.format(contact=T.CONTACT, oferta=T.OFERTA_URL),
              kb(rows + [[("✍️ Написать", f"https://t.me/{T.CONTACT.lstrip('@')}")],
                         [("🏠 В меню", "home:start")]]))
+    elif data.startswith("nav:"):
+        parts = data.split(":")
+        if len(parts) < 3 or parts[2] not in T.PROFESSIONS or parts[2] == "courier":
+            return
+        prof = parts[2]
+        if parts[1] == "region" and len(parts) == 3:
+            RM.record_flow(con, uid, "salary_region", prof=prof)
+            edit(chat_id, mid, T.ASK_REGION, salary_region_kb(prof))
+        elif parts[1] == "exp" and len(parts) == 4 and parts[3] in T.REGIONS:
+            RM.record_flow(con, uid, "salary_exp", prof=prof, region=parts[3])
+            edit(chat_id, mid, T.ASK_EXP, salary_exp_kb(prof, parts[3]))
+        elif parts[1] == "result" and len(parts) == 5 and parts[3] in T.REGIONS and parts[4] in T.EXPERIENCE:
+            reg, exp = parts[3:]
+            RM.record_flow(con, uid, "salary_result", prof=prof, region=reg, exp=exp)
+            salary_preview(con, uid, chat_id, mid, prof, reg, exp)
     elif data.startswith("p:") and data[2:] in T.PROFESSIONS:
         set_user(con, uid, profession=data[2:])
         event(con, uid, "profession", data[2:])
         edit(chat_id, mid, T.ASK_REGION,
-             kb([[(name, f"r:{data[2:]}:{k}") for k, name in T.REGIONS.items()]]))
+             salary_region_kb(data[2:]))
     elif data.startswith("r:"):
         _, prof, reg = (data.split(":") + ["", "", ""])[:3]
         if prof in T.PROFESSIONS and reg in T.REGIONS:
             set_user(con, uid, region=reg)
             event(con, uid, "salary_region", reg)
-            rows = [[(name, f"e:{prof}:{reg}:{k}")] for k, name in T.EXPERIENCE.items()]
-            edit(chat_id, mid, T.ASK_EXP, kb(rows))
+            edit(chat_id, mid, T.ASK_EXP, salary_exp_kb(prof, reg))
     elif data.startswith("e:"):
         _, prof, reg, exp = (data.split(":") + ["", "", "", ""])[:4]
         if prof in T.PROFESSIONS and reg in T.REGIONS and exp in T.EXPERIENCE:
@@ -1006,10 +1054,7 @@ def on_callback(con, cq):
             event(con, uid, "salary_region", reg)
             event(con, uid, "salary_experience", exp)
             event(con, uid, "result", f"{prof}:{reg}:{exp}")
-            edit(chat_id, mid, result_text(prof, reg, exp, con, uid),
-                 kb([[("🔓 Открыть полный разбор", f"f:{prof}")]]
-                    + RC.button(sys.modules[__name__], uid, prof, reg, exp)
-                    + [[("🔁 Другая профессия", "restart"), ("🏠 В меню", "home:start")]]))
+            salary_preview(con, uid, chat_id, mid, prof, reg, exp)
     elif data.startswith("f:") and data[2:] in T.PROFESSIONS:
         prof = data[2:]
         # Leave separate reminders and automatic deliveries untouched.
@@ -1036,7 +1081,7 @@ def on_callback(con, cq):
                 answer_text = T.NOT_SUBSCRIBED_YET
             else:
                 show_full(T.NEED_SUB,
-                     kb([[("📢 Подписаться на канал", CHANNEL_INVITE)]]))
+                     kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], report_nav(get_user(con, uid), prof)]))
     if not answered:
         _answer(cq["id"], answer_text)
 
@@ -1330,6 +1375,18 @@ def pb_set(con, uid, d):
     con.commit()
 
 
+def pb_leave_city(con, uid):
+    st = pb_get(con, uid)
+    if st.get("wait") == "city":
+        st.pop("wait")
+        st.pop("city_mid", None)
+        if st.get("done"):
+            st.pop("step", None)
+        else:
+            st["step"] = "w"
+        pb_set(con, uid, st)
+
+
 def pb_prof_kb():
     keys = list(T.PROFESSIONS)
     return kb([[(f"{T.PROFESSIONS[k]['emoji']} {T.PROFESSIONS[k]['name']}", f"pb:p:{k}") for k in keys[i:i + 2]]
@@ -1350,29 +1407,29 @@ def pb_q_prof(chat_id, mid):
 def pb_q_place(chat_id, mid):
     edit(chat_id, mid, "2/5 · 📍 Где удобно работать?",
          kb([[("Москва", "pb:w:msk"), ("Подмосковье", "pb:w:mo")], [("Не важно", "pb:w:any")],
-             [("⬅️ Назад", "pb:b:p")]]))
+             nav_row("pb:b:p")]))
 
 
 def pb_q_exp(chat_id, mid, prefix=""):
     edit(chat_id, mid, prefix + "3/5 · 🧑‍🍳 Какой у тебя опыт?",
-         kb([[(name, f"pb:e:{k}")] for k, name in T.EXPERIENCE.items()] + [[("⬅️ Назад", "pb:b:w")]]))
+         kb([[(name, f"pb:e:{k}")] for k, name in T.EXPERIENCE.items()] + [nav_row("pb:b:w")]))
 
 
 def pb_q_salary(chat_id, mid):
     edit(chat_id, mid, "4/5 · 💰 Сколько хочешь за смену (минимум)?",
          kb([[(f"от {PB.money(v)} ₽" if v else "Не важно", f"pb:s:{v}") for v in PB_SALARY[i:i + 2]]
-             for i in range(0, len(PB_SALARY), 2)] + [[("⬅️ Назад", "pb:b:e")]]))
+             for i in range(0, len(PB_SALARY), 2)] + [nav_row("pb:b:e")]))
 
 
 def pb_q_sched(chat_id, mid):
     edit(chat_id, mid, "5/5 · 🕒 Какой график нужен?",
-         kb([[(n, f"pb:g:{k}")] for n, k in PB_SCHED] + [[("⬅️ Назад", "pb:b:s")]]))
+         kb([[(n, f"pb:g:{k}")] for n, k in PB_SCHED] + [nav_row("pb:b:s")]))
 
 
 def pb_city_prompt(con, uid, chat_id, mid, st, error=False):
     text = ("Не нашёл такой город в МО 🙈 Напиши как на карте, например Красногорск"
             if error else "2/5 · 🏙 Напиши город, например Химки")
-    sent = edit(chat_id, mid, text, kb([[("⬅️ Назад", "pb:b:w")]]), strict=True)
+    sent = edit(chat_id, mid, text, kb([nav_row("pb:b:w")]), strict=True)
     if chat_id == uid:
         st["city_mid"] = sent["message_id"] if isinstance(sent, dict) else mid
     pb_set(con, uid, st)
@@ -1413,9 +1470,8 @@ def pb_result_kb(sub_state="none", uid=None, offer_anketa=False):
         [("📍 Место", "pb:c:w"), ("💰 Ставка", "pb:c:s")],
         [("🕒 График", "pb:c:g"), ("🧑‍🍳 Опыт", "pb:c:e")],
         [("🆕 Новый поиск", "pb:new")],
-        [("🏠 В меню", "home:start")],
         [("📢 Все вакансии", CHANNEL_INVITE)],
-    ] + ([[IV.menu_btn(uid, source="jobs")]] if uid is not None and IV.enabled() and IV.allowed(uid) else []))
+    ] + ([[IV.menu_btn(uid, source="jobs")]] if uid is not None and IV.enabled() and IV.allowed(uid) else []) + [nav_row()])
 
 
 def sub_state(con, uid, st):
@@ -1515,7 +1571,7 @@ def pb_callback(con, uid, chat_id, mid, data):
         st.pop("wait", None)
         pb_after(con, uid, chat_id, mid, st, "p")
     elif "prof" not in st:
-        edit(chat_id, mid, "Давай начнём заново 🙂", kb([[PODBOR_BTN]]))
+        edit(chat_id, mid, "Давай начнём заново 🙂", kb([[PODBOR_BTN], nav_row()]))
     elif step == "w" and val in ("msk", "mo", "any"):
         if val == "mo":
             st["wait"] = "city"
@@ -1662,7 +1718,7 @@ def sub_callback(con, uid, chat_id, mid, data):
         if chat_id != uid or not token.isdigit():
             return
         if not sub or not sub["active"]:
-            return edit(chat_id,mid,"🔕 Рассылка уже выключена.",kb([[PODBOR_BTN]]))
+            return edit(chat_id,mid,"🔕 Рассылка уже выключена.",kb([[PODBOR_BTN], nav_row()]))
         if (MA.requested(con,sub) > int(token) or sub["paused_at"] is not None
                 or not DL.seen(con,"no_match",uid,int(token))):
             return edit(chat_id,mid,"Условия или статус рассылки изменились.",sub_kb())
@@ -1680,7 +1736,7 @@ def sub_callback(con, uid, chat_id, mid, data):
     if data == "sb:on":
         if not (st.get("done") and not st.get("step") and st.get("prof") in T.PROFESSIONS and st["prof"] != "courier"):
             event(con, uid, "mail_stale")
-            send(chat_id, "Открой актуальную подборку, чтобы включить рассылку.", kb([[PODBOR_BTN]]))
+            send(chat_id, "Открой актуальную подборку, чтобы включить рассылку.", kb([[PODBOR_BTN], nav_row()]))
             return
         q = pb_query(st)
         previous = con.execute("SELECT query, active, paused_at FROM subs WHERE user_id=?", (uid,)).fetchone()
@@ -1710,14 +1766,14 @@ def sub_callback(con, uid, chat_id, mid, data):
                            "Пока не удалось проверить подписку на канал. Если ты уже подписан, рассылка включится автоматически после проверки.")
             send(chat_id, "🔔 <b>Твой запрос сохранён!</b>\n\n" + instruction +
                  "\nВозвращаться в бот и нажимать дополнительные кнопки не нужно.",
-                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("🔕 Отменить рассылку", "sb:off")]]))
+                 kb([[("📢 Подписаться на канал", CHANNEL_INVITE)], [("🔕 Отменить рассылку", "sb:off")], nav_row()]))
     elif data == "sb:off":
         con.execute("UPDATE subs SET active=0 WHERE user_id=?", (uid,))
         con.execute("DELETE FROM sub_queue WHERE user_id=?", (uid,))
         con.commit()
         event(con, uid, "sub_off")
         send(chat_id, "🔕 Рассылка выключена. Включить снова — кнопкой «🔔» под подборкой.",
-             kb([[("🔎 Открыть подборку", "sb:edit")]]))
+             kb([[("🔎 Открыть подборку", "sb:edit")], nav_row()]))
     elif data == "sb:edit":
         r = con.execute("SELECT query FROM subs WHERE user_id=?", (uid,)).fetchone()
         if r:
@@ -2031,7 +2087,7 @@ def subs_tick(con):
                 con.execute("UPDATE subs SET active=0 WHERE user_id=?", (r["user_id"],))
                 con.commit()
                 send(r["user_id"], "🔕 Выключил рассылку вакансий. Вернуть — кнопкой «🔔» под подборкой.",
-                     kb([[PODBOR_BTN]]))
+                     kb([[PODBOR_BTN], nav_row()]))
 
 
 def on_testrass(con, msg):

@@ -425,6 +425,7 @@ def access(bot, con, uid, s):
     else:
         text = "Telegram пока не подтвердил подписку. Попробуй ещё раз чуть позже."
     rows.append([("📊 Открыть сравнение", retry)])
+    rows.append(bot.nav_row())
     screen(bot, uid, s, text, bot.kb(rows))
     if member is False:
         sessions[uid]["screen_id"] = s.get("screen_id")
@@ -455,12 +456,19 @@ def prompt(bot, con, uid, s, error=None):
                    for k, v in T.PROFESSIONS.items() if k in ZP.EXTRA]
         rows.extend(options[i:i+2] for i in range(0, len(options), 2))
     elif step in ("reg", "exp"):
-        text = T.PROFESSIONS[s["prof"]]["name"] + "\n\n"
-        text += "Где ищешь работу?" if step == "reg" else "Какой у тебя опыт в этой профессии?"
+        text = "📊 Сравнение ставок · " + T.PROFESSIONS[s["prof"]]["name"]
+        if step == "exp":
+            text += " · " + T.REGIONS[s["reg"]]
+        text += "\n\n"
+        text += "С вакансиями какого региона сравнить твою ставку?" if step == "reg" else "Какой у тебя опыт в этой профессии?"
         choices = T.REGIONS if step == "reg" else T.EXPERIENCE
-        rows.extend([(title, cb(k))] for k, title in choices.items())
+        options = [(title, cb(k)) for k, title in choices.items()]
+        if step == "reg":
+            rows.append(options)
+        else:
+            rows.extend([item] for item in options)
     elif step == "unit":
-        text = "📊 <b>Сравним ставку с вакансиями канала</b>\n\nКак тебе платят? Выбери единицу для сравнения с вакансиями. Я также покажу ставку за час, смену и месяц без доплат."
+        text = "📊 <b>Сравним ставку с вакансиями канала</b>\n\nКак тебе платят на текущей работе? Я также покажу ставку за час, смену и месяц без доплат."
         text += "\n\nПоследний расчёт сохранится в твоём профиле. Его можно удалить в любой момент."
         rows.append([(title, cb(k)) for k, title in UNITS.items()])
     elif step == "rate":
@@ -493,9 +501,17 @@ def prompt(bot, con, uid, s, error=None):
         g = bot.GR.active(con, uid)
         full = bot.GR.key(g, "full") if g and g["prof"] == s["prof"] and g["exp"] else "f:" + s["prof"]
         rows.append([("🔓 Полный разбор", full)])
-    if step not in ("done", "prof") and (step != "unit" or s.get("restart")):
-        rows.append([("⬅️ Назад", cb("back"))])
-    rows.append([("🏠 В меню" if step == "done" else "Отмена", cb("cancel"))])
+    back = None
+    if step in ("unit", "rate", "hours", "shifts", "tips"):
+        text = f"{T.PROFESSIONS[s['prof']]['name']} · {T.REGIONS[s['reg']]}\n\n" + text
+    if step == "unit" and not s.get("restart"):
+        g = bot.GR.active(con, uid)
+        back = bot.GR.key(g, "salary") if g else f"nav:result:{s['prof']}:{s['reg']}:{s['exp']}"
+    elif step == "prof":
+        back = "rc:last" if last(con, uid) else None
+    elif step != "done":
+        back = cb("back")
+    rows.append(bot.nav_row(back))
     screen(bot, uid, s, (error + "\n\n" if error else "") + text, bot.kb(rows))
 
 
@@ -652,7 +668,7 @@ def callback(bot, con, uid, chat, data, mid=None):
             advance(bot, con, uid, s, parts[2])
     elif not mid or sessions.get(uid, {}).get("screen_id") != mid:
         show("У этого вопроса уже есть ответ или время истекло. Продолжи с последнего сообщения или начни заново.",
-             bot.kb([[("К зарплатам", "salary:start")]]))
+             bot.kb([[("К зарплатам", "salary:start")], bot.nav_row()]))
 
 
 def message(bot, con, uid, text, message_id=None):

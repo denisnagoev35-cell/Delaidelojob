@@ -170,7 +170,7 @@ def kb_prof():
     for i in range(0, len(PROF_KEYS), 2):
         rows.append([(prof_name(k), f"an:p:{k}") for k in PROF_KEYS[i:i + 2]])
     rows.append([(f"{OTHER_EMOJI} Другое", "an:p:other")])
-    rows.append([("Отмена", "an:cancel")])
+    rows.append([("Отменить заполнение", "an:cancel")])
     return B.kb(rows)
 
 
@@ -218,6 +218,13 @@ def start(con, uid, chat_id, mid=None, *, graduate=None):
     if not allowed(uid):
         B.edit(chat_id, mid, "📝 Анкеты скоро появятся. Пока можно посмотреть вакансии 👇", B.professions_kb(uid))
         return
+    draft = st_get(con, f"an:{uid}")
+    if draft.get("_paused") and draft.get("consent"):
+        draft["_mid"] = mid
+        draft.pop("_paused")
+        form_screen(uid, chat_id, draft, draft["_screen"])
+        st_set(con, f"an:{uid}", draft)
+        return
     mine = my_anketa(con, uid)
     if mine:
         d = json.loads(mine["data"])
@@ -230,7 +237,7 @@ def start(con, uid, chat_id, mid=None, *, graduate=None):
                   [("← Назад",f"gr:{graduate}:profile")]]))
     st_set(con, f"an:{uid}", {})
     B.edit(chat_id, mid, INTRO.format(url=CONSENT_URL),
-           B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], [("Отмена", "home:start")]]))
+           B.kb([[("✅ Согласен, заполнить анкету", "an:ok")], [("🏠 В меню", "home:start")]]))
     B.event(con, uid, "anketa_open")
 
 
@@ -239,7 +246,65 @@ def my_anketa(con, uid):
                        (uid,)).fetchone()
 
 
+def pause_form(con, uid, chat, mid):
+    if chat != uid:
+        return
+    emp = st_get(con, f"ae:{uid}")
+    if emp.get("wait") == "city":
+        emp.pop("wait")
+        st_set(con, f"ae:{uid}", emp)
+    d = st_get(con, f"an:{uid}")
+    if d.get("_screen") and d.get("consent") and d.get("_mid") == mid:
+        if d.pop("wait", None) == "phone":
+            B.tg("sendMessage", chat_id=chat, text="Ввод номера отменён.", reply_markup={"remove_keyboard": True})
+        d["_paused"] = True
+        st_set(con, f"an:{uid}", d)
+
+
+FORM_ORDER = ("name", "profession", "prof", "experience", "place", "city",
+              "salary", "schedule", "about", "photo", "contact")
+
+
+def form_back(d):
+    steps = list(FORM_ORDER)
+    if d.get("_school_form"):
+        steps = ["name"] + steps[4:]
+    elif d.get("prof") != "other":
+        steps.remove("prof")
+    if d.get("place") in ("msk", "any", None) and d["_screen"] != "city":
+        steps.remove("city")
+    i = steps.index(d["_screen"])
+    return steps[i-1] if i else None
+
+
+def form_screen(uid, chat, d, step):
+    fields = {
+        "name": (ASK_NAME, None), "profession": (ASK_PROF, kb_prof),
+        "prof": ("✍️ Напиши, кем хочешь работать, например: <b>сушист</b>, <b>кассир</b>, <b>мойщик посуды</b>", None),
+        "experience": (ASK_EXP, kb_exp), "place": (ASK_PLACE, kb_place),
+        "city": (ASK_CITY, None), "salary": (ASK_SAL, kb_sal),
+        "schedule": (ASK_SCHED, kb_sched), "about": (ASK_ABOUT, lambda: kb_skip("about")),
+        "photo": (ASK_PHOTO, lambda: kb_skip("photo")),
+        "contact": (ASK_CONTACT, lambda: kb_contact(d.get("username"))),
+    }
+    text, keyboard = fields[step]
+    d["_screen"] = step
+    d.pop("wait", None)
+    if step in ("name", "prof", "city", "about", "photo"):
+        d["wait"] = step
+    _question(uid, chat, d, text, keyboard() if keyboard else None)
+
+
 def _question(uid, chat, draft, text, markup=None):
+    if draft.get("consent") and draft.get("_screen"):
+        back = form_back(draft)
+        rows = list((markup or {}).get("inline_keyboard", []))
+        if not any(x.get("callback_data") == "an:cancel" for row in rows for x in row):
+            rows += B.kb([[("Отменить заполнение", "an:cancel")]])["inline_keyboard"]
+        rows += B.kb([B.nav_row("an:back" if back else None)])["inline_keyboard"]
+        markup = {"inline_keyboard": rows}
+    elif not draft.get("consent") and draft.get("wait") == "city" and draft.get("prof"):
+        markup = B.kb([B.nav_row("ae:p:" + draft["prof"])])
     mid = draft.get("_mid") if chat == uid else None
     sent = B.edit(chat, mid, text, markup, strict=True)
     if chat == uid and isinstance(sent, dict) and sent.get("message_id"):
@@ -254,6 +319,20 @@ def callback(con, cq, uid, chat_id, mid, data):
     step = parts[1] if len(parts) > 1 else ""
     val = parts[2] if len(parts) > 2 else ""
     user = cq.get("from", {})
+    if d.get("_screen") and step not in ("fs", "pb", "del") and (
+            d.get("_mid") != mid or d.get("_paused") or step in ("ok", "restart", "pub")):
+        return
+    if step == "back":
+        if not d.get("_screen"):
+            return
+        prev = form_back(d)
+        if d.get("wait") == "phone":
+            B.tg("sendMessage", chat_id=chat_id, text="Ввод номера отменён.", reply_markup={"remove_keyboard": True})
+            prev = "contact"
+        if prev:
+            form_screen(uid, chat_id, d, prev)
+            st_set(con, f"an:{uid}", d)
+        return
     if step == "cancel":
         # Older introduction messages used the same callback as the draft.
         markup = (cq.get("message") or {}).get("reply_markup") or {}
@@ -262,6 +341,8 @@ def callback(con, cq, uid, chat_id, mid, data):
         if intro or not d.get("consent"):
             B.edit(chat_id, mid, B.welcome(con, uid), B.home_kb(con, uid))
             return
+        if d.get("wait") == "phone":
+            B.tg("sendMessage", chat_id=chat_id, text="Ввод номера отменён.", reply_markup={"remove_keyboard": True})
         st_set(con, f"an:{uid}", None)
         text = ("Изменения отменены. Опубликованная анкета осталась без изменений."
                 if my_anketa(con, uid) else "Заполнение отменено. Анкета не сохранена.")
@@ -273,7 +354,7 @@ def callback(con, cq, uid, chat_id, mid, data):
              "username": user.get("username"), "wait": "name", "_mid": mid}
         if step == "ok":
             B.event(con, uid, "anketa_consent", CONSENT_VERSION)
-        _question(uid, chat_id, d, ASK_NAME)
+        form_screen(uid, chat_id, d, "name")
         st_set(con, f"an:{uid}", d)
         return
     if step == "fs":
@@ -290,40 +371,42 @@ def callback(con, cq, uid, chat_id, mid, data):
     if not d.get("consent"):
         B.edit(chat_id, mid, "Давай начнём сначала: /anketa")
         return
+    if d.get("_paused"):
+        return
     d["_mid"] = mid
     if step == "p" and val in PROF_KEYS:
         d["prof"] = val
         d.pop("prof_text", None)
-        _question(uid, chat_id, d, ASK_EXP, kb_exp())
+        form_screen(uid, chat_id, d, "experience")
     elif step == "p" and val == "other":
         d["prof"] = "other"
         d["wait"] = "prof"
-        _question(uid, chat_id, d, "✍️ Напиши, кем хочешь работать, например: <b>сушист</b>, <b>кассир</b>, <b>мойщик посуды</b>")
+        form_screen(uid, chat_id, d, "prof")
     elif step == "e" and val in B.T.EXPERIENCE:
         d["exp"] = val
-        _question(uid, chat_id, d, ASK_PLACE, kb_place())
+        form_screen(uid, chat_id, d, "place")
     elif step == "w":
         if val == "mo":
             d["wait"] = "city"
-            _question(uid, chat_id, d, ASK_CITY)
+            form_screen(uid, chat_id, d, "city")
         else:
             d["place"] = val
-            _question(uid, chat_id, d, ASK_SAL, kb_sal())
+            form_screen(uid, chat_id, d, "salary")
     elif step == "s" and val.isdigit():
         d["salary"] = int(val)
-        _question(uid, chat_id, d, ASK_SCHED, kb_sched())
+        form_screen(uid, chat_id, d, "schedule")
     elif step == "g" and val in SCHED_NAMES:
         d["sched"] = val
         d["wait"] = "about"
-        _question(uid, chat_id, d, ASK_ABOUT, kb_skip("about"))
+        form_screen(uid, chat_id, d, "about")
     elif step == "skip" and val == "about":
         d.pop("about", None)
         d["wait"] = "photo"
-        _question(uid, chat_id, d, ASK_PHOTO, kb_skip("photo"))
+        form_screen(uid, chat_id, d, "photo")
     elif step == "skip" and val == "photo":
         d.pop("photo", None)
         d.pop("wait", None)
-        _question(uid, chat_id, d, ASK_CONTACT, kb_contact(d.get("username")))
+        form_screen(uid, chat_id, d, "contact")
     elif step == "c" and val == "tg" and d.get("username"):
         d.pop("phone", None)
         d.pop("wait", None)
@@ -353,6 +436,10 @@ def on_message(con, msg):
     if not w:
         return False
     text = (msg.get("text") or "").strip()
+    def revisit(step):
+        form_screen(uid, chat, d, step)
+        st_set(con, f"an:{uid}", d)
+
     def ask(text, markup=None):
         _question(uid, chat, d, text, markup)
         st_set(con, f"an:{uid}", d)
@@ -363,17 +450,18 @@ def on_message(con, msg):
             return True
         d["name"] = text.title()
         d.pop("wait", None)
-        if d.pop("_graduate", False) and d.get("prof") in PROF_KEYS and d.get("exp") in B.T.EXPERIENCE:
-            ask(ASK_PLACE, kb_place())
+        if (d.pop("_graduate", False) or d.get("_school_form")) and d.get("prof") in PROF_KEYS and d.get("exp") in B.T.EXPERIENCE:
+            d["_school_form"] = True
+            revisit("place")
         else:
-            ask(ASK_PROF, kb_prof())
+            revisit("profession")
     elif w == "prof":
         if not (2 <= len(text) <= 30) or LINK_RE.search(text) or not re.search(r"[A-Za-zА-Яа-яЁё]", text):
             ask("Напиши профессию коротко, до 30 знаков, например: <b>сушист</b>")
             return True
         d["prof_text"] = text[:1].upper() + text[1:]
         d.pop("wait", None)
-        ask(ASK_EXP, kb_exp())
+        revisit("experience")
     elif w == "city":
         city = B.PB.canon_city(text)
         if not city:
@@ -381,7 +469,7 @@ def on_message(con, msg):
             return True
         d["place"] = "msk" if city == B.PB.MOSCOW else city
         d.pop("wait", None)
-        ask(ASK_SAL, kb_sal())
+        revisit("salary")
     elif w == "about":
         if not text:
             ask("Напиши текстом или нажми «Пропустить».", kb_skip("about"))
@@ -392,14 +480,14 @@ def on_message(con, msg):
             return True
         d["about"] = text[:300]
         d["wait"] = "photo"
-        ask(ASK_PHOTO, kb_skip("photo"))
+        revisit("photo")
     elif w == "photo":
         if not msg.get("photo"):
             ask("Пришли одно фото или нажми «Пропустить».", kb_skip("photo"))
             return True
         d["photo"] = msg["photo"][-1]["file_id"]
         d.pop("wait", None)
-        ask(ASK_CONTACT, kb_contact(d.get("username")))
+        revisit("contact")
     elif w == "phone":
         c = msg.get("contact")
         if not c or c.get("user_id") != uid:
@@ -414,6 +502,7 @@ def on_message(con, msg):
 
 
 def preview(con, uid, chat_id, d):
+    d.pop("_screen", None)
     txt = ("👀 <b>Проверь анкету.</b> Так её увидят в чате — без имени и контактов:\n\n"
            + public_text(d) + "\n\n"
            + f"🔒 Видно только заведению после «Связаться»: {html.escape(d.get('name', ''))}, "
@@ -508,7 +597,7 @@ def publish(con, uid, chat_id, d):
         B.send(chat_id,"⚠️ Не удалось подтвердить отправку предыдущей анкеты. Данные сохранены, администратор проверит публикацию.")
         return False
     # The draft remains available if publication is rejected.
-    d = {k:v for k,v in d.items() if k not in ("wait", "_mid")}
+    d = {k:v for k,v in d.items() if k not in ("wait", "_mid", "_school_form", "_screen", "_paused")}
     st_set(con,f"an:{uid}",d)
     cur=con.execute("INSERT INTO anketa(user_id,data,created,active) VALUES(?,?,?,0)",
                     (uid,json.dumps(d,ensure_ascii=False),int(time.time())))
@@ -864,7 +953,7 @@ def req_message(con, msg):
 def req_callback(con, uid, chat_id, mid, data):
     if data == "an:req:cancel":
         st_set(con, f"ac:{uid}", None)
-        B.edit(chat_id, mid, "Ок, отменил.")
+        B.edit(chat_id, mid, "Запрос отменён.", B.kb([B.nav_row("ae:start")]))
 
 
 # ---------- админ ----------
@@ -946,12 +1035,12 @@ def emp_q_title(q):
 def emp_kb_prof():
     rows = [[(prof_name(k), f"ae:p:{k}") for k in PROF_KEYS[i:i + 2]] for i in range(0, len(PROF_KEYS), 2)]
     rows.append([(f"{OTHER_EMOJI} Другие", "ae:p:other"), ("Все профессии", "ae:p:any")])
-    rows.append([("🏠 В меню", "home:start")])
+    rows.append(B.nav_row("emp"))
     return B.kb(rows)
 
 
 def emp_kb_place():
-    return B.kb([[("Москва", "ae:w:msk"), ("Подмосковье", "ae:w:mo")], [("Москва и МО", "ae:w:any")]])
+    return B.kb([[("Москва", "ae:w:msk"), ("Подмосковье", "ae:w:mo")], [("Москва и МО", "ae:w:any")], B.nav_row("ae:new")])
 
 
 def emp_matches(row_data, q):

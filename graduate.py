@@ -137,6 +137,8 @@ def callback(bot,con,cq):
     def btn(label,a):
         return [(label,key(g,a))]
     def show(text,rows):
+        if action == "tips" and not any(target == key(g,"home") for row in rows for _,target in row):
+            rows = rows + [btn("🏠 В меню","home")]
         return bot.edit(uid,mid,text,bot.kb(rows))
     back=btn("← Назад","home")
     if action=="choose":
@@ -169,7 +171,7 @@ def callback(bot,con,cq):
     if action=="profile":
         if not bot.AN.allowed(uid):
             return show("Анкеты пока недоступны. Попробуй позже.",[back])
-        if bot.AN.my_anketa(con,uid):
+        if bot.AN.my_anketa(con,uid) or bot.AN.st_get(con,f"an:{uid}").get("_paused"):
             return bot.AN.start(con,uid,uid,mid)
         if bot.AN.st_get(con,f"an:{uid}").get("consent"):
             return show("У тебя уже есть черновик. Продолжи его в исходном сообщении, чтобы не потерять ответы.",[back])
@@ -180,7 +182,7 @@ def callback(bot,con,cq):
         origin=args[0]
         if action=="exp" and len(args)==2 and args[1] in bot.T.EXPERIENCE:
             rows=[btn(label,f"set:{origin}:{args[1]}:{reg}") for reg,label in bot.T.REGIONS.items()]
-            return show("📍 Где ищешь работу?",rows+[btn("← Назад","adjust:"+origin)])
+            return show(bot.T.ASK_REGION if origin=="salary" else "📍 Где ищешь работу?",rows+[btn("← Назад","adjust:"+origin)])
         if action=="set" and len(args)==3 and args[1] in bot.T.EXPERIENCE and args[2] in bot.T.REGIONS:
             with con:
                 if (g["exp"],g["reg"])!=(args[1],args[2]):

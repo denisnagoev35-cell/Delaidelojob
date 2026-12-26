@@ -266,13 +266,12 @@ def callback(con, uid, chat_id, mid, data):
         kind, prof = f.get("kind"), f.get("prof")
         if kind == "salary_exp" and prof in WHO and f.get("region") in B.T.REGIONS:
             reg = f["region"]
-            B.edit(chat_id, mid, B.T.ASK_EXP, B.kb([[(name, f"e:{prof}:{reg}:{key}")] for key,name in B.T.EXPERIENCE.items()]))
+            B.edit(chat_id, mid, B.T.ASK_EXP, B.salary_exp_kb(prof, reg))
         elif kind in ("salary_region","salary_preset") and prof in WHO:
             exp = f.get("exp")
-            rows = [[(name, f"e:{prof}:{key}:{exp}" if exp in B.T.EXPERIENCE else f"r:{prof}:{key}") for key,name in B.T.REGIONS.items()]]
-            B.edit(chat_id, mid, B.T.ASK_REGION, B.kb(rows))
+            B.edit(chat_id, mid, B.T.ASK_REGION, B.salary_region_kb(prof, exp))
         elif kind in ("salary_result","salary_gate") and prof in WHO:
-            B.edit(chat_id, mid, B.T.NEED_SUB, B.kb([[("🔓 Открыть полный разбор", f"f:{prof}")]]))
+            B.edit(chat_id, mid, B.T.NEED_SUB, B.kb([[("🔓 Открыть полный разбор", f"f:{prof}")], B.report_nav(B.get_user(con,uid),prof)]))
         else:
             B.edit(chat_id, mid, B.salary_welcome(), B.professions_kb(uid, con, back=True))
         B.event(con, uid, "remind_return", "salary")

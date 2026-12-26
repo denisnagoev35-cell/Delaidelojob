@@ -161,3 +161,81 @@ class NavigationTests(unittest.TestCase):
             self.assertNotIn("city_mid", b.pb_get(self.db,1))
             send.assert_not_called()
 
+
+    def press(self, action):
+        b.on_callback(self.db, {"id":"q", "from":{"id":1}, "data":action,
+            "message":{"chat":{"id":1,"type":"private"}, "message_id":51, "text":"Меню"}})
+
+    def test_salary_navigation_and_city_exit(self):
+        self.addCleanup(b.RC.clear, 1)
+        with patch.object(b,"_answer"), patch.object(b,"member",return_value=True), \
+                patch.object(b.RC,"MODE","on"), patch.object(b,"podbor_allowed",return_value=True), \
+                patch.object(b,"edit",return_value={"message_id":51}) as edit:
+            for action in ("pb:p:barista", "pb:w:mo"):
+                self.press(action)
+                self.assertIn("home:start", str(edit.call_args))
+            self.press("home:start")
+            st = b.pb_get(self.db,1)
+            self.assertNotIn("wait",st)
+            self.assertNotIn("city_mid",st)
+            self.assertEqual(st["step"],"w")
+            for action in ("p:barista","r:barista:mo","e:barista:mo:lt1","rc:start:barista:mo:lt1",
+                           "nav:result:barista:mo:lt1","nav:exp:barista:mo","nav:region:barista"):
+                self.press(action)
+                self.assertNotIn("ищешь работу",edit.call_args.args[2])
+                self.assertEqual(edit.call_args.args[3]["inline_keyboard"][-1][-1]["callback_data"],"home:start")
+            self.assertNotIn(1,b.RC.sessions)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE type='result'").fetchone()[0],1)
+
+    def test_compare_region_and_back(self):
+        self.addCleanup(b.RC.clear, 1)
+        with patch.object(b,"_answer"), patch.object(b,"member",return_value=True), \
+                patch.object(b.RC,"MODE","on"), patch.object(b,"edit",return_value={"message_id":51}) as edit:
+            self.press("rc:new:barista:mo:lt1")
+            self.press("rc:"+b.RC.sessions[1]["token"]+":barista")
+            self.assertIn("С вакансиями какого региона сравнить твою ставку?",edit.call_args.args[2])
+            rows = edit.call_args.args[3]["inline_keyboard"]
+            self.assertEqual([x["text"] for x in rows[-1]],["⬅️ Назад","🏠 В меню"])
+            self.press(rows[-1][0]["callback_data"])
+            self.assertEqual(b.RC.sessions[1]["step"],"prof")
+
+    def test_draft_pause_and_resume_city(self):
+        a = b.AN
+        def enter(text):
+            self.assertTrue(a.on_message(self.db, {"chat":{"id":1},"from":{"id":1},"text":text}))
+        with patch.object(a,"MODE","on"), patch.object(b,"_answer"), \
+                patch.object(b,"edit",return_value={"message_id":51}) as edit:
+            self.press("an:ok")
+            enter("Анна")
+            self.press("an:p:other")
+            enter("Сушист")
+            self.press("an:back")
+            self.assertEqual(a.st_get(self.db,"an:1")["wait"],"prof")
+            enter("Сушист")
+            self.press("an:e:lt1")
+            self.press("an:w:mo")
+            self.press("home:start")
+            self.assertFalse(a.waiting(self.db,1))
+            self.assertIn("Продолжить анкету", str(edit.call_args))
+            self.press("an:start")
+            self.assertEqual(edit.call_args.args[2],a.ASK_CITY)
+            enter("Химки")
+            self.press("an:back")
+            d = a.st_get(self.db,"an:1")
+            self.assertEqual((d["name"],d["prof_text"],d["wait"]),("Анна","Сушист","city"))
+            self.press("an:cancel")
+            self.assertFalse(a.st_get(self.db,"an:1"))
+
+    def test_graduate_back_skips_prefilled_questions(self):
+        a = b.AN
+        with patch.object(a,"MODE","on"), patch.object(b,"_answer"), \
+                patch.object(b,"edit",return_value={"message_id":51}) as edit:
+            self.press("an:ok")
+            d = a.st_get(self.db,"an:1")
+            d.update(_graduate=True, prof="barista", exp="lt1")
+            a.st_set(self.db,"an:1",d)
+            for name in ("Анна","Ирина"):
+                a.on_message(self.db,{"chat":{"id":1},"from":{"id":1},"text":name})
+                self.assertEqual(edit.call_args.args[2],a.ASK_PLACE)
+                self.press("an:back")
+                self.assertEqual(edit.call_args.args[2],a.ASK_NAME)

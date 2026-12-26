@@ -1747,6 +1747,8 @@ def _publish_original(con, d):
     message = _send_original(B.CHANNEL, d)
     label = REFERRAL_BUTTON_LABELS.get(d.get("referral_button"))
     post_id = message["message_id"]
+    if d.get("analytics"):
+        message["_editorial"] = True
     # The post already exists. Never resend it if the second button fails.
     try:
         if d.get("share_post"):
@@ -2970,6 +2972,8 @@ def _after(con, uid, m, note):
     B.event(con, uid, "post_pub", str(n))
     # свои посты бот апдейтом обычно не получает — сохраняем, разбираем и рассылаем сами
     m.setdefault("chat", {"username": B.channel_username()})
+    if m.get("_editorial"):
+        con.execute("INSERT OR REPLACE INTO state(key, value) VALUES(?, '1')", (f"editorial:{n}",))
     B.save_post(con, m)
     con.execute("INSERT OR REPLACE INTO state(key, value) VALUES(?, '1')", (f"own_post:{n}",))
     con.commit()

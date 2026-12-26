@@ -34,6 +34,7 @@ import ymconv as YM
 import membership as MB
 import retention as RT
 import weekly as WK
+import channel_analytics as CA
 import mail_audit as MA
 import delivery as DL
 import reposts as RP
@@ -566,6 +567,8 @@ def home_kb(con, uid):
     if IV.enabled() and IV.allowed(uid, con):
         rows.append([IV.menu_btn(uid, con)])
     rows.append([("🏪 Я работодатель", "emp")])
+    if uid in ADMIN_IDS and PO.enabled():
+        rows.append([("📊 Аналитика канала", "ca")])
     return kb(rows)
 
 
@@ -970,6 +973,11 @@ def on_callback(con, cq):
     actions = [item.get("callback_data", "")
                for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []) for item in row]
     from_full = any(a.startswith("pb:quick:full:") for a in actions)
+    if data == "ca" or data.startswith("ca:"):
+        _answer(cq["id"])
+        if mid and msg.get("chat", {}).get("type") == "private":
+            return CA.show(sys.modules[__name__], con, uid, chat_id, mid, data.split(":")[1:])
+        return
     if data.startswith("wk:"):
         _answer(cq["id"])
         if chat_id == uid and msg.get("chat",{}).get("type") == "private":
@@ -1186,6 +1194,8 @@ def post_tags(text):
 
 
 def analyze_post(con, message_id, notify=False, use_gpt=True, force=False):
+    if con.execute("SELECT 1 FROM state WHERE key=?", (f"editorial:{message_id}",)).fetchone():
+        return None
     row = con.execute("SELECT * FROM posts WHERE message_id=?", (message_id,)).fetchone()
     if not row or not (force or PB.needs_parse(con, message_id, row["text"])):
         return None
@@ -2524,6 +2534,10 @@ def main():
             subs_tick(con)
         except Exception:
             log.exception("subs_tick failed")
+        try:
+            CA.tick(sys.modules[__name__], con)
+        except Exception:
+            log.exception("Channel analytics reminder failed")
         try:
             WK.tick(sys.modules[__name__],con)
         except Exception:

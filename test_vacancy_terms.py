@@ -49,3 +49,25 @@ class Terms(unittest.TestCase):
         text = P.assemble(dict(src=src,tags=[]),dict(positions=[dict(title="Официант")]))["text"]
         self.assertNotIn("полностью компенсируют",text)
         self.assertNotIn("Можно без опыта",text)
+
+    def test_reworded_rates_and_compensation(self):
+        P.init(bot)
+        perks = ["Оплата 300 ₽/час для новичков, 400 ₽/час после аттестации",
+                 "450 ₽/час для кандидатов с опытом от года",
+                 "Компенсация стоимости оформления медицинской книжки; бесплатное питание"]
+        role = dict(title="Бариста", pay="300–450 ₽/час", details=["400 ₽/час после аттестации"])
+        text = P.assemble(dict(src=SOURCE,tags=[]),dict(positions=[role],perks=perks))["text"]
+        body = text.split("<blockquote")[1].casefold()
+        for value in ("300 ₽", "400 ₽", "450 ₽", "компенсация стоимости"):
+            self.assertNotIn(value,body)
+        self.assertIn("полностью компенсируют",body)
+        self.assertIn("бесплатное питание",body)
+        self.assertEqual(text.count("400 ₽/час"),1)
+
+    def test_extra_conditions_survive(self):
+        import vacancy_terms as terms
+        for item in ("300 ₽/час ночью", "300 ₽/смену", "450 ₽/час + чай",
+                     "500 ₽/час", "Компенсация проезда", "Компенсация медкнижки после 3 смен"):
+            g = dict(positions=[dict(title="Бариста")], perks=[item], _conditions=[])
+            terms.apply(g,list(P._benefit_lines(SOURCE)))
+            self.assertIn(item,g["perks"])

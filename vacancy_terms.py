@@ -25,6 +25,36 @@ def tiers(lines):
     return list(dict.fromkeys((int(a),UNIT[u.lower()],label) for a,u,label in found))
 
 
+def _label(text):
+    text = re.sub(r"^(?:для )?(?:кандидатов |сотрудников )?", "", text.casefold())
+    text = re.sub(r"^новичк(?:ов|ам|и)$", "без опыта", text)
+    text = text.replace("опытом работы", "опытом").replace("опыта работы", "опыта")
+    text = re.sub(r"от (?:(?:одного|1) )?года$", "от года", text)
+    return re.sub(r"после (?:успешного прохождения |успешной )аттестации", "после аттестации", text)
+
+
+def _without_echo(text, covered, medical):
+    """Remove only complete restatements. Keep unknown qualifiers and other benefits."""
+    pieces = re.split(r"([;,]\s+)", text)
+    kept = []
+    for i in range(0, len(pieces), 2):
+        part = pieces[i].strip(" .")
+        if medical and re.fullmatch(
+                r"(?:полная )?(?:оплата|компенсация|возмещение) (?:всех )?"
+                r"(?:(?:расходов|затрат) на |стоимости )?(?:оформлени[ея] )?"
+                r"(?:мед\.?\s*книжки|медицинской книжки)", part, re.I):
+            continue
+        value = re.sub(r"(?<=\d)\s+(?=\d{3}\b)", "", part)
+        m = re.fullmatch(r"(?:(?:оплата|ставка)\s*:?\s*)?" + RATE +
+                         r"(?:\s*[-–—:]?\s*(.*))?", value, re.I)
+        if m and (int(m[1]), UNIT[m[2].lower()], _label(m[3] or "")) in covered:
+            continue
+        if kept:
+            kept.append(pieces[i-1])
+        kept.append(pieces[i])
+    return "".join(kept).strip()
+
+
 def apply(g, lines):
     if len(g["positions"]) != 1 or not isinstance(g["positions"][0], dict):
         return
@@ -57,6 +87,16 @@ def apply(g, lines):
             g["_conditions"].append("✅ Если нет медкнижки, полностью компенсируют оформление, включая медосмотр и необходимые прививки.")
             medical = True
             break
+    if medical or g.get("_tiers"):
+        covered = set()
+        if g.get("_tiers"):
+            for amount, unit, label in rows:
+                for part in [""] + label.split(", "):
+                    covered.add((amount, unit, _label(part)))
+        for obj, key in ((p, "details"), (g, "perks"), (g, "highlight")):
+            if isinstance(obj.get(key), list):
+                obj[key] = [clean for item in obj[key] if isinstance(item, str)
+                            if (clean := _without_echo(item, covered, medical))]
     perks = g.get("perks")
     if not isinstance(perks,list):
         return
@@ -65,8 +105,6 @@ def apply(g, lines):
     rest = []
     for x in perks:
         if not isinstance(x,str):
-            continue
-        if medical and re.fullmatch(r"(?:полная )?(?:оплата|компенсация) (?:оформления )?(?:медкнижки|медицинской книжки)",x, re.I):
             continue
         if (re.match(r"(?:полная |частичная )?компенсаци", x, re.I) and len(x)<=160
                 and x.strip(" .").casefold() in {line.casefold() for line in lines}

@@ -1069,7 +1069,7 @@ def ask_admins(con, n, missing):
     # только то, чего не хватает; цифры и город — образец, вписать свои
     how = []
     if "место" in missing:
-        how.append(f"Место (город из поста): <code>/mesto {n} Город</code>")
+        how.append(f"Место: <code>/mesto {n} Город</code>. Несколько городов укажи через запятую.")
     if "ставку" in missing:
         how.append(f"Ставка из поста (если есть): <code>/stavka {n} 4000-6000 смена</code> — цифры замени на свои")
     text = (vac_card(con, n) + f"\n\n❓ Не нашёл {' и '.join(missing)} — без этого пост не попадёт "
@@ -1107,6 +1107,7 @@ ADMIN_HELP = (
     "/vac N — как бот разобрал пост №N\n"
     "/mesto N Город — поправить место (<code>/mesto 65 Химки</code>)\n"
     "/stavka N сумма ед — поправить ставку (<code>/stavka 65 4000-6000 смена</code>)\n"
+    "/mesto N авто — восстановить место по списку станций\n"
     "/reparse [дни] — переразобрать посты за 14 дней (или за указанные)\n\n"
     "🔔 <b>Подборка и рассылка</b>\n"
     "/podbor — подборка вакансий\n"
@@ -1216,7 +1217,19 @@ def on_admin(con, msg, text):
     elif cmd == "/vac" and args and args[0].isdigit():
         send(chat, vac_card(con, int(args[0])))
     elif cmd == "/mesto" and len(args) >= 2 and args[0].isdigit():
-        city = PB.canon_city(" ".join(args[1:]))
+        if args[1:]==["авто"]:
+            n=int(args[0])
+            ok=PB.restore_station_list(con,n)
+            send(chat, vac_card(con,n) if ok else "Не удалось однозначно определить список станций. Место оставил без изменений.")
+            return
+        raw=" ".join(args[1:])
+        if "," in raw:
+            cities=list(dict.fromkeys(PB.canon_city(part.strip()) for part in raw.split(",")))
+            if None in cities or len(cities)<2:
+                return send(chat,"Укажи разные города через запятую, например Москва, Красногорск.")
+            PB.set_field(con,int(args[0]),manual=True,city=cities[0],cities=cities)
+            return send(chat,vac_card(con,int(args[0])))
+        city = PB.canon_city(raw)
         if not city:
             send(chat, "Не знаю такой город. Пиши как на сайте: Химки, Красногорск, Москва.")
             return

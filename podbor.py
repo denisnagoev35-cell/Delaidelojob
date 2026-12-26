@@ -457,9 +457,25 @@ def _head_key(title):
 
 
 def _location(lines):
-    raw = "\n".join(lines)
+    # Resolve distinct branches separately so an explicit city at one branch
+    # never masks a station-only address at another.
+    branches=[]
+    for line in lines:
+        for chunk in re.split(r"(?=📍)",line):
+            # A semicolon may also separate station names under one metro prefix.
+            parts=[part.strip() for part in chunk.split(";") if part.strip()]
+            if len(parts)>1 and any(SP.normalize(part) in SP.DIRECTORY for part in parts[1:]):
+                branches.append(chunk.strip())
+            else:
+                branches.extend(parts)
+    if len(branches)>1:
+        locations=[_location([part]) for part in branches]
+        cities=list(dict.fromkeys(c for cc,_,_ in locations for c in cc))
+        names=list(dict.fromkeys(n for _,m,_ in locations if m for n in m.split(", ")))
+        labels=list(dict.fromkeys(label for _,_,label in locations if label))
+        return cities, ", ".join(names[:8]) or None, " · ".join(labels) or None
     address = "\n".join(re.sub(r"«[^»]*»", "", line.split("·",1)[1] if "·" in line and "«" in line.split("·",1)[0] else line) for line in lines)
-    names, inferred, explicit, station_found = SP.scan(address)
+    names, inferred, explicit, station_found = SP.scan(address, multiple=True)
     # Explicit city/address wins over a nearby station; station names cannot
     # themselves be mistaken for city mentions by the old loose city matcher.
     cities = find_cities(explicit)
@@ -475,22 +491,24 @@ def _location(lines):
         cities = [landmark]
     used_station=not cities and bool(inferred)
     if used_station:
-        cities=[inferred]
+        cities=inferred
     label = " · ".join(re.sub(r"^\s*📍\s*","",line).strip() for line in lines if line.strip())
     if not cities and not names and not re.search(r"\b(?:ул\.|улиц\w*|пр-т|проспект|шоссе|дом|д\.)\s",address,re.I):
         label=None
     if label and landmark:
         label += " · " + cities[0]
     if label and used_station:
-        if inferred==MOSCOW:
+        if len(cities)>1:
+            label+=" · "+", ".join(cities)
+        elif cities[0]==MOSCOW:
             label+=" · Москва"
-        elif inferred==SP.SUBURB_UNKNOWN:
+        elif cities[0]==SP.SUBURB_UNKNOWN:
             label+=" · Московская область"
-        elif SP.normalize(inferred) in SP.normalize(label):
+        elif SP.normalize(cities[0]) in SP.normalize(label):
             label+=" · МО"
         else:
-            label+=f" · {inferred}, МО"
-    return cities, ", ".join(names[:3]) or None, label
+            label+=f" · {cities[0]}, МО"
+    return cities, ", ".join(names[:8]) or None, label
 
 
 def location_lines(text):
@@ -807,7 +825,7 @@ def clean_metro(m):
     m = re.sub(r"[\[\]'\"]", "", m or "")  # нейросеть иногда отдаёт список: ['Трубная', 'Цветной бульвар']
     m = re.sub(r"(?i)\b(?:ст\.\s*)?(?:м\.|метро|мцк|мцд)\s*", "", m)
     parts = [x.strip(" .,;") for x in re.split(r"\s+или\s+|[,/;]", m) if x.strip(" .,;")]
-    return ", ".join(parts[:2])[:60] or None
+    return ", ".join(parts[:8])[:180] or None
 
 
 def _int(v):
@@ -949,7 +967,9 @@ def confirmed_location(row):
 
 
 def apply_confirmed(row, view):
-    if confirmed_location(row) and (row["geo_source"]!="landmark" or not row_cities(view)):
+    shared_manual = ("geo_source" in row.keys() and row["geo_source"]=="manual"
+                     and len(row_cities(row))>1 and len(row_profs(row))==1)
+    if shared_manual or (confirmed_location(row) and (row["geo_source"]!="landmark" or not row_cities(view))):
         view.update(city=row["city"], cities=row["cities"], metro=row["metro"], location_label=None)
     return view
 
@@ -1004,7 +1024,7 @@ def store(con, message_id, date, text, fields, by):
         f.update(city=old["city"],cities=row_cities(old),geo_source="geocoder",geo_key=old["geo_key"])
     f.update(manual)  # ручные правки (/mesto, /stavka) переживают правку поста и /reparse
     if "city" in manual:
-        f["cities"] = [manual["city"]]
+        f["cities"] = manual.get("cities") or [manual["city"]]
     eq = shift_equiv(f.get("sal_min"), f.get("sal_max"), f.get("unit"))
     vals = {
         "geo_key": f.get("geo_key"), "geo_source": f.get("geo_source"),
@@ -1035,10 +1055,34 @@ def get_vac(con, message_id):
     return con.execute("SELECT * FROM vac WHERE message_id=?", (message_id,)).fetchone()
 
 
+def restore_station_list(con, message_id):
+    """Explicit admin request only. Never change pay, resend or drop an unresolved override."""
+    row=con.execute("SELECT v.*, p.text FROM vac v JOIN posts p USING(message_id) WHERE message_id=?",
+                    (message_id,)).fetchone()
+    if not row:
+        return False
+    lines=location_lines(row["text"])
+    cities,metro,_=_location(lines)
+    if not cities or not metro or len(metro.split(", "))<2 or SP.SUBURB_UNKNOWN in cities:
+        return False
+    if len(lines)>1 and any(not _location([line])[0] for line in lines):
+        return False
+    manual=json.loads(row["manual"] or "{}")
+    for field in ("city","cities","metro"):
+        manual.pop(field,None)
+    with con:
+        con.execute("""UPDATE vac SET city=?,cities=?,metro=?,manual=?,parsed_by=?,geo_key=NULL,
+                       geo_source=NULL WHERE message_id=?""",
+                    (cities[0],_join(cities,"|"),metro,json.dumps(manual,ensure_ascii=False) if manual else None,
+                     "manual" if manual else "rules",message_id))
+    return True
+
+
 def set_field(con, message_id, manual=False, **kw):
     """Поправить поля вакансии. manual=True — запомнить как ручную правку (не затрётся при переразборе)."""
+    selected = kw.get("cities")
     if "city" in kw:
-        kw["cities"] = _join([kw["city"]], "|") if kw["city"] else None
+        kw["cities"] = _join(selected or [kw["city"]], "|") if kw["city"] else None
     for k, v in kw.items():
         con.execute(f"UPDATE vac SET {k}=? WHERE message_id=?", (v, message_id))
     r = get_vac(con, message_id)
@@ -1048,13 +1092,17 @@ def set_field(con, message_id, manual=False, **kw):
         if manual:
             if kw.get("city"):
                 post = con.execute("SELECT text FROM posts WHERE message_id=?", (message_id,)).fetchone()
-                key = GEO.memory_key(location_lines(post[0])) if post else None
+                key = GEO.memory_key(location_lines(post[0])) if post and not selected else None
                 con.execute("UPDATE vac SET geo_source='manual',geo_key=? WHERE message_id=?", (key,message_id))
                 if key:
                     known = con.execute("SELECT DISTINCT city FROM vac WHERE geo_source='manual' AND geo_key=?", (key,)).fetchall()
                     value = known[0][0] if len(known)==1 else None
                     con.execute("UPDATE vac SET city=?,cities=?,geo_source='memory' WHERE geo_key=? AND (geo_source='memory' OR (geo_source IS NULL AND city IS NULL AND asked!=2))", (value,_join([value],"|") if value else None,key))
             m = json.loads(r["manual"]) if r["manual"] else {}
+            if "city" in kw:
+                m.pop("cities",None)
+                if selected:
+                    m["cities"]=selected
             m.update({k: v for k, v in kw.items() if k in ("city", "sal_min", "sal_max", "unit", "metro")})
             con.execute("UPDATE vac SET manual=?, parsed_by='manual' WHERE message_id=?",
                         (json.dumps(m, ensure_ascii=False), message_id))
@@ -1095,6 +1143,8 @@ def salary_str(r):
 def place_str(r):
     if "location_label" in r.keys() and r["location_label"]:
         return r["location_label"] + (" · уточнить город" if not row_cities(r) else "")
+    if len(row_cities(r))>1 and r["metro"]:
+        return f"м. {r['metro']} · " + ", ".join(row_cities(r))
     parts = []
     for c in row_cities(r):
         if c == MOSCOW and r["metro"]:

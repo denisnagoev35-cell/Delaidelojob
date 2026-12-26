@@ -136,13 +136,14 @@ def city_for_station(name):
     entry=DIRECTORY.get(normalize(name))
     return _resolve(entry[1]) if entry else None
 
-def scan(text):
+def scan(text, *, multiple=False):
     """Return catalog station names, inferred locality (only when unambiguous), and text with station references masked."""
     # Use a length-preserving normalization so removal positions still match original text.
     original=text or ""
     normalized=re.sub(r"[-‐‑–—]"," ",original.lower().replace("ё","е"))
     names=[]; cities=[]; spans=[]
     found=False
+    ambiguous_locality=False
     for prefix in PREFIX.finditer(original):
         found=True
         if any(start<=prefix.start()<end for start,end in spans):
@@ -168,7 +169,7 @@ def scan(text):
                 end=pos+actual.end()
                 spans.append((prefix.start(),end))
                 while True:
-                    sep=re.match(r"\s*(?:[,;/]|\bили\b)\s*",original[end:],re.I)
+                    sep=re.match(r"\s*(?:[,;/]|\b(?:и|или)\b)\s*",original[end:],re.I)
                     if not sep: break
                     p2=end+sep.end()
                     if PREFIX.match(original,p2): break
@@ -183,9 +184,11 @@ def scan(text):
                     if k2 in LOCALITIES_BY_NORM and re.match(r"\s*[,;]?\s*(?:ул\.|улиц\w*|пр-т|проспект|шоссе|д\.|дом)",original[e2:],re.I):
                         break
                     # Don't accept a name merely as the start of another phrase.
-                    if not re.match(r"\s*(?:[,;/]|\bили\b|[»\"]?(?:$|\n))",original[e2:],re.I):
+                    if not re.match(r"\s*(?:[,;/]|\b(?:и|или)\b|[»\"]?(?:$|\n))",original[e2:],re.I):
                         break
                     name2,values2=DIRECTORY[k2]
+                    if k2 in LOCALITIES_BY_NORM:
+                        ambiguous_locality=True
                     names.append(name2); cities.append(_resolve(values2))
                     spans.append((end,e2))
                     end=e2
@@ -201,4 +204,11 @@ def scan(text):
     for start,end in spans:
         masked[start:end]=" "*(end-start)
     inferred=cities[0] if cities and cities[0] and all(c==cities[0] for c in cities) else None
+    if multiple:
+        # A bare settlement after a station may describe the address rather than
+        # another branch. Keep the existing question in that ambiguous case.
+        resolved=list(dict.fromkeys(cities)) if cities and all(cities) else []
+        if len(resolved)>1 and (ambiguous_locality or SUBURB_UNKNOWN in resolved):
+            resolved=[]
+        return list(dict.fromkeys(names)), resolved, "".join(masked), found
     return list(dict.fromkeys(names)), inferred, "".join(masked), found

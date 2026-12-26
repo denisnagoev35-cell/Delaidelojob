@@ -116,3 +116,64 @@ class VacancyGeo(unittest.TestCase):
         pb.backfill_locations(self.db)
         pb.backfill_locations(self.db)
         self.check_all()
+
+    def test_mixed_metro_branches(self):
+        for addr in ("м. Мякинино, Тульская и Белорусская", "м. Мякинино; Тульская; Белорусская",
+                     "м. Мякинино / м. Тульская / м. Белорусская",
+                     "м. Мякинино\n📍 м. Тульская\n📍 м. Белорусская"):
+            with self.subTest(addr=addr):
+                self.assertEqual(pb._location(["📍 "+addr])[0],["Красногорск","Москва"])
+        self.add(475,"м. Мякинино, Тульская и Белорусская")
+        self.ask.assert_not_called()
+        for region in ("msk","mo"):
+            self.assertEqual(len(b.ZP.rows(self.db,"bar",region)),1)
+        self.assertEqual(len(b.ZP.rows(self.db,"bar")),1)
+        for place in ("msk","Красногорск","mo"):
+            self.assertEqual(len(pb.match(self.db,dict(self.q,place=place))[0]),1)
+        self.assertFalse(pb.match(self.db,dict(self.q,place="Химки"))[0])
+        self.assertIn("Белорусская",b.DG.build(self.db)[0])
+        self.assertIn("Белорусская",b.vac_card(self.db,475))
+
+    def test_restore_manual_city_only(self):
+        self.add(475,"м. Мякинино, Тульская, Белорусская")
+        pb.set_field(self.db,475,manual=True,city="Москва",unit="hour",sal_min=255,sal_max=335)
+        with patch.object(b,"send") as send,patch.object(b,"notify_subscribers") as notify:
+            b.on_admin(self.db,{"chat":{"id":1}},"/mesto 475 авто")
+            self.assertIn("Белорусская",send.call_args.args[1])
+            notify.assert_not_called()
+        row=pb.get_vac(self.db,475)
+        self.assertEqual(pb.row_cities(row),["Красногорск","Москва"])
+        self.assertEqual(json.loads(row["manual"]),dict(unit="hour",sal_min=255,sal_max=335))
+        self.add(476,"м. Тульская, м. Котельники")
+        pb.set_field(self.db,476,manual=True,city="Москва")
+        self.assertFalse(pb.restore_station_list(self.db,476))
+        self.assertEqual(pb.get_vac(self.db,476)["city"],"Москва")
+
+    def recipients(self):
+        for uid,place in enumerate(("msk","Красногорск","mo","Химки","any"),1):
+            self.db.execute("INSERT INTO subs(user_id,query,active,created) VALUES(?,?,1,?)",
+                            (uid,json.dumps(dict(self.q,place=place)),int(time.time())))
+        self.db.commit()
+        with patch.object(b,"member",return_value=True),patch.object(b,"podbor_allowed",return_value=True), \
+             patch.object(b,"msk_now",return_value=time.gmtime(12*3600)),patch.object(b,"send") as send:
+            b.notify_subscribers(self.db,475)
+            b.notify_subscribers(self.db,475)
+            return sorted(call.args[0] for call in send.call_args_list)
+
+    def test_delivery_multiple_branches(self):
+        self.add(475,"Москва, м. Тульская\n📍 м. Мякинино\n📍 м. Белорусская")
+        self.assertEqual(self.recipients(),[1,2,3,5])
+
+    def test_manual_multiple_cities_survive(self):
+        self.add(475,"ул. Центральная, 2")
+        with patch.object(b,"send"):
+            b.on_admin(self.db,{"chat":{"id":1}},"/mesto 475 Москва, Красногорск")
+        b.analyze_post(self.db,475,force=True,use_gpt=False)
+        self.assertEqual(self.recipients(),[1,2,3,5])
+
+    def test_delivery_only_correct_role(self):
+        body="🍸 Бармен — 5 000 ₽ за смену\n📍 м. Мякинино\n🍽 Официант — 4 000 ₽ за смену\n📍 м. Тульская\nБармен · 👤 Без опыта\nОфициант · 👤 Без опыта\n#бармен #официант"
+        b.save_post(self.db,dict(message_id=475,date=int(time.time())-10,text=body))
+        b.analyze_post(self.db,475,use_gpt=False)
+        self.q["exp"]="1to3"
+        self.assertEqual(self.recipients(),[2,3,5])

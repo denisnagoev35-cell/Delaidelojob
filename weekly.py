@@ -72,7 +72,7 @@ def report(con, now=None):
         return f"{a:%d.%m}–{b-timedelta(days=1):%d.%m}"
     lines = ["📊 <b>Недельная сводка · проверка данных</b>",
              f"{span(start,mid)} → {span(mid,stop)} · МСК",
-             "Новые вакансии за предыдущие 7 дней → за последние 7 полных дней (из них открыты сейчас).",
+             "Новые вакансии за предыдущие 7 дней → за последние 7 полных дней.",
              f"Медиана от {threshold} ставок одного типа. Изменение от {max(10,threshold)} в каждой неделе.",
              "Поднятия за 30 дней не учитываются повторно. Ниже — число ставок, медиана за последнюю неделю и её изменение. Разовые смены исключены из расчёта ставок. Для диапазона берём середину."]
     totals = [0,0,0]
@@ -80,7 +80,7 @@ def report(con, now=None):
         lines.extend(["",f"<b>{name}</b>"])
         for prof,p in T.PROFESSIONS.items():
             previous, recent = (posts[reg,prof,w] for w in (0,1))
-            lines.append(f"{p['emoji']} {escape(p['name'])} · {len(previous)} → {len(recent)} ({sum(recent.values())})")
+            lines.append(f"{p['emoji']} {escape(p['name'])} · {len(previous)} → {len(recent)}")
             ready = trend = False
             for unit,label in ZP.UNIT_TXT.items():
                 a,b = ([v for v in rates[reg,prof,unit,w].values() if v] for w in (0,1))
@@ -163,13 +163,12 @@ def card(bot,data,prof,reg,preview=False):
     opened = details[reg,prof]
     lines = [f"📊 <b>Обзор за неделю · {label(prof,reg)}</b>",
              f"{mid:%d.%m}–{stop-timedelta(days=1):%d.%m} · по публикациям канала","",
-             f"Новых вакансий — <b>{count}</b>. Неделей ранее — {prev}.",
-             f"🟢 Ещё открыто — {len(opened)}" if opened else "Все вакансии этой недели уже закрыты или завершились."]
+             f"Новых вакансий — <b>{count}</b>. Неделей ранее — {prev}."]
     entry = sum(row["noexp"]==1 and PB.parse_experience(
         row["offer_text"] if "offer_text" in row.keys() else row["text"])[0]==1
         for row in opened.values())
     if entry:
-        lines.append(f"Из открытых подходят без опыта — {entry}.")
+        lines.append(f"Можно без опыта — {entry}.")
     for unit,unit_name in ZP.UNIT_TXT.items():
         a,b = ([v for v in rates[reg,prof,unit,i].values() if v] for i in (0,1))
         if len(b)<max(5,ZP.MIN):
@@ -183,7 +182,7 @@ def card(bot,data,prof,reg,preview=False):
                          f"На {ZP.money(abs(change))} ₽ "+("выше" if change>0 else "ниже")+", чем неделей ранее.")
     buttons = []
     if opened:
-        buttons.append([("🔎 Посмотреть открытые вакансии",f"wk:jobs:{prof}:{reg}:{int(stop.timestamp())}:0")])
+        buttons.append([("🔎 Посмотреть вакансии за неделю",f"wk:jobs:{prof}:{reg}:{int(stop.timestamp())}:0")])
     if not preview:
         buttons.append([("🔕 Отключить сводку",f"wk:off:{prof}:{reg}")])
     return "\n".join(lines),bot.kb(buttons) if buttons else None
@@ -211,10 +210,10 @@ def show_jobs(bot,con,uid,prof,reg,end,page):
         if prof in PB.row_profs(offer_row) and reg in regions(offer_row) and not PB.offer_expired(offer_row,now):
             matches.append(offer_row)
     if not matches:
-        return bot.send(uid,"Открытых вакансий из этой сводки уже нет.")
+        return bot.send(uid,"Вакансий для показа в этой сводке больше нет.")
     if page>=len(matches):
         page=0
-    text=f"🔎 <b>{label(prof,reg)}</b>\nОткрытые вакансии из сводки"
+    text=f"🔎 <b>{label(prof,reg)}</b>\nВакансии из сводки"
     for r in matches[page:page+7]:
         item = bot.vac_line(r)
         if len((text+item).encode("utf-16-le"))>7600:
@@ -250,7 +249,7 @@ def callback(bot,con,uid,mid,data):
     if action=="ask":
         note = "\n\nЭта сводка заменит текущую — "+label(sub["profession"],sub["region"])+"." if sub else ""
         return bot.send(uid,f"📊 <b>Обзор за неделю · {label(prof,reg)}</b>\n\n"
-                        "По понедельникам в 18:00 МСК пришлю число новых вакансий и ссылки на открытые предложения. "
+                        "По понедельникам в 18:00 МСК пришлю число новых вакансий и ссылки на публикации. "
                         "Если ставок достаточно, покажу медиану и её изменение.\n\n"
                         "Если за неделю меньше трёх новых вакансий, пропущу выпуск. "
                         "Отключить можно одним нажатием. Персональная рассылка останется без изменений."+note,
@@ -336,7 +335,7 @@ def audit(bot,con,now=None):
     collect(con,now,rejected=rejected)
     lines=["🔍 <b>Проверка базы</b>",f"По прежнему правилу · {old} постов без пометки о закрытии",
            f"Из них без записи вакансии — {extras}",
-           f"Закрытых публикаций вакансий в истории — {closed}",
+           f"Публикаций с пометкой о закрытии — {closed}",
            f"Всего публикаций вакансий — {len(rows)} · повторов — {len(rows)-len(groups)}",
            f"Итого без повторов — {len(groups)}","",
            f"Ставки вне своей группы за две недели — {len(rejected)}. В расчёт не вошли."]

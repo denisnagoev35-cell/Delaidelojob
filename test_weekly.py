@@ -39,8 +39,8 @@ class Weekly(unittest.TestCase):
         self.put(8,DAY,cities=["Москва","Химки"])
         text=w.report(self.db)
         self.assertIn("12.12–18.12 → 19.12–25.12",text)
-        self.assertIn("Повар · 2 → 3 (1)\n  за смену · 2 → 2",text)
-        self.assertIn("Повар · 0 → 1 (1)",text)
+        self.assertIn("Повар · 2 → 3\n  за смену · 2 → 2",text)
+        self.assertIn("Повар · 0 → 1",text)
         self.assertNotIn("₽",text)
 
     def test_threshold_and_median(self):
@@ -77,6 +77,12 @@ class Weekly(unittest.TestCase):
         self.assertEqual(len(kb["inline_keyboard"]),2)
         self.assertNotIn("недоплачивают",str(kb))
         self.assertNotIn("подбор",str(kb))
+        self.assertIn("Посмотреть вакансии за неделю",str(kb))
+        self.assertNotIn("открыт",(text+str(kb)+w.report(self.db)).lower())
+        self.db.execute("UPDATE posts SET closed=1")
+        text,kb=w.card(b,w.snapshot(self.db,END),"cook","msk")
+        self.assertNotIn("закрыт",text.lower())
+        self.assertNotIn("wk:jobs",str(kb))
 
     def test_rate_must_belong_to_counted_post(self):
         self.put(5,DAY)

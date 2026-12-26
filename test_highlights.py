@@ -90,3 +90,53 @@ class HighlightsTest(unittest.TestCase):
                                 "Можно совмещать с другой работой.\nОпыт от 2 лет", [], [])
         self.assertIn("⭐ Можно совмещать", text)
         self.assertEqual(text.count("совмещать"), 1)
+
+    def test_priority_and_visible_schedule(self):
+        src = "Бесплатное питание\nМожно без опыта\nЕжедневные выплаты"
+        star, text = self.build(src, ["Бесплатное питание"], positions=[
+            dict(title="Повар", schedule="2/2 · 09:00–21:00")])
+        self.assertEqual(star, "Можно без опыта")
+        self.assertIn("⭐ Можно без опыта\n⏰ 2/2 · 09:00–21:00", text.split("<blockquote")[0])
+        for item in ("2/2", "ежедневные выплаты", "бесплатное питание"):
+            self.assertEqual(text.lower().count(item), 1, text)
+
+    def test_full_date_and_hours(self):
+        star, text = self.build("Подмена 28.12.2026\nБесплатное питание", ["Бесплатное питание"],
+                                positions=[dict(title="КМ", schedule="28.12.2026 · 12:00–00:00")])
+        self.assertEqual(star, "Подмена · 28.12.2026")
+        self.assertIn("⭐ Подмена · 28.12.2026\n⏰ 12:00–00:00", text)
+        self.assertEqual(text.count("28.12.2026"), 1)
+        self.assertIn("Бесплатное питание", text.split("<blockquote")[1])
+        star, _ = self.build("Подмена 1 января\nМожно без опыта\nБесплатное питание")
+        self.assertEqual(star, "Подмена · 1 января · можно без опыта")
+
+    def test_pay_housing_and_food(self):
+        star, text = self.build("Бесплатное питание\nБесплатное проживание\nВыплаты сразу после смены",
+                                ["Бесплатное питание"], positions=[dict(title="Повар", schedule="5/2")])
+        self.assertEqual(star, "Выплаты сразу после смены · бесплатное проживание")
+        self.assertIn("⏰ 5/2\n⭐", text)
+        self.assertIn("Бесплатное питание", text)
+        self.assertEqual(self.build("Бесплатное питание\nРазвоз до дома")[0],
+                         "Развоз до дома · бесплатное питание")
+
+    def test_no_false_single_shift(self):
+        for src in ("Возможны подмены", "Подмены по желанию", "Без подмен", "Подработка",
+                    "Иногда нужны подмены 1 января", "Не разовая смена"):
+            self.assertFalse(self.build(src)[0], src)
+        self.assertEqual(self.build("Подмена\nБесплатное питание")[0], "Подмена · бесплатное питание")
+
+    def test_role_specific_shift(self):
+        src = "Официант:\nПодмена 1 января\nМожно без опыта\nКассир:\n5/2\nОпыт от года"
+        star, text = self.build(src, positions=[dict(title="Официант", schedule="1 января · 12:00–00:00"),
+                                               dict(title="Кассир", schedule="5/2")])
+        self.assertFalse(star)
+        head, body = text.split("<blockquote")
+        self.assertNotIn("⏰", head)
+        self.assertIn("Официант</b>\n⏰ 1 января", body)
+        self.assertIn("Кассир</b>\n⏰ 5/2", body)
+
+    def test_long_schedule_not_split(self):
+        schedule = "2/2 · с 08:00 до 20:00 по будням, с 09:00 до 21:00 по выходным и праздникам"
+        _, text = self.build("Ежедневные выплаты", positions=[dict(title="Повар", schedule=schedule)])
+        self.assertIn(schedule, text.split("<blockquote")[1])
+        self.assertEqual(text.count("⏰"), 1)

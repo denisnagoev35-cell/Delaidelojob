@@ -776,12 +776,26 @@ def render(g, tags, conts, cut=0):
     if where:
         lines.append("📍 " + re.sub(r";\s*(?=м\. )", "\n📍 ", e(where)))
     hl = highlights(g, pos)
-    sch1 = _cap(_cut(sch_tidy(_s(pos[0].get("schedule"), 400)), 150)) if len(pos) == 1 else ""
-    sch1 = "" if EMPTY_RE.search(sch1) else sch1
-    if hl:          # строка-фишка — видна в ленте, без раскрытия
+    sch1 = _cap(sch_tidy(_s(pos[0].get("schedule"), 400))) if len(pos) == 1 else ""
+    if EMPTY_RE.search(sch1):
+        sch1 = ""
+    # Show complete short schedules once. Never mix the hours of different roles.
+    above = bool(sch1 and len(sch1) <= 64)
+    visible = sch1
+    if above and hl and hl[0].startswith(("Подмена · ", "Разовая смена · ")):
+        date = hl[0].split(" · ", 1)[1]
+        visible = re.sub(rf"^{re.escape(date)}(?:\s*[·,:]\s*|$)", "", sch1, flags=re.I)
+    priority = hl and re.match(r"Подмена\b|Разовая смена\b|Можно без опыта\b|Научим с нуля\b", hl[0])
+    moved = []
+    if above and priority and len(hl) > 1 and not HAS_NOEXP_RE.search(hl[1]):
+        moved = hl[1:]
+        hl = hl[:1]
+    if above and visible and not priority:
+        lines.append(f"{SCH} {e(visible)}")
+    if hl:
         lines.append(f"⭐ {e(' · '.join(hl))}")
-    elif sch1:      # фишки нет — наверх поднимаем график (одна должность)
-        lines.append(f"{SCH} {e(sch1)}")
+    if above and visible and priority:
+        lines.append(f"{SCH} {e(visible)}")
     # подробности — в свёрнутом блоке
     blocks = []
     schedules = {}
@@ -807,7 +821,7 @@ def render(g, tags, conts, cut=0):
             det = [x for x in det if x.casefold().rstrip(".") not in ("разовая смена", "разовый выход")]
         req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:]
                for x in _list(_key_first(p.get("requirements"), KEY_REQ_RE), 6, 70)]
-        if sch and not hl and len(pos) == 1:
+        if above:
             sch = ""   # график уже стоит под адресом
         head = (f"<b>{e(_cut(_s(p.get('title'), 200), 60))}</b>" if len(pos) > 1 else "") + \
                (f"{' · ' if len(pos) > 1 else ''}{SCH} {e(sch)}" if sch else "")
@@ -823,6 +837,9 @@ def render(g, tags, conts, cut=0):
             [x for blk in blocks for b in blk if isinstance(b, list) for x in b[1:]]
     perks = [x for x in _list(g.get("perks"), 6, 70)
              if not _same(x, hl) and not any(_dup(x, html.unescape(re.sub(r"<[^>]+>", "", y))) for y in shown)]
+    for item in moved:
+        if not any(_same(item, [other]) for other in perks + shown):
+            perks.append(item)
     if len(schedules) == 1 and all(re.fullmatch(r"\d/\d(?:,\s*\d/\d)+", _s(p.get("schedule"))) for p in pos):
         shared = next(iter(schedules.values()))
         perks = [x for x in perks if not re.fullmatch(r"подбер[её]м график", x, re.I)
@@ -900,7 +917,7 @@ def highlights(g, pos):
     pays = " ".join(_s(p.get("pay"), 400) + " " + _s(p.get("schedule"), 400) for p in pos)
     out = []
     for x in _list(g.get("highlight"), 8, 120):
-        dated = x.startswith(("Подмена · ", "Разовая смена · "))
+        dated = x.startswith(("Подмена · ", "Разовая смена · ")) or x in ("Подмена", "Разовая смена")
         if not dated and (_dup(x, pays) or any(_dup(x, y) for y in out)):
             continue
         if len(" · ".join(out + [x])) > 50:
@@ -912,7 +929,7 @@ def highlights(g, pos):
 def _same(x, hl):
     """Пункт повторяет фишку: по словам или оба про «без опыта / научим»."""
     for y in hl:
-        if y.startswith(("Подмена · ", "Разовая смена · ")) and re.fullmatch(
+        if (y.startswith(("Подмена · ", "Разовая смена · ")) or y in ("Подмена", "Разовая смена")) and re.fullmatch(
                 r"подмена|разовая смена|разовый выход", x.strip().rstrip("."), re.I):
             return True
         if HAS_NOEXP_RE.search(x) and HAS_NOEXP_RE.search(y) and not re.search(r"\d|₽|%|при |если ", x, re.I):
@@ -1972,7 +1989,7 @@ def _taxi_offer(line):
     return ""
 
 
-# Берём целые условия из исходника. Ответ модели задаёт порядок, но не обещания.
+# Берём целые условия из исходника. Подсказки модели выбирают порядок внутри одного приоритета.
 _BENEFITS = (
     ("food", r"вкусное питание два раза в день|бесплатное полноценное питание|еда и напитки по себестоимости|"
              r"(?:(?:бесплатное|горячее|двухразовое|тр[её]хразовое|[23](?:-х)?[ -]разовое|стафф?)[ -]){1,3}"
@@ -1985,6 +2002,7 @@ _BENEFITS = (
             r"|кажды[ей] \d+ дней|каждые две недели|(?:2|два) раза в месяц|(?:сразу )?(?:после|в конце) смены)"
             r"(?: (?:строго )?без задержек)?|(?:ежедневные|еженедельные) выплаты"),
     ("home", r"(?:бесплатное (?:жиль[её]|проживание)|жиль[её] за сч[её]т компании)"),
+    ("ride", r"(?:бесплатн(?:ый развоз|ая развозка)|развоз (?:после смены|до дома|за сч[её]т компании))"),
     ("start", r"(?:быстрый )?выход на работу в день обращения"),
     ("combine", r"можно совмещать(?: с (?:уч[её]бой|другой работой))?|гибкий график(?: работы)?"),
     ("support", r"на смене есть помощник|оплачиваем профильные курсы по кофейной индустрии и латте-арту"),
@@ -2108,12 +2126,31 @@ def fix_highlight(g, src):
                 p["details"] = [food_detail(x) for x in p["details"]]
     g["perks"] = list(dict.fromkeys(perks))
 
-    def rank(k):
+    def hint_order(k):
         for i, hint in enumerate(hints):
             if (k == "taxi" and "такси" in hint) or hint in offers[k].lower():
                 return i
         return len(hints)
+
+    def rank(k):
+        priority = 5
+        if k == "experience":
+            priority = 0
+        elif k == "combine" and "график" in offers[k].lower():
+            priority = 1
+        elif k == "pay" and re.search(r"ежеднев|(?:после|в конце) смены", offers[k], re.I):
+            priority = 2
+        elif k in ("home", "ride", "taxi"):
+            priority = 3
+        elif k == "pay":
+            priority = 4
+        return priority, hint_order(k)
+
     g["highlight"] = [offers[k] for k in sorted(offers, key=rank) if len(offers[k]) <= 50]
+    # Keep verified benefits that would otherwise disappear when priorities change.
+    for k in ("pay", "home", "ride", "food"):
+        if k in offers and not any(_dup(x, offers[k]) for x in g["perks"]):
+            g["perks"].append(offers[k])
     return g
 
 
@@ -2156,12 +2193,31 @@ def shift_dates(src):
 
 def keep_date(g, src):
     """Подмена / разовая смена на дату («На 1 декабря») — дата идёт первой в графике, нейросеть её теряет."""
-    date = shift_dates(src)
-    if not date or not _one_day(src):
+    pos = [p for p in g.get("positions", []) if isinstance(p, dict)]
+    if len(pos) > 1:
+        src = "\n".join(_shared_lines(list(_benefit_lines(src)), pos))
+    # Optional cover shifts are not an offer for a single day.
+    src = "\n".join(line for line in src.splitlines() if not re.search(
+        r"(?i)возможн\w*.*подмен|подмен\w*.*по желанию|иногда.*подмен", line))
+    if not _one_day(src):
         return g
-    label = ("Подмена · " if re.search(r"подмен", re.sub(r"#\w+", "", src), re.I) else "Разовая смена · ") + date
-    hl = [x for x in (g.get("highlight") or []) if isinstance(x, str) and date not in x]
-    g["highlight"] = [label] + hl[:1]          # на виду, строкой ⭐ — не в свёрнутом блоке
+    if re.search(r"(?i)\b(?:без подмен\w*|подмен\w* не (?:нужн\w*|требу\w*)|не подмена|не разовая смена)\b", src):
+        return g
+    date = shift_dates(src)
+    # A full calendar date such as 28.12.2026 was skipped by the short-date parser.
+    if not date:
+        full = re.findall(r"(?<![\d.])(?:0?[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\.20\d\d\b", src)
+        if len(set(full)) == 1:
+            date = full[0]
+    if not date and not re.search(
+            r"(?im)^[^\w\n]*(?:(?:нужна|требуется|на) +)?(?:подмена|подмену|разовая смена|разовый выход)"
+            r"(?:[ .!]*$| +(?:с +)?\d{1,2}:\d{2})", src):
+        return g
+    label = "Подмена" if re.search(r"\bподмен[ауы]\b", src, re.I) else "Разовая смена"
+    if date:
+        label += " · " + date
+    hl = [x for x in (g.get("highlight") or []) if isinstance(x, str) and (not date or date not in x)]
+    g["highlight"] = [label] + hl
     return g
 
 

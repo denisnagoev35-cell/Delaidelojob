@@ -11,6 +11,68 @@ class VacancyReview(unittest.TestCase):
     def build(self, src, roles, **extra):
         return P.assemble({"src": src, "tags": []}, dict(positions=roles, **extra))["text"]
 
+    def test_duration_not_clock(self):
+        src = "Бариста 4550 ₽ + чай. Рабочий день 12–13 часов"
+        role = dict(title="Бариста", pay="4550 ₽ + чай", schedule="2/2 · 12:00–13:00",
+                    details=["Рабочий день 12–13 часов", "Оплачиваемая стажировка"])
+        text = self.build(src, [role.copy()])
+        self.assertIn("2/2 · по 12–13 часов", text)
+        self.assertNotIn("12:00", text)
+        self.assertEqual(text.count("12–13"), 1)
+        self.assertIn("Оплачиваемая стажировка", text)
+        for actual in ["Работа с 12:00 до 13:00", src + ". Перерыв 12:00–13:00", "С 12–13 часов"]:
+            self.assertIn("12:00–13:00", self.build(actual, [role.copy()]))
+
+    def test_period_requires_matching_amount(self):
+        for src, pay, expected in [
+            ("Смена 4 550 ₽", "4550 ₽ + чай", "4 550 ₽ за смену + чай"),
+            ("300р/ч", "300 ₽", "300 ₽ за час"),
+            ("255–335 рублей в час", "255–335 ₽", "255–335 ₽ за час"),
+            ("Оклад 45000 в месяц", "45000 ₽", "45 000 ₽ в месяц"),
+            ("Оплата 45000 ₽", "45000 ₽", "45 000 ₽"),
+            ("График сменный, 4500 ₽", "4500 ₽", "4 500 ₽"),
+            ("4500 ₽, премия 500 ₽ за смену", "4500 ₽", "4 500 ₽"),
+            ("4500 ₽ за смену или 4500 ₽ за сутки", "4500 ₽", "4 500 ₽"),
+            ("4500 ₽ за 10 ч", "4500 ₽ за 10 ч", "4 500 ₽ за 10 ч"),
+            ("За смену 3 500 ₽", "500 ₽", "500 ₽"),
+        ]:
+            self.assertEqual(P.pay_unit(pay, src), expected, src)
+
+    def test_private_period_warning(self):
+        d = P.assemble(dict(src="Бариста 4200 ₽ + проценты", tags=[]),
+                       dict(positions=[dict(title="Бариста", pay="4200 ₽ + проценты")]))
+        self.assertTrue(any("единицы оплаты" in s for s in P.checks(d)))
+        self.assertNotIn("проверь", d["text"])
+        self.assertNotIn("за смену", d["text"])
+
+    def test_short_title_and_repeated_shift(self):
+        text = self.build("КМ 4000 ₽ за смену. Подмена 28 декабря",
+                          [dict(title="КМ", pay="4000 ₽", schedule="12:00–00:00",
+                                details=["Подмена", "Разовая смена", "Питание два раза"])])
+        self.assertIn("#км", text)
+        self.assertIn("💨 Кальянщик", text)
+        self.assertIn("Подмена · 28 декабря", text)
+        self.assertNotIn("Разовая смена", text)
+        self.assertIn("Питание два раза", text)
+        text = self.build("ПКМ", [dict(title="ПКМ")])
+        self.assertIn("Помощник кальянного мастера", text)
+        self.assertIn("#пкм", text)
+        self.assertNotIn("#км", text)
+
+    def test_period_not_borrowed_between_roles(self):
+        text = self.build("Повар 4500 за смену\nБармен 4500 ₽",
+                          [dict(title="Повар", pay="4500 ₽"), dict(title="Бармен", pay="4500 ₽")])
+        self.assertIn("Повар — 4 500 ₽ за смену", text)
+        self.assertIn("Бармен — 4 500 ₽</b>", text)
+
+    def test_duplicate_without_date(self):
+        text = self.build("КМ, подмена", [dict(title="КМ", schedule="19:00–05:00",
+                          details=["Подмена", "Разовая смена", "Доплата за ночные часы"])])
+        self.assertIn("19:00–05:00", text)
+        self.assertIn("Подмена", text)
+        self.assertNotIn("Разовая смена", text)
+        self.assertIn("Доплата", text)
+
     def test_staff(self):
         text = self.build("Строго с документами\nСмены\nⓂ️ ПЕРВАЯ, ул. Цветочная 123\n"
                           "Ⓜ️ ВТОРАЯ, ул. Вторая Цветочная 15 с. 2\nПишите в Telegram или Макс",

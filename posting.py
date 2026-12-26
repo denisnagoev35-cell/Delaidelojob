@@ -656,6 +656,33 @@ UNIT_RE = re.compile(r"смен|выход|\bчас(?:а|ов|ы)?\b|/\s*ч\b|\b
 MONEY_HEAD_RE = re.compile(r"^((?:от\s+|до\s+)?\d[\d\s]*(?:\s*[–-]\s*\d[\d\s]*)?\s*₽)")
 
 
+# Only attach a unit directly linked to the same amount in the source.
+_PAY_PERIODS = {
+    "за смену": r"смен[ау]|выход",
+    "за час": r"час|ч",
+    "в месяц": r"месяц|мес",
+    "за день": r"день",
+    "за сутки": r"сутки",
+    "за неделю": r"недел[яю]",
+}
+
+
+def _source_period(amount, src):
+    src = re.sub(r"(?<=\d)[ \u00a0\u202f]+(?=\d{3}\b)", "", src)
+    nums = re.split(r"[–—-]", re.sub(r"\D+$", "", amount))
+    numbers = [re.sub(r"\D", "", x) for x in nums]
+    pattern = r"[ \t]*[–—-][ \t]*".join(numbers)
+    money = rf"(?<![\d.,:/]){pattern}(?!\d)(?:[ \t]*(?:₽|руб(?:лей|ля)?\.?|р\.?))?"
+    units = set()
+    for unit, period in _PAY_PERIODS.items():
+        end = rf"(?:{period})\b"
+        after = rf"{money}[ \t]*(?:/|за\b|в\b)?[ \t]*{end}"
+        before = rf"\b{end}[ \t]*(?:[:=–—-][ \t]*)?(?:от |до )?{money}(?![ \t]*[%:])"
+        if re.search(after, src, re.I) or re.search(before, src, re.I):
+            units.add(unit)
+    return next(iter(units)) if len(units) == 1 else None
+
+
 def pay_unit(pay, src):
     """«4500 ₽» → «4 500 ₽ за смену»: без единицы ставку читают по-разному. Единицу берём из исходника."""
     if not pay:
@@ -664,15 +691,8 @@ def pay_unit(pay, src):
     m = MONEY_HEAD_RE.match(pay)
     if not m or re.search(r"₽\s*(?:за )?\d+\s*ч\b", pay) or UNIT_RE.search(pay) or re.match(r"\s*(?:ставк|оклад|фикс|гарант|мин)", pay[m.end():], re.I):
         return pay      # «5 000 ₽ ставка + чай» — «за смену» посреди фразы не вставляем
-    n = int(re.sub(r"\D", "", re.split(r"[–-]", m.group(1))[0]) or 0)
-    low = (src or "").lower()
-    if n >= 20000:
-        unit = "в месяц"
-    elif n < 1500 and re.search(r"/\s*ч\b|в\s+час|за\s+час|/\s*час|₽\s*час|р\.?\s*/\s*ч", low):
-        unit = "за час"
-    elif 1500 <= n < 15000 and re.search(r"смен|выход", low):
-        unit = "за смену"
-    else:
+    unit = _source_period(m.group(1), src or "")
+    if not unit:
         return pay
     return m.group(1) + " " + unit + pay[m.end():]
 
@@ -733,7 +753,12 @@ def render(g, tags, conts, cut=0):
         if m:                           # «Бариста - зп обсуждается индивидуально» → должность + оплата отдельно
             title, pay = title[:m.start()].strip(), pay or title[m.end():].strip()
         p0 = pay
-        pay = pay_unit(pay, g.get("_src", ""))
+        source = g.get("_src", "")
+        if len(pos) > 1:
+            source = "\n".join(line for line in source.splitlines()
+                               if title.casefold() in line.casefold()
+                               and not any(q is not p and _s(q.get("title")).casefold() in line.casefold() for q in pos))
+        pay = pay_unit(pay, source)
         extra = len(pay) - len(p0)   # «за смену» не должна выталкивать «+ чаевые» из заголовка
         pay, p["_pay_rest"] = split_pay("" if EMPTY_RE.search(pay) else pay, extra)
         lines.append(f"<b>{emo} {e(title)}{' — ' + e(pay) if pay else ''}</b>")
@@ -778,6 +803,8 @@ def render(g, tags, conts, cut=0):
                and not _dup(x, sch) and not _same(x, hl)                     # фишка уже над спойлером
                and not (_times(x) and _times(x) <= _times(sch))            # «Смена с 11:30 до 23:00» = график
                and not (sch and re.match(r"график\b", x, re.I))]            # «График договорной» — уже в строке графика
+        if any(x.casefold().rstrip(".") == "подмена" for x in det):
+            det = [x for x in det if x.casefold().rstrip(".") not in ("разовая смена", "разовый выход")]
         req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:]
                for x in _list(_key_first(p.get("requirements"), KEY_REQ_RE), 6, 70)]
         if sch and not hl and len(pos) == 1:
@@ -885,6 +912,9 @@ def highlights(g, pos):
 def _same(x, hl):
     """Пункт повторяет фишку: по словам или оба про «без опыта / научим»."""
     for y in hl:
+        if y.startswith(("Подмена · ", "Разовая смена · ")) and re.fullmatch(
+                r"подмена|разовая смена|разовый выход", x.strip().rstrip("."), re.I):
+            return True
         if HAS_NOEXP_RE.search(x) and HAS_NOEXP_RE.search(y) and not re.search(r"\d|₽|%|при |если ", x, re.I):
             return True
         if _dup(x, y) and not (set(re.findall(r"\d+", x)) - set(re.findall(r"\d+", y))):
@@ -1654,6 +1684,11 @@ def checks(d, con=None):
         out.append("⚠️ Нет адреса или метро — если в исходнике есть, добавь через «✏️ Исправить».")
     first = re.sub(r"<[^>]+>", "", head).split("\n")
     titles = [l for l in first if l.startswith(tuple(PROF_EMOJI.values()) + ("💼",))]
+    if d.get("by") == "gpt":
+        for line in titles:
+            role, _, amount = line.partition(" — ")
+            if re.search(r"\d", amount) and "₽" in amount and not UNIT_RE.search(amount) and not re.search(r"\d+\s*ч\b", amount):
+                out.append(f"⚠️ {html.escape(role)} — проверь, за какой период указана ставка. В заголовке нет единицы оплаты.")
     if d.get("by") == "gpt" and titles and not any(re.search(r"\d", l) for l in titles):
         out.append("⚠️ В заголовке нет суммы ставки — проверь исходник.")
     return out
@@ -2295,6 +2330,39 @@ def _common_terms(g, pos, src):
     g["perks"] = [value for _, value in terms] + remaining
 
 
+_CLOCK_RANGE = re.compile(r"(?<!\d)(?:с\s+)?(\d{1,2})[:.]00\s*(?:[–—-]|до)\s*(\d{1,2})[:.]00(?!\d)", re.I)
+
+
+def _fix_duration(p, src):
+    """Repair only a time range contradicted by an explicit length in the source."""
+    schedule = _s(p.get("schedule"), 400)
+    if not schedule:
+        return
+
+    def replace(match):
+        a, b = map(int, match.groups())
+        if not 1 <= a < b <= 24:
+            return match[0]
+        span = rf"(?<![\d:.])0?{a}\s*[–—-]\s*0?{b}\s*(?:час(?:а|ов)?|ч)\b"
+        clock = rf"\b0?{a}(?:[:.]00)?\s*(?:до|[–—-])\s*0?{b}(?:[:.]00)?\b"
+        if not re.search(span, src, re.I) or re.search(clock, re.sub(span, "", src, flags=re.I), re.I):
+            return match[0]
+        if re.search(rf"\bс\s+{span}", src, re.I):
+            return match[0]
+        return f"по {a}–{b} часов" if 5 <= b <= 20 else f"по {a}–{b} ч"
+
+    fixed = _CLOCK_RANGE.sub(replace, schedule)
+    if fixed != schedule:
+        p["schedule"] = fixed
+        if isinstance(p.get("details"), list):
+            def repeated(line):
+                m = re.fullmatch(r"(?:рабочий день|смена|продолжительность смены)?\s*[:–—-]?\s*"
+                                 r"(?:по )?(\d{1,2})\s*[–—-]\s*(\d{1,2})\s*(?:часов|ч)\.?",
+                                 _s(line), re.I)
+                return m and f"по {m[1]}–{m[2]} ч" in fixed
+            p["details"] = [s for s in p["details"] if not repeated(s)]
+
+
 def _review_fields(g, src):
     pos = [p for p in g["positions"] if isinstance(p, dict)]
     g["contact_note"] = _messenger(g.get("contact_note"), src)
@@ -2313,7 +2381,10 @@ def _review_fields(g, src):
     _common_terms(g, pos, src)
     for p in pos:
         title = re.sub(r"(?i)\bпосудомойка\b", "посудомойщица", _s(p.get("title"), 200))
+        title = {"км": "Кальянщик", "пкм": "Помощник кальянного мастера"}.get(title.casefold(), title)
         p["title"] = _cap(re.sub(r"(?i)\bбармэн\b", "Бармен", title))
+        if len(pos) == 1:
+            _fix_duration(p, src)
         pay = _s(p.get("pay"), 400)
         if re.search(r"₽\s*(?:за )?\d+\s*ч\b", pay):
             pay = re.sub(r"₽\s*(?:за )?(\d+)\s*ч\b", r"₽ за \1 ч", pay)

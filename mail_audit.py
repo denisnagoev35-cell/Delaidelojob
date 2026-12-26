@@ -1,0 +1,143 @@
+"""Saved vacancy searches. Reuse existing events, delivery ledger and search."""
+from collections import Counter
+from html import escape
+import json
+import logging
+import time
+
+import delivery as DL
+import podbor as PB
+
+WEEK = 7 * 86400
+log = logging.getLogger("ddbot.search")
+
+
+def requested(con, sub):
+    # created survives changes of filters. sub_on also covers reactivation.
+    ts = con.execute("SELECT max(ts) FROM events WHERE user_id=? AND type='sub_on'",
+                     (sub["user_id"],)).fetchone()[0]
+    return max(ts or 0, sub["created"] or 0)
+
+
+def title(bot, query):
+    exp = bot.T.EXPERIENCE.get(query.get("exp"))
+    return escape(bot.query_title(query) + (" · " + exp if exp else ""))
+
+
+def describe(bot, con, sub):
+    uid = sub["user_id"]
+    q = json.loads(sub["query"])
+    label = f"<code>{uid}</code> · {title(bot,q)}"
+    if not sub["active"]:
+        return label + "\n🔕 Выключена"
+    m = con.execute("SELECT * FROM membership WHERE user_id=?", (uid,)).fetchone()
+    if bot.pending_blocked(con, uid):
+        state = "Бот не может написать пользователю"
+    elif not m or not m["observed_at"] or (m["attempted_at"] or 0) > m["observed_at"]:
+        state = "Нет подтверждения от Telegram"
+    elif not m["current"]:
+        state = "Вне канала по последней проверке"
+    else:
+        state = "В канале по последней проверке"
+    status = "⏸ Пауза" if sub["paused_at"] is not None else "🔔 Включена"
+    start = requested(con, sub)
+    sent, last = con.execute("""SELECT count(*),max(ts) FROM mail_delivery WHERE user_id=?
+        AND kind='vac' AND status='sent' AND ts>=?""", (uid,start)).fetchone()
+    queue = con.execute("SELECT count(*) FROM sub_queue WHERE user_id=?", (uid,)).fetchone()[0]
+    exact, near = PB.match(con, q)
+    stamp = lambda ts: time.strftime("%d.%m.%Y %H:%M",time.gmtime(ts+10800)) if ts else "—"
+    lines = [label, f"{status} · {state}", f"Запрос с {stamp(start)} · отправлено вакансий {sent} · очередь {queue}",
+             f"Открытые за 7 дней · точных {len(exact)} · похожих {len(near)}"]
+    if last:
+        lines.append("Последняя отправка по запросу · " + stamp(last))
+    if not exact:
+        reasons = Counter(d for _, diffs in near for d in diffs)
+        lines.append("Частые отличия · " + ", ".join(f"{escape(d)} ({n})" for d,n in reasons.most_common(2))
+                     if reasons else "Нет открытых вакансий по профессии за неделю")
+    return "\n".join(lines)
+
+
+def report(bot, con, chat):
+    rows = con.execute("SELECT * FROM subs ORDER BY active DESC,user_id").fetchall()
+    active = [s for s in rows if s["active"]]
+    paused = sum(s["paused_at"] is not None for s in active)
+    queue = con.execute("SELECT count(*) FROM sub_queue").fetchone()[0]
+    msg = (f"🔔 <b>Рассылка · активны {len(active)} из {len(rows)}</b>\n"
+           f"Из них на паузе {paused} · в очереди вакансий {queue}\n"
+           "Включая тестовые запросы. Время МСК. Показаны текущие совпадения.")
+    for sub in rows:
+        try:
+            block = describe(bot, con, sub)
+        except (ValueError, KeyError, TypeError):
+            block = f"<code>{sub['user_id']}</code> · не удалось разобрать запрос"
+        if len((msg + block).encode("utf-16-le")) > 7600:
+            bot.send(chat, msg)
+            msg = "🔔 <b>Рассылка · продолжение</b>"
+        msg += "\n\n" + block
+    bot.send(chat, msg)
+
+
+def check(bot, con, sub, now):
+    uid = sub["user_id"]
+    if (not sub["active"] or sub["paused_at"] is not None or sub["ping_at"] is not None
+            or not bot.podbor_allowed(uid) or bot.pending_blocked(con, uid)):
+        return
+    start = requested(con, sub)
+    ready = con.execute("SELECT max(ts) FROM events WHERE user_id=? AND type='sub_ready'",(uid,)).fetchone()[0]
+    last = con.execute("SELECT max(ts) FROM mail_delivery WHERE user_id=? AND kind='vac'",(uid,)).fetchone()[0]
+    # One notice per quiet spell, reset by activation, query change or delivery.
+    epoch = max(start, ready or 0, last or 0)
+    if not epoch or now-epoch < WEEK or DL.seen(con,"no_match",uid,epoch):
+        return
+    if con.execute("SELECT 1 FROM sub_queue WHERE user_id=?",(uid,)).fetchone():
+        return
+    q = json.loads(sub["query"])
+    exact, near = PB.match(con, q)
+    if exact or bot.member(con,uid,0) is not True:
+        return
+    text = ("🔔 <b>Продолжаю искать работу для тебя</b>\n\n" + title(bot,q) +
+            "\n\nСреди открытых вакансий за последние 7 дней точных совпадений пока нет.")
+    buttons = []
+    if near:
+        n = len(near)
+        noun = bot.plural(n,"похожая вакансия","похожие вакансии","похожих вакансий")
+        text += f"\n\nЕсть {n} {noun}. В подборке видно, чем отличаются условия."
+        buttons.append([("🔎 Похожие вакансии",f"sb:near:{epoch}")])
+    text += "\n\nКак только появится подходящая вакансия, пришлю её сюда."
+    buttons += [[("⚙️ Изменить условия",f"sb:filters:{epoch}")], [("✅ Оставить как есть",f"sb:unchanged:{epoch}")],
+                [("🔕 Выключить рассылку",f"sb:stop:{epoch}")]]
+    ids = DL.claim(con,"no_match",uid,[epoch])
+    if not ids:
+        return
+    try:
+        bot.send(uid,text,bot.kb(buttons))
+    except bot.TgUncertain:
+        DL.record_uncertain(con,"no_match",uid,ids)
+    except bot.TgError as exc:
+        DL.release(con,"no_match",uid,ids)
+        if DL.terminal(exc):
+            con.execute("UPDATE subs SET active=0 WHERE user_id=?",(uid,))
+            con.commit()
+        log.warning("search notice %s: %s",uid,exc)
+    else:
+        DL.finish(con,"no_match",uid,ids,"sent")
+        con.commit()
+
+
+_next_check = 0
+
+
+def tick(bot, con, hour):
+    global _next_check
+    now = int(time.time())
+    if not bot.QUIET_TO <= hour < bot.QUIET_FROM or now < _next_check:
+        return
+    _next_check = now + 3600
+    rows = con.execute("""SELECT s.* FROM subs s JOIN users u ON u.id=s.user_id
+        WHERE s.active=1 AND s.paused_at IS NULL AND s.created<=? AND u.last_seen>=?""",
+        (now-WEEK,now-bot.INACTIVE_DAYS*86400)).fetchall()
+    for sub in rows:
+        try:
+            check(bot,con,sub,now)
+        except Exception:
+            log.exception("search notice for %s",sub["user_id"])

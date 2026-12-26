@@ -31,6 +31,7 @@ import texts as T
 import ymconv as YM
 import membership as MB
 import retention as RT
+import mail_audit as MA
 import delivery as DL
 
 log = logging.getLogger("ddbot")
@@ -951,7 +952,7 @@ def on_callback(con, cq):
                 PB.set_field(con, int(n), asked=2)
                 edit(chat_id, mid, f"Пост №{n}: пропущен, в подборку по месту не попадёт.")
             else:
-                PB.set_field(con, int(n), manual=True, city=PB.MOSCOW)
+                correct_vacancy(con, int(n), city=PB.MOSCOW)
                 edit(chat_id, mid, vac_card(con, int(n)))
     elif data in ("restart", "salary:start"):
         edit(chat_id, mid, salary_welcome(), professions_kb(uid, con, back=True))
@@ -1210,18 +1211,14 @@ def on_admin(con, msg, text):
     elif cmd == "/testrass":
         on_testrass(con, msg)
     elif cmd == "/rass":
-        rows = con.execute("SELECT user_id, query, active FROM subs").fetchall()
-        q = con.execute("SELECT COUNT(*) c FROM sub_queue").fetchone()["c"]
-        lines = [f"🔔 Подписок: {sum(r['active'] for r in rows)} активных из {len(rows)}; в очереди: {q}"]
-        lines += [f"• {r['user_id']}: {html.escape(query_title(json.loads(r['query'])))}"
-                  f"{'' if r['active'] else ' (выкл.)'}" for r in rows[:20]]
-        send(chat, "\n".join(lines))
+        if chat == msg.get("from", {}).get("id"):
+            MA.report(sys.modules[__name__], con, chat)
     elif cmd == "/vac" and args and args[0].isdigit():
         send(chat, vac_card(con, int(args[0])))
     elif cmd == "/mesto" and len(args) >= 2 and args[0].isdigit():
         if args[1:]==["авто"]:
             n=int(args[0])
-            ok=PB.restore_station_list(con,n)
+            ok=correct_vacancy(con,n,restore=True)
             send(chat, vac_card(con,n) if ok else "Не удалось однозначно определить список станций. Место оставил без изменений.")
             return
         raw=" ".join(args[1:])
@@ -1229,13 +1226,13 @@ def on_admin(con, msg, text):
             cities=list(dict.fromkeys(PB.canon_city(part.strip()) for part in raw.split(",")))
             if None in cities or len(cities)<2:
                 return send(chat,"Укажи разные города через запятую, например Москва, Красногорск.")
-            PB.set_field(con,int(args[0]),manual=True,city=cities[0],cities=cities)
+            correct_vacancy(con,int(args[0]),city=cities[0],cities=cities)
             return send(chat,vac_card(con,int(args[0])))
         city = PB.canon_city(raw)
         if not city:
             send(chat, "Не знаю такой город. Пиши как на сайте: Химки, Красногорск, Москва.")
             return
-        PB.set_field(con, int(args[0]), manual=True, city=city)
+        correct_vacancy(con, int(args[0]), city=city)
         send(chat, vac_card(con, int(args[0])))
     elif cmd == "/stavka" and len(args) >= 2 and args[0].isdigit():
         nums = [int(x) for x in re.findall(r"\d+", args[1])]
@@ -1243,8 +1240,7 @@ def on_admin(con, msg, text):
         if not nums:
             send(chat, "Формат: /stavka 65 4000-6000 смена")
             return
-        PB.set_field(con, int(args[0]), sal_min=nums[0], sal_max=nums[1] if len(nums) > 1 else None, unit=unit,
-                     manual=True)
+        correct_vacancy(con, int(args[0]), sal_min=nums[0], sal_max=nums[1] if len(nums) > 1 else None, unit=unit)
         send(chat, vac_card(con, int(args[0])))
     elif cmd == "/reparse":
         days = int(args[0]) if args and args[0].isdigit() else 14
@@ -1634,6 +1630,27 @@ def sub_kb():
 
 def sub_callback(con, uid, chat_id, mid, data):
     st = pb_get(con, uid)
+    if data.startswith(("sb:near:", "sb:filters:", "sb:unchanged:", "sb:stop:")):
+        _, action, token = data.split(":",2)
+        sub = con.execute("SELECT * FROM subs WHERE user_id=?", (uid,)).fetchone()
+        if chat_id != uid or not token.isdigit():
+            return
+        if not sub or not sub["active"]:
+            return edit(chat_id,mid,"🔕 Рассылка уже выключена.",kb([[PODBOR_BTN]]))
+        if (MA.requested(con,sub) > int(token) or sub["paused_at"] is not None
+                or not DL.seen(con,"no_match",uid,int(token))):
+            return edit(chat_id,mid,"Условия или статус рассылки изменились.",sub_kb())
+        if action == "unchanged":
+            return edit(chat_id,mid,"✅ Условия рассылки остались прежними.",sub_kb())
+        if action == "filters":
+            query = json.loads(sub["query"])
+            pb_set(con,uid,dict(query,done=True))
+            return send(chat_id,"⚙️ <b>Что изменить?</b>\n" + MA.title(sys.modules[__name__],query)
+                        + "\n\nЧтобы сохранить изменения, включи рассылку под новой подборкой.",
+                        kb([[("📍 Место","pb:c:w"),("💰 Ставка","pb:c:s")],
+                            [("🕒 График","pb:c:g"),("🧑‍🍳 Опыт","pb:c:e")],
+                            [("🆕 Новый поиск","pb:new")]]))
+        data = "sb:off" if action == "stop" else "sb:edit"
     if data == "sb:on":
         if not (st.get("done") and not st.get("step") and st.get("prof") in T.PROFESSIONS and st["prof"] != "courier"):
             event(con, uid, "mail_stale")
@@ -1699,15 +1716,36 @@ def sub_callback(con, uid, chat_id, mid, data):
         edit(chat_id, mid, "👍 Оставил рассылку. Пришлю, как появятся новые вакансии.", sub_kb())
 
 
+def correct_vacancy(con, message_id, restore=False, **fields):
+    before = con.execute("SELECT v.*,p.text FROM vac v JOIN posts p USING(message_id) "
+                         "WHERE v.message_id=? AND p.closed=0", (message_id,)).fetchone()
+    if restore:
+        if not PB.restore_station_list(con, message_id):
+            return False
+    else:
+        PB.set_field(con, message_id, manual=True, **fields)
+    if before and (before["date"] or 0) >= int(time.time()) - MA.WEEK:
+        try:
+            _route_vacancy(con, message_id, before)
+        except Exception:
+            log.exception("rechecking corrected vacancy %s", message_id)
+    return True
+
+
 def notify_subscribers(con, message_id):
+    _route_vacancy(con, message_id, None)
+
+
+def _route_vacancy(con, message_id, before):
     r = con.execute("SELECT v.*, p.text FROM vac v JOIN posts p ON p.message_id=v.message_id "
                     "WHERE v.message_id=? AND p.closed=0", (message_id,)).fetchone()
     if not r or (r["kind"] or "vacancy") != "vacancy":
         return
-    try:
-        GR.enqueue(sys.modules[__name__],con,r)
-    except Exception:
-        log.exception("Graduate queue failed")
+    if before is None:
+        try:
+            GR.enqueue(sys.modules[__name__],con,r)
+        except Exception:
+            log.exception("Graduate queue failed")
     targets=[]
     for sub in con.execute("SELECT * FROM subs WHERE active=1").fetchall():
         uid=sub["user_id"]
@@ -1715,6 +1753,12 @@ def notify_subscribers(con, message_id):
             continue
         try:
             q=json.loads(sub["query"])
+            if before is not None:
+                if r["date"] < MA.requested(con, sub):
+                    continue
+                old = PB.for_query(before,q)
+                if not PB.offer_expired(old) and not PB.compare(old,q):
+                    continue
             offer=PB.for_query(r,q)
             if PB.offer_expired(offer) or PB.compare(offer,q):
                 continue
@@ -1727,6 +1771,8 @@ def notify_subscribers(con, message_id):
     con.commit()
     for sub,offer in targets:
         try:
+            if before is not None and sub["paused_at"] is not None:
+                continue  # queued, will be rechecked on resume
             deliver(con,sub,offer)
         except Exception:
             log.exception("vacancy delivery %s to %s; queued",message_id,sub["user_id"])
@@ -1925,6 +1971,7 @@ def subs_tick(con):
     slot = time.strftime("%Y-%m-%d ", now) + str(now.tm_hour)
     if now.tm_hour in DIGEST_HOURS:
         DL.run_slot(con,"vac",slot,"digest_slot","sub_queue","subs",send_digest)
+    MA.tick(sys.modules[__name__], con, now.tm_hour)
     if now.tm_hour == 12:
         old = int(time.time()) - INACTIVE_DAYS * 86400
         for r in con.execute("SELECT s.user_id, s.ping_at FROM subs s JOIN users u ON u.id=s.user_id "

@@ -177,3 +177,24 @@ class VacancyGeo(unittest.TestCase):
         b.analyze_post(self.db,475,use_gpt=False)
         self.q["exp"]="1to3"
         self.assertEqual(self.recipients(),[2,3,5])
+
+    def test_ochakovo_shift(self):
+        body = "#хостес\n🛎 Хостес — 4 500 ₽ за смену + 10% + чай\n📍 Очаковское шоссе 5к3\n⭐ Подмена · 1 января · питание 2 раза"
+        b.save_post(self.db,dict(message_id=821,date=int(time.time())-10,text=body))
+        self.assertEqual(b.analyze_post(self.db,821,notify=True)["city"],"Москва")
+        self.ask.assert_not_called()
+        for i,addr in enumerate(("Очаковское ш., 5 к. 3","Очаковское шоссе, д. 5, корпус 3","«Кафе» · Очаковское шоссе 5к3")):
+            self.assertEqual(self.add(830+i,addr),"Москва")
+        self.assertEqual(self.add(840,"Химки, Очаковское шоссе 5к3"),"Химки")
+        self.assertIsNone(self.add(841,"«Очаковское шоссе»"))
+
+    def test_exact_block_and_road(self):
+        data = dict(street="Тестовое",street_type="ш",house="5",block="3",block_type="к",
+                    region_iso_code="RU-MOW",fias_level="8",fias_actuality_state="0")
+        with patch.object(geo,"TOKEN","mock"), patch.object(geo,"suggestions") as api:
+            api.return_value=[dict(data=data)]
+            for address in ("Тестовое шоссе 5к3","Тестовое ш., д. 5, корп. 3","шоссе Тестовое 5 корпус 3"):
+                self.assertEqual(geo.lookup(address,{}),"Москва")
+            for changes in (dict(block="2"),dict(block_type="стр"),dict(house="6"),dict(street_type="ул")):
+                api.return_value=[dict(data=dict(data,**changes))]
+                self.assertIsNone(geo.lookup("Тестовое шоссе 5к3",{}))

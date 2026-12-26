@@ -8,6 +8,7 @@ TOKEN = os.getenv("VACANCY_DADATA_TOKEN", "").strip()
 # Only distinctive names. A common street, unnamed mall or suburb is not a city.
 LANDMARKS = {
     "Москва": (
+        r"очаковское (?:шоссе|ш\.?)",
         r"патриаршие пруды|москва[ -]сити|ходынский бульвар|новый арбат|кузнецкий мост",
         r"(?:тц|трц|трк) (?:авиапарк|метрополис|европейский|афимолл сити|цветной)",
         r"(?:район|р-н) (?:хамовники|замоскворечье|пресненский|басманный|марьино|митино)",
@@ -39,6 +40,7 @@ def landmark(line):
     if s.startswith("«"):  # A venue name on its own is not an address.
         return None
     s = re.sub('[«»"]', '', s)
+    s = re.sub(r",?\s+д(?:ом)?\.?\s*(?=\d)", " ", s)
     hits = {city for city, patterns in LANDMARKS.items() for pattern in patterns
             if re.search(r"(?:^|[,;] *)" + "(?:" + pattern + r")(?=$|[,; ]\s*\d|[,;])", s)}
     return next(iter(hits)) if len(hits)==1 else None
@@ -73,21 +75,49 @@ def suggestions(query):
         conn.close()
 
 
+TYPES = {"ул": "ул", "улица": "ул", "ш": "ш", "шоссе": "ш",
+         "проспект": "пр-кт", "пр-т": "пр-кт", "пр-кт": "пр-кт",
+         "бульвар": "б-р", "б-р": "б-р", "набережная": "наб", "наб": "наб",
+         "проезд": "проезд", "переулок": "пер", "пер": "пер"}
+KIND = "(?:" + "|".join(TYPES) + r")\.?"
+HOUSE = re.compile(r"[, ]+\s*(?:д(?:ом)?\.?\s*)?(\d{1,4}[а-я]?(?:/\d+)?)"
+                   r"(?:[ ,]*(?:корпус|корп|к)\.?\s*(\d+[а-я]?))?$")
+
+
+def house_parts(s):
+    house = HOUSE.search(s)
+    if not house:
+        return
+    road = s[:house.start()].strip()
+    match = re.fullmatch(r"("+KIND+r")\s+([а-я][а-я -]{1,55})", road)
+    if match:
+        kind, name = match.groups()
+    else:
+        match = re.fullmatch(r"([а-я][а-я -]{1,55}?)\s+("+KIND+r")", road)
+        if not match:
+            return
+        name, kind = match.groups()
+    if name not in COMMON:
+        return name, TYPES[kind.rstrip(".")], house[1], house[2]
+
+
 def lookup(line, cities):
     if not TOKEN:
         return None
     s = address(line)
-    match = STREET.fullmatch(s)
-    if not match or match[1] in COMMON or not re.search(r"\bул(?:ица)?(?:\.|\s)",s):
+    parts = house_parts(s)
+    if not parts:
         return None
     try:
         results = suggestions(s)
         if not results or len(results)>=20:
             return None
+        name, kind, house, block = parts
+        exact = False
         found = set()
         for result in results:
             d = result["data"]
-            if clean(d.get("street") or "") != match[1] or d.get("street_type")!="ул":
+            if clean(d.get("street") or "") != name or d.get("street_type") != kind:
                 continue
             region = d.get("region_iso_code")
             if region=="RU-MOW":
@@ -99,12 +129,12 @@ def lookup(line, cities):
             if not city:
                 return None
             found.add(city)
-        if len(found)!=1:
-            return None
-        if any(clean(r["data"].get("street") or "")==match[1] and r["data"].get("street_type")=="ул"
-               and clean(r["data"].get("house") or "")==match[2]
-               and not r["data"].get("block") and r["data"].get("fias_level")=="8"
-               and r["data"].get("fias_actuality_state")=="0" for r in results):
+            same_block = (not d.get("block") if not block else
+                          d.get("block") == block and d.get("block_type") in ("к", "корп", "корпус"))
+            if (clean(d.get("house") or "") == house and same_block
+                    and d.get("fias_level") == "8" and d.get("fias_actuality_state") == "0"):
+                exact = True
+        if exact and len(found) == 1:
             return found.pop()
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
         return None

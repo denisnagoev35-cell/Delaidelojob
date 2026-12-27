@@ -432,6 +432,19 @@ def post_url(c,mid):
     return None
 
 
+def card_place(title,place):
+    """Drop a repeated venue, never a partial match or a branch address."""
+    def words(value):
+        return re.findall(r"\w+",value.casefold().replace("ё","е"))
+    heading=words(title)
+    if not heading:
+        return place
+    parts=place.split(" · ")
+    if len(parts)>1 and words(parts[0])==heading:
+        return " · ".join(parts[1:])
+    return place
+
+
 def jobs(b,c,s,after=0,buttons=None):
     exact,near=b.PB.match(c,s)
     rows=[(r,d) for r,d in exact if r["date"]>after]
@@ -447,10 +460,12 @@ def jobs(b,c,s,after=0,buttons=None):
         url=post_url(c,r["message_id"])
         href=html.escape(url or b.post_link(r["message_id"]),quote=True)
         suffix="" if url else " · Telegram"
+        place=card_place(title,b.PB.place_str(r))
+        details=" · ".join(filter(None,[place[:140],b.PB.salary_str(r)[:100]]))
         lines.append(f'<a href="{href}">{html.escape(title[:120])}{suffix}</a>\n'
-                     +html.escape(b.PB.place_str(r)[:140]+" · "+b.PB.salary_str(r)[:100]))
+                     +html.escape(details))
         if diff:
-            lines.append(html.escape("; ".join(diff)[:140]))
+            lines[-1]+="\n<i>"+html.escape("; ".join(diff)[:140])+"</i>"
     return "\n\n".join(lines)
 
 

@@ -1183,6 +1183,11 @@ def describe(r, prof_names):
 EXPERIENCE_UNKNOWN = "требования к опыту нужно уточнить"
 
 
+OTHER_MOSCOW = "Другой регион — Москва"
+WRONG_AREA = {"не Москва", OTHER_MOSCOW, "другое место"}
+LOCATION_DIFFS = WRONG_AREA | {"место не указано", "город нужно уточнить"}
+
+
 def compare(r, q):
     """Чем вакансия r не совпадает с запросом q (пустой список — подходит точно)."""
     diffs = []
@@ -1195,7 +1200,7 @@ def compare(r, q):
     elif place == "msk" and MOSCOW not in cities:
         diffs.append("не Москва")
     elif place == "mo" and not any(c != MOSCOW for c in cities):
-        diffs.append("не Подмосковье")
+        diffs.append(OTHER_MOSCOW)
     elif place not in ("any", "msk", "mo") and place not in cities:
         diffs.append("город нужно уточнить" if SP.SUBURB_UNKNOWN in cities else "другое место")
     want = q.get("salary") or 0
@@ -1335,7 +1340,7 @@ def for_query(r, q):
         choices.append(apply_confirmed(r,v))
     def rank(v):
         d=compare(v,q)
-        return (offer_expired(v),bool(d),any(x in ("не Москва","другое место","место не указано","город нужно уточнить") for x in d),
+        return (offer_expired(v),bool(d),any(x in LOCATION_DIFFS for x in d),
                 len(d),-int(v.get("shift_eq") or 0))
     return min(choices,key=rank)
 
@@ -1433,8 +1438,8 @@ def match(con, q, days=7):
     if q.get("exp") == "none":
         exact.sort(key=lambda x: 0 if x[0]["noexp"] == 1 else 1)
     # среди «близких» первыми — те, что в нужном месте
-    near.sort(key=lambda x: (any(d in ("не Москва", "другое место", "место не указано","город нужно уточнить") for d in x[1]),
-                             sum(d in ("не Москва", "другое место", "нужен опыт", "ставка ниже")
+    near.sort(key=lambda x: (any(d in LOCATION_DIFFS for d in x[1]),
+                             sum(d in WRONG_AREA or d in ("нужен опыт", "ставка ниже")
                                  or (d.startswith("график ") and "уточнить" not in d) for d in x[1]),
                              len(x[1])))
     return exact, near

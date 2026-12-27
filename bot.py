@@ -1345,6 +1345,8 @@ ADMIN_HELP = (
     "📊 /weekly — проверка данных за две недели\n"
     "📈 /retention — удержание · /retention неделя · /retention месяц\n"
     "📊 /stats — статистика · /stats день · /stats неделя · /stats все\n"
+    "📊 /maxstats — статистика MAX · /maxstats день · /maxstats неделя\n"
+    "🔗 /maxlinks — ссылки MAX для рекламы и закрепа\n"
     "❓ /help — этот список"
 )
 
@@ -2519,6 +2521,54 @@ def handle(con, upd):
         send(msg["chat"]["id"], welcome(con, uid), home_kb(con, uid))
 
 
+def configure_commands(con):
+    public=[{"command":"menu","description":"Главное меню"}]
+    profile={"command":"anketa","description":"Создать или изменить анкету"}
+    if AN.MODE=="on":
+        public.append(profile)
+    try:
+        tg("setMyCommands",commands=public)
+    except TgError as exc:
+        log.warning("Telegram default commands: %s",exc)
+
+    # Per-chat commands override the default list, so include user actions too.
+    common=public.copy()
+    if AN.test_mode():
+        common.append(profile)
+    private=common+[
+        {"command":cmd,"description":label} for cmd,label in (
+            ("stats","Статистика Telegram"),
+            ("maxstats","Статистика MAX"),
+            ("retention","Удержание подписчиков"),
+            ("ochered","Запланированные публикации"),
+            ("post","Подготовить вакансию"),
+            ("anketas","Последние анкеты соискателей"),
+            ("digest","Предпросмотр дайджеста"),
+            ("maxlinks","Ссылки MAX для рекламы и закрепа"),
+            ("help","Справка для администратора"),
+        )
+    ]
+    key="tg:command_chats"
+    row=con.execute("SELECT value FROM state WHERE key=?",(key,)).fetchone()
+    previous=set(json.loads(row[0])) if row else set()
+    admins={uid for uid in ADMIN_IDS if uid>0}
+    testers={uid for uid in TESTER_IDS if uid>0} if AN.test_mode() else set()
+    active=admins|testers
+    tracked=previous|active
+    for uid in sorted(previous|active):
+        scope={"type":"chat","chat_id":uid}
+        try:
+            if uid in active:
+                tg("setMyCommands",scope=scope,commands=private if uid in admins else common)
+            else:
+                tg("deleteMyCommands",scope=scope)
+                tracked.discard(uid)
+        except TgError as exc:
+            log.warning("Telegram private commands: %s",exc)
+    with con:
+        con.execute("INSERT OR REPLACE INTO state(key,value) VALUES(?,?)",(key,json.dumps(sorted(tracked))))
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if not TOKEN:
@@ -2538,13 +2588,7 @@ def main():
     PB.backfill_locations(con)
     RC.bootstrap(con)
     MX.start(sys.modules[__name__],con)
-    try:   # меню команд у кнопки «/» в Telegram
-        cmds = [{"command": "menu", "description": "Показать меню внизу"}, {"command": "start", "description": "Главное меню"}]
-        if AN.enabled():
-            cmds.append({"command": "anketa", "description": "Моя анкета: заполнить, изменить, удалить"})
-        tg("setMyCommands", commands=cmds)
-    except TgError as e:
-        log.warning("setMyCommands: %s", e)
+    configure_commands(con)
     log.info("started as @%s, анкеты: %s, работодатели: %s, дайджест: %s", me.get("username"), AN.MODE or "выкл",
              AN.EMP_MODE or "выкл", DG.MODE)
     row = con.execute("SELECT value FROM state WHERE key='offset'").fetchone()

@@ -215,11 +215,13 @@ GPT_SYSTEM = (
     "средний доход, график и часы, когда выплаты, требования, обязанности, условия, скидки, обучение.\n"
     "Для женщины пиши «посудомойщица», не «посудомойка». Сохраняй строгость требований, все адреса и станции целиком. "
     "В списке мессенджеров Макс — MAX, не имя. Не склоняй название приложения. "
-    "Не копируй оплату в детали. Различай ставку, итог с чаевыми и премию каждой должности. "
+    "В pay укажи ставку и гарантированный минимум, не складывай их. В details отдельно сохрани "
+    "ожидаемый доход с оговорками, оплату стажировки, премии и включены ли чаевые. Привязывай суммы к должности. "
+    "Сохрани точные даты без заполнения промежутков, время сбора до смены, опыт и условия оформления медкнижки. "
     "Сохраняй частоту выплат, число приёмов пищи и отрицания. Не добавляй обязанностей от себя. "
     "Ответь ТОЛЬКО JSON:\n"
     '{"venue": название заведения как в тексте или null,\n'
-    ' "place": "м. Станция, улица, дом" или город — коротко, или null,\n'
+    ' "place": "город, м. Станция, улица, дом" — только указанные части адреса, или null,\n'
     ' "positions": [ — каждая должность ОТДЕЛЬНЫМ объектом, даже если их в посте несколько\n'
     '   {"title": "Кальянный мастер" — должность с большой буквы, без «требуется»,\n'
     '    "pay": "2 000 ₽ за смену + 10% + чай" — коротко, только деньги, или null,\n'
@@ -323,6 +325,15 @@ def _words(x):
 
 def _dup(a, b):
     """Пункт почти повторяет другой (график и «График плавающий…»)."""
+    # Shared words alone cannot establish equivalence for material terms.
+    if re.fullmatch(r"опыт работы", a, re.I) and re.fullmatch(r"опыт работы обязателен", b, re.I):
+        return True
+    if re.search(r"₽|%|опыт|такси|книжк|стажиров|компенсац|гарант|обязател|только|если |после |\bруб|\d+:\d+|\d+\.\d+", a, re.I):
+        def terms(value):
+            return re.sub(r"\s+", " ", value.casefold().strip(" •.,;"))
+        return terms(a) == terms(b)
+    if re.findall(r"\d+", a) and re.findall(r"\d+", a) != re.findall(r"\d+", b):
+        return False
     wa, wb = _words(a), _words(b)
     return bool(wa and wb) and len(wa & wb) / min(len(wa), len(wb)) >= 0.6
 
@@ -769,6 +780,10 @@ def render(g, tags, conts, cut=0):
         extra = len(pay) - len(p0)   # «за смену» не должна выталкивать «+ чаевые» из заголовка
         pay, p["_pay_rest"] = split_pay("" if EMPTY_RE.search(pay) else pay, extra)
         lines.append(f"<b>{emo} {e(title)}{' — ' + e(pay) if pay else ''}</b>")
+    if g.get("_usual"):
+        lines.append("💰 " + e(g["_usual"]))
+    if g.get("_minimum"):
+        lines.append("🛡 Гарантированный минимум — " + e(g["_minimum"]))
     venue = "" if generic_venue(venue) else venue
     venue = re.sub(r"[\'\"„“”]([^\'\"„“”]+)[\'\"„“”]", r"«\1»", venue)   # 'MASKOFF' → «MASKOFF»
     if venue and "«" not in venue:
@@ -844,7 +859,7 @@ def render(g, tags, conts, cut=0):
             blocks[-1].append(["👤"] + req)
     shown = [b for blk in blocks for b in blk if isinstance(b, str)] + \
             [x for blk in blocks for b in blk if isinstance(b, list) for x in b[1:]]
-    perks = [x for x in _list(g.get("perks"), 6, 70)
+    perks = [x for x in _list(g.get("perks"), 6, 120)
              if not _same(x, hl) and not any(_dup(x, html.unescape(re.sub(r"<[^>]+>", "", y))) for y in shown)]
     if g.get("_training"):
         perks.append(g["_training"])
@@ -890,11 +905,16 @@ def render(g, tags, conts, cut=0):
     body = "\n\n".join("\n".join(x for x in b if x) for b in blocks if any(b))
     for label, icon in (("Уборка и посуда вместе", "🧽"), ("Постоянная работа", "📌")):
         body = re.sub(r"(?m)^• " + label + "$", icon + " " + label, body)
-    if g.get("_conditions"):
-        body += ("\n\n" if body else "") + "\n".join(e(x) for x in g["_conditions"])
+    notes = g.get("_conditions") or []
+    other = [e(x) for x in notes if not x.startswith("✅ ")]
+    if other:
+        body += ("\n\n" if body else "") + "\n".join(other)
+    perks = [x[2:].strip() for x in notes if x.startswith("✅ ")] + perks
+    perks = list(dict.fromkeys(_cap(x) for x in perks))
     if perks:
         pk = "; ".join(x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:] for x in perks)
-        body += ("\n\n" if body else "") + "✅ " + e(pk[:1].upper() + pk[1:])
+        pk = re.sub(r"\.; ", "; ", pk)
+        body += ("\n\n" if body else "") + "✅ " + e(_cap(pk))
     if body:
         lines += ["", f"<blockquote expandable>{body}</blockquote>"]
     note = cut_note(clean_note(_s(g.get("contact_note"), 400)))
@@ -1705,6 +1725,10 @@ def checks(d, con=None):
         out.append("⚠️ В заголовке есть числа, которых нет в исходнике: " + ", ".join(f"{n:,}".replace(",", " ")
                                                                                  for n in bad) + " — проверь ставку.")
     if d.get("by") == "gpt":
+        import vacancy_review
+        omissions = vacancy_review.omissions(d.get("src") or "", d.get("text") or "")
+        if omissions:
+            out.append("⚠️ Сверь с исходником. В посте не нашёл " + html.escape(", ".join(omissions)))
         cut = cut_words(html.unescape(re.sub(r"<[^>]+>", " ", d.get("text", ""))), d.get("src", ""))
         if cut:
             out.append("⚠️ Похоже, обрезано слово: " + ", ".join(f"«{a}» (в исходнике «{b}»)" for a, b in
@@ -2192,6 +2216,8 @@ def shift_dates(src):
         a = ms[0]
         days = [a.group(1)] + re.findall(r"\d{1,2}", a.group(2))
         mon = a.group(3).lower()
+        if re.search(r",|и", a.group(2)) and any(int(y)!=int(x)+1 for x,y in zip(days,days[1:])):
+            return ", ".join(days) + " " + mon
         first = f"{days[0]}–{days[-1]} {mon}" if days[-1] != days[0] else f"{days[0]} {mon}"
         b = next((x for x in ms[1:] if x.group(3).lower()[:4] != mon[:4]), None)
         if b and len(days) == 1:
@@ -2205,6 +2231,9 @@ def shift_dates(src):
     (d1, m1), (d2, m2) = ds[0], ds[-1]
     if (d1, m1) == (d2, m2):
         return f"{d1}.{m1}"
+    if not re.search(r"\d{1,2}\.\d{2}\s*(?:[-–—]|по)\s*\d{1,2}\.\d{2}", src) and any(
+            x[1]!=y[1] or int(y[0])!=int(x[0])+1 for x,y in zip(ds,ds[1:])):
+        return ", ".join(f"{d}.{m}" for d,m in ds)
     return f"{d1}–{d2}.{m1}" if m1 == m2 else f"{d1}.{m1}–{d2}.{m2}"
 
 
@@ -2554,7 +2583,10 @@ def assemble(d, g):
             g["positions"][0]["title"] = "Бармен-официант"
         _review_fields(g, base)
         import vacancy_terms
-        vacancy_terms.apply(g, list(_benefit_lines(base)))
+        import vacancy_review
+        lines = list(_benefit_lines(base))
+        vacancy_terms.apply(g, lines)
+        vacancy_review.recover(g, lines)
         g = add_metro(g, base)
         d["no_place"] = not _s(g.get("place"))
     d.pop("local_summary", None)

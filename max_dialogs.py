@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.error
 from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import max_delivery as api
@@ -43,7 +44,7 @@ def call(path, body=None):
     return api.request(api.API+path, None if body is None else json.dumps(body).encode())
 
 
-def send(uid, text, buttons=()):
+def message_body(text, buttons):
     rows = []
     for label, action in buttons:
         btn = {"type":"link","url":action} if action.startswith("https://") else {"type":"callback","payload":action}
@@ -51,7 +52,47 @@ def send(uid, text, buttons=()):
     data = {"text":text, "format":"html"}
     if rows:
         data["attachments"] = [{"type":"inline_keyboard","payload":{"buttons":rows}}]
-    call("/messages?user_id="+str(uid)+"&disable_link_preview=true", data)
+    return data
+
+
+def send(uid, text, buttons=()):
+    return call("/messages?user_id="+str(uid)+"&disable_link_preview=true",
+                message_body(text,buttons))
+
+
+def menu_screen(c,uid,text,buttons):
+    # Only IDs returned by our own menu sends are eligible for edits.
+    key="menu:"+str(uid)
+    saved=json.loads(get(c,key,"{}"))
+    mid=saved.get("mid")
+    if mid and now()-saved["created"] < 7*86400-60:
+        payload=message_body(text,buttons)
+        payload["notify"]=False
+        payload.setdefault("attachments",[])
+        path=api.API+"/messages?message_id="+quote(mid,safe="")
+        for attempt in range(2):
+            delay=saved.get("edited",0)+0.55-time.time()
+            if delay>0:
+                time.sleep(min(delay,0.55))
+            try:
+                result=api.request(path,json.dumps(payload).encode(),method="PUT")
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code==429 and not attempt:
+                    time.sleep(1)
+                    continue
+                if exc.code not in (403,404,410):
+                    raise
+                break
+            if result.get("success") is False:
+                raise RuntimeError("MAX menu edit rejected")
+            saved["edited"]=time.time()
+            put(c,key,json.dumps(saved))
+            return
+    response=send(uid,text,buttons)
+    mid=response.get("message",{}).get("body",{}).get("mid")
+    if isinstance(mid,str) and mid:
+        put(c,key,json.dumps({"mid":mid,"created":now()}))
 
 
 def notify(uid, text):
@@ -160,10 +201,12 @@ def dialog(b,c,u,action="",text="",source="direct"):
         opts = list(options)
         if menu:
             opts.append(HOME)
+        c.commit()
+        menu_screen(c,u,title,[(label,a if a.startswith("https://") or a=="home" else nonce+":"+a) for label,a in opts])
         s.update(step=step, nonce=nonce, allowed=[a for _,a in opts if not a.startswith("https://")])
         c.execute("UPDATE mx_people SET dialog=?, last_seen=? WHERE uid=?", (json.dumps(s),ts,u))
         c.commit()
-        send(u,title,[(label,a if a.startswith("https://") or a=="home" else nonce+":"+a) for label,a in opts])
+
 
     def choose(title, field, choices):
         return screen(title, [(label,field+"="+key) for key,label in choices.items()])
@@ -177,7 +220,7 @@ def dialog(b,c,u,action="",text="",source="direct"):
     if action and action not in ("home","salary","form","jobs","employer","alerts"):
         nonce,_,key = action.partition(":")
         if nonce!=s.get("nonce") or key not in s.get("allowed",[]):
-            return send(u,"Эта кнопка устарела. Используй последнее сообщение.",[HOME])
+            return
         action = key
     if text=="/stop":
         c.execute("DELETE FROM mx_alerts WHERE uid=?",(u,))
@@ -498,10 +541,16 @@ def process(b,c,args):
     if kind=="message_callback" and not cid:
         return
     if cid:
+        row=c.execute("SELECT dialog FROM mx_people WHERE uid=?",(uid,)).fetchone()
+        current=json.loads(row[0]) if row else {}
+        nonce,_,key=action.partition(":")
+        stale=action!="home" and (nonce!=current.get("nonce") or key not in current.get("allowed",[]))
         try:
-            call("/answers?callback_id="+quote(cid,safe=""),{"notification":"✓"})
+            call("/answers?callback_id="+quote(cid,safe=""),{"notification":"Кнопка устарела. Открой /menu." if stale else "✓"})
         except Exception:
             log.warning("MAX callback expired")
+        if stale:
+            return
     elif kind=="bot_started" or text=="/start":
         action={"anketa":"form","kandidaty":"employer","jobs":"jobs"}.get(payload,"salary" if payload.startswith("salary") else "home")
     source=payload if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}",payload) else "direct"

@@ -13,11 +13,11 @@ _active = {}
 API = "https://platform-api2.max.ru"
 
 
-def request(url, data, mime="application/json", auth=True):
+def request(url, data, mime="application/json", auth=True, *, method=None):
     headers = {"Content-Type": mime}
     if auth:
         headers["Authorization"] = os.environ["MAX_BOT_TOKEN"]
-    req = urllib.request.Request(url, data=data, headers=headers)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=18) as res:
         return json.load(res)
 

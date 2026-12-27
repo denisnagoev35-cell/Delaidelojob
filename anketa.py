@@ -529,14 +529,16 @@ def contact_button(aid):
     return B.kb([[("📩 Связаться", f"https://t.me/{B.BOT_USERNAME}?start=c_{aid}")]])
 
 
-def post(target, d, aid, test):
+def post(target, d, aid, test, *, pilot_markup=None):
     """Анкета в чат — без звука, чтобы не будить участников."""
+    if pilot_markup is not None and (not test or target not in B.ADMIN_IDS or aid is not None):
+        raise ValueError("Private pilot only")
     text = public_text(d, test=test)
     if d.get("photo"):
         return B.tg("sendPhoto", chat_id=target, photo=d["photo"], caption=text, parse_mode="HTML",
-                    reply_markup=contact_button(aid), disable_notification=True)
+                    reply_markup=pilot_markup or contact_button(aid), disable_notification=True)
     return B.tg("sendMessage", chat_id=target, text=text, parse_mode="HTML", disable_web_page_preview=True,
-                reply_markup=contact_button(aid), disable_notification=True)
+                reply_markup=pilot_markup or contact_button(aid), disable_notification=True)
 
 
 def recover_publications(con):

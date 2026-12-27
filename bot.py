@@ -976,6 +976,9 @@ def on_callback(con, cq):
     actions = [item.get("callback_data", "")
                for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []) for item in row]
     from_full = any(a.startswith("pb:quick:full:") for a in actions)
+    if data.startswith("mxcheck:"):
+        import max_check
+        return max_check.contact(sys.modules[__name__],con,cq)
     if data == "ca" or data.startswith("ca:"):
         _answer(cq["id"])
         if mid and msg.get("chat", {}).get("type") == "private":

@@ -119,7 +119,7 @@ def summary(c, since=0):
 
 def admin(b,c,msg):
     cmd = (msg.get("text") or "").split("@")[0].strip()
-    if cmd not in ("/maxpilot","/maxoff","/maxstats","/maxon","/maxhook"):
+    if cmd not in ("/maxpilot","/maxoff","/maxstats","/maxon","/maxhook","/maxcheck"):
         return False
     uid = msg.get("from",{}).get("id")
     if uid not in b.ADMIN_IDS or msg.get("chat",{}).get("id") != uid:
@@ -127,9 +127,13 @@ def admin(b,c,msg):
     if not os.getenv("MAX_BOT_TOKEN"):
         b.send(uid,"Нет MAX_BOT_TOKEN.")
         return True
-    if cmd == "/maxstats":
+    if cmd == "/maxcheck":
+        import max_check
+        max_check.begin(b,c,uid)
+    elif cmd == "/maxstats":
         b.send(uid, "Режим MAX · "+get(c,"mode","off")+"\n"+"\n".join(summary(c)))
     elif cmd == "/maxoff":
+        put(c,"check","")
         put(c,"mode","off")
         c.execute("DELETE FROM mx_inbox")
         put(c,"pilot","")
@@ -173,6 +177,7 @@ def admin(b,c,msg):
             b.send(uid,"Не удалось проверить подключение MAX.")
             return True
         code = secrets.token_hex(12)
+        put(c,"check","")
         put(c,"pilot","")
         put(c,"verified","")
         put(c,"invite",code)
@@ -456,13 +461,18 @@ def candidates(b,rows):
     return "\n\n".join(lines)
 
 
-def alerts(b,c):
+def alerts(b,c,*,probe=None):
+    sent=set()
+    if probe and c.execute("PRAGMA database_list").fetchone()[2]:
+        raise ValueError("Probe requires memory database")
     ts=now()
     local=time.gmtime(ts+10800)
-    if not 10<=local.tm_hour<22:
+    if not probe and not 10<=local.tm_hour<22:
         return
     snap=None
     for uid,kind,raw,cursor in c.execute("SELECT * FROM mx_alerts WHERE cursor<=? ORDER BY cursor LIMIT 20",(ts-900,)).fetchall():
+        if probe and uid!=probe["uid"]:
+            continue
         if get(c,"mode")!="live" and str(uid)!=get(c,"pilot"):
             continue
         q=json.loads(raw)
@@ -482,10 +492,20 @@ def alerts(b,c):
         c.execute("UPDATE mx_alerts SET cursor=? WHERE uid=? AND kind=?",(ts,uid,kind))
         c.commit()
         if text:
+            if probe:
+                # The isolated database has no real channel or applicant IDs.
+                text=re.sub(r"<a [^>]+>Связаться</a>", "", text)
+                text=re.sub(r"<a [^>]+>(.*?) · Telegram</a>", r"\1", text)
+                text=text.replace("Анкеты · контакт через Telegram","Новая анкета")
+                buttons=[("Отправить тестовую анкету в Telegram","check:"+probe["token"])] if kind=="employer" else []
+                send(uid,"🧪 Тест · "+text.strip(),buttons)
+                sent.add(kind)
+                continue
             try:
                 send(uid,text,[HOME])
             except Exception:
                 log.warning("MAX alert failed: %s",kind)
+    return sent
 
 
 def unpack(update):
@@ -540,6 +560,9 @@ def process(b,c,args):
         payload="pilot"
     if kind=="message_callback" and not cid:
         return
+    if cid and mode=="pilot" and action.startswith("check:"):
+        import max_check
+        return max_check.preview(b,c,uid,action[6:],cid)
     if cid:
         row=c.execute("SELECT dialog FROM mx_people WHERE uid=?",(uid,)).fetchone()
         current=json.loads(row[0]) if row else {}
@@ -611,6 +634,9 @@ def worker(b):
             if mode=="off" or (mode=="live" and (not hook or get(c,"verified")!=hook_id())):
                 time.sleep(2)
                 continue
+            if mode=="pilot" and get(c,"check"):
+                import max_check
+                max_check.run(b,c)
             if not hook:
                 marker=get(c,"marker")
                 path="/updates?timeout=4&limit=50"+("&marker="+quote(marker,safe="") if marker else "")

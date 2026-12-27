@@ -438,7 +438,7 @@ def complete_pending(con, uid):
 def _complete_pending(con, uid):
     pending = con.execute("SELECT * FROM pending_full WHERE user_id=?", (uid,)).fetchone()
     failure = None
-    if pending:
+    if pending and pending["profession"] in T.PROFESSIONS:
         key=f"full_sending:{uid}"
         if con.execute("SELECT 1 FROM state WHERE key=?",(key,)).fetchone():
             # The previous process stopped during the send; the user may already
@@ -672,7 +672,7 @@ def search_button(source, prof, reg, exp):
 def final_kb(uid=None, con=None, prof=None, mid=None):
     user = get_user(con, uid) if con is not None else None
     known = (user and user["profession"] == prof and user["region"] in T.REGIONS
-             and user["exp"] in T.EXPERIENCE and prof in T.PROFESSIONS and prof != "courier")
+             and user["exp"] in T.EXPERIENCE and prof in T.PROFESSIONS)
     rows = []
     if uid is not None and podbor_allowed(uid):
         rows.append([search_button("full", prof, user["region"], user["exp"]) if known else PODBOR_BTN])
@@ -755,6 +755,8 @@ def on_start(con, msg):
         payload = site_entry[1]
     preset = None
     m = PRESET_RE.match(payload)
+    if m and m.group(2) == "courier":
+        payload = m.group(1)
     if m and m.group(2) in T.PROFESSIONS:
         payload, preset = m.group(1), (m.group(2), m.group(3))
     src, ym_cid = YM.parse(payload)
@@ -804,9 +806,6 @@ def on_start(con, msg):
         return
     if preset:   # профессия и опыт уже выбраны на сайте — один вопрос про район
         prof, exp = preset
-        if prof == "courier":
-            event(con, uid, "preset", f"{prof}:{exp}")
-            return salary_courier(con, uid, chat, None)
         p = T.PROFESSIONS[prof]
         set_user(con, uid, profession=prof, exp=exp)
         event(con, uid, "profession", prof)
@@ -1038,7 +1037,7 @@ def on_callback(con, cq):
     if data in ("p:courier", "f:courier") or data.startswith(("r:courier:", "e:courier:")):
         # Also handle region, experience and full-report buttons on older cards.
         _answer(cq["id"])
-        return salary_courier(con, uid, chat_id, mid)
+        return edit(chat_id, mid, salary_welcome(), professions_kb(uid, con, back=True, mid=mid))
     if data.startswith("f:") and data[2:] in T.PROFESSIONS:
         con.execute("DELETE FROM state WHERE key IN (?,?)", (f"rm_pending:{uid}",f"full_sending:{uid}"))
         con.commit()
@@ -1115,7 +1114,7 @@ def on_callback(con, cq):
         edit(chat_id, mid, welcome(con, uid), home_kb(con, uid))
     elif data.startswith("nav:"):
         parts = data.split(":")
-        if len(parts) < 3 or parts[2] not in T.PROFESSIONS or parts[2] == "courier":
+        if len(parts) < 3 or parts[2] not in T.PROFESSIONS:
             return
         prof = parts[2]
         if parts[1] == "full" and len(parts) == 3 and chat_id == uid:
@@ -1209,7 +1208,7 @@ def analyze_post(con, message_id, notify=False, use_gpt=True, force=False):
     r = PB.get_vac(con, message_id)
     if r:
         fields.update(city=r["city"], cities=PB.row_cities(r), unit=r["unit"])
-    if notify and fields.get("prof") and fields.get("prof") != "courier" and r and not r["asked"]:
+    if notify and fields.get("prof") in T.PROFESSIONS and r and not r["asked"]:
         missing = [n for f, n in (("city", "место"), ("unit", "ставку")) if not fields.get(f)]
         if missing:
             ask_admins(con, message_id, missing)
@@ -1576,7 +1575,7 @@ def pb_quick(con, uid, chat_id, mid, data):
     if chat_id != uid or len(parts) != 6:
         return
     source, prof, reg, exp = parts[2:]
-    if (source not in ("full","rate") or prof not in T.PROFESSIONS or prof == "courier"
+    if (source not in ("full","rate") or prof not in T.PROFESSIONS
             or reg not in T.REGIONS or exp not in T.EXPERIENCE):
         return
     pb_leave_city(con, uid)
@@ -1604,7 +1603,10 @@ def pb_open(con, uid, chat_id, mid=None):
 
 def pb_continue(con, uid, chat_id, mid):
     st = pb_get(con, uid)
-    if st.get("done") or st.get("prof") == "courier":
+    if st.get("prof") and st["prof"] not in T.PROFESSIONS:
+        pb_set(con, uid, {"step": "p"})
+        return pb_q_prof(chat_id, mid)
+    if st.get("done"):
         if st.get("prof") in T.PROFESSIONS and not st.get("step"):
             pb_show(con, uid, chat_id, mid, st)
             return
@@ -1649,37 +1651,15 @@ def sub_state(con, uid, st):
     return "pending" if r["paused_at"] is not None else "same"
 
 
-COURIER_TEXT = (
-    "🛵 <b>Курьер в Яндекс Еду</b>\n\n"
-    "Курьеров подключаем напрямую по партнёрской программе Яндекс Еды — это наше агентство «Делай Дело».\n\n"
-    "• работа в любом районе Москвы и МО\n"
-    "• пешком, на велосипеде или на авто\n"
-    "• график выбираешь сам — подходит и как подработка\n\n"
-    "Условия, доход и заявка — по кнопке 👇"
-)
-
-
-def salary_courier(con, uid, chat_id, mid):
-    set_user(con, uid, profession="courier")
-    event(con, uid, "profession", "courier")
-    RM.record_flow(con, uid, "other")
-    edit(chat_id, mid, COURIER_TEXT, kb([[("🛵 Стать курьером", T.COURIER_URL)],
-                                        [("🔁 Другая профессия", "restart"), ("🏠 В меню", "home:start")]]))
-
-
-def pb_courier(chat_id, mid):
-    edit(chat_id, mid, COURIER_TEXT, kb([[("🛵 Стать курьером", T.COURIER_URL.replace("campaign=courier", "campaign=courier_podbor"))],
-                                         [("🆕 Другая профессия", "pb:new"), ("🏠 В меню", "home:start")]]))
-
-
 def mail_offer(st):
     return ("🔔 <b>Не пропусти новые предложения</b>\n" + MA.title(sys.modules[__name__], st)
             + "\nВключи персональную рассылку, и я пришлю сюда новые вакансии по этим условиям.")
 
 
 def pb_show(con, uid, chat_id, mid, st, returning=False):
-    if st.get("prof") == "courier":
-        pb_courier(chat_id, mid)
+    if st.get("prof") not in T.PROFESSIONS:
+        pb_set(con, uid, {"step": "p"})
+        pb_q_prof(chat_id, mid)
         return
     text = pb_result(con, st)
     state = sub_state(con, uid, st)
@@ -1782,9 +1762,9 @@ def pb_callback(con, uid, chat_id, mid, data):
         event(con, uid, "pb_start")
         pb_set(con, uid, st)
         pb_q_prof(chat_id, mid)
-    elif step == "p" and val == "courier":
-        st = {"prof": "courier"}
-        pb_courier(chat_id, mid)
+    elif step == "p" and val not in T.PROFESSIONS:
+        st = {"step": "p"}
+        pb_q_prof(chat_id, mid)
     elif step == "p" and val in T.PROFESSIONS:
         if st.get("prof") != val:
             st.pop("origin", None)
@@ -1977,7 +1957,7 @@ def sub_callback(con, uid, chat_id, mid, data, *, menu=False):
             RM.record_action(con, uid, "sb:on")
             data = "sb:on"
     if data == "sb:on" or data.startswith("sb:replace:"):
-        if not (st.get("done") and not st.get("step") and st.get("prof") in T.PROFESSIONS and st["prof"] != "courier"):
+        if not (st.get("done") and not st.get("step") and st.get("prof") in T.PROFESSIONS):
             event(con, uid, "mail_stale")
             send(chat_id, "Открой актуальную подборку, чтобы включить рассылку.", kb([[PODBOR_BTN], nav_row()]))
             return

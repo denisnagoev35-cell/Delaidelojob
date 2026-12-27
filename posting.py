@@ -164,7 +164,6 @@ TITLE_WORDS = [
     ("cook", r"повар|шеф|сушист|пицц|кондитер|пекар|заготовщ|кухн|кухон|гриль|шаурм"),
     ("hostess", r"хост[еэ]с|администратор|\bадмин"),
     ("staff", r"посудомо|уборщ|клинер|клининг|мойщ|техничк|хозперсонал"),
-    ("courier", r"курьер|доставщик"),
 ]
 
 
@@ -247,7 +246,7 @@ GPT_SYSTEM = (
 )
 
 PROF_EMOJI = {"kalyan": "💨", "bar": "🍸", "barista": "☕", "waiter": "🍽", "cook": "👨‍🍳", "hostess": "🛎",
-              "staff": "🧹", "courier": "🛵"}
+              "staff": "🧹"}
 
 
 class RewriteError(Exception):
@@ -1156,7 +1155,6 @@ BUILTIN = [
     ("03_barmen.jpg", "Бармен", "bar", None),
     ("04_oficiant.jpg", "Официант", "waiter", None),
     ("05_povar.jpg", "Повар", "cook", None),
-    ("06_kurier.jpg", "Курьер", "courier", None),
     ("07_hostes.jpg", "Хостес", "hostess", None),
     ("08_administrator.jpg", "Администратор", None, r"администратор|\bадмин\b"),
     ("09_menedzher.jpg", "Менеджер", None, r"\bменеджер(?!у)|управляющ"),
@@ -1175,6 +1173,7 @@ def seed(con):
                    ("asset_sha256", "TEXT")):
         if c not in cols:
             con.execute(f"ALTER TABLE post_covers ADD COLUMN {c} {typ}")
+    con.execute("UPDATE post_covers SET hidden=1 WHERE path='06_kurier.jpg' AND hidden=0")
     for f, name, prof, kw in BUILTIN:
         path = os.path.join(COVER_DIR, f)
         if not os.path.exists(path):

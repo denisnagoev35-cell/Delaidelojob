@@ -125,7 +125,7 @@ def scenario(con, u):
         return "salary_join"
     if kind in ("podbor","mail") and B.podbor_allowed(u["id"]):
         st = B.pb_get(con, u["id"])
-        if st.get("prof") == "courier":
+        if st.get("prof") and st["prof"] not in B.T.PROFESSIONS:
             return None
         if st.get("done") and st.get("prof") in WHO:
             return "mail_offer"

@@ -84,7 +84,7 @@ def pick(con, days=DAYS, top=TOP):
         if date is None:
             continue
         choices = [v for v in PR.rates(row) if v["prof"] in B.T.PROFESSIONS
-                   and v["prof"] != "courier" and B.PB.row_cities(v)]
+                   and B.PB.row_cities(v)]
         if not choices:
             continue
         r = max(choices,key=lambda v:v["shift_eq"])

@@ -141,7 +141,7 @@ def label(prof,reg):
 
 
 def offer(con,uid,prof,reg):
-    if prof not in T.PROFESSIONS or reg not in REGIONS or prof=="courier":
+    if prof not in T.PROFESSIONS or reg not in REGIONS:
         return []
     sub = active(con,uid)
     if sub and (sub["profession"],sub["region"]) == (prof,reg):

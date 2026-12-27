@@ -14,22 +14,21 @@ class NavigationTests(unittest.TestCase):
             for data in actions:
                 b.on_callback(self.db,{"id":"q","from":{"id":1},"data":data,
                                        "message":{"chat":{"id":1},"message_id":51}})
-                self.assertEqual(edit.call_args.args[:3],(1,51,b.COURIER_TEXT))
-                rows = edit.call_args.args[3]["inline_keyboard"]
-                self.assertEqual(rows[0][0]["url"],b.T.COURIER_URL)
-                self.assertEqual([x["callback_data"] for x in rows[1]],["restart","home:start"])
+                self.assertEqual(edit.call_args.args[:3],(1,51,b.salary_welcome()))
+                self.assertNotIn("courier",str(edit.call_args))
+                self.assertIn("p:bar",str(edit.call_args))
             self.assertEqual(edit.call_count,len(actions))
             send.assert_not_called()
             member.assert_not_called()
             b.pb_callback(self.db,1,1,51,"pb:p:courier")
-            self.assertIn("utm_campaign=courier_podbor",str(edit.call_args))
-            self.assertIn("pb:new",str(edit.call_args))
+            self.assertNotIn("courier",str(edit.call_args))
+            self.assertIn("pb:p:bar",str(edit.call_args))
 
     def test_courier_website_entry(self):
         with patch.object(b,"send") as send, patch.object(b,"tg"):
             b.on_start(self.db,{"from":{"id":1},"chat":{"id":1},"text":"/start salary-courier-lt1"})
-            self.assertEqual(send.call_args.args[1],b.COURIER_TEXT)
-            self.assertIn(b.T.COURIER_URL,str(send.call_args))
+            self.assertEqual(send.call_args.args[1],b.salary_welcome())
+            self.assertNotIn("courier",str(send.call_args))
 
     def test_application_cancel_before_and_after_consent(self):
         an = b.AN

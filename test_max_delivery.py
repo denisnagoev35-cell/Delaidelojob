@@ -14,6 +14,7 @@ class Dual(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(p.QUEUE_SCHEMA)
+        self.db.execute("CREATE TABLE state(key TEXT PRIMARY KEY,value TEXT)")
         for obj in [patch.dict(os.environ, MAX_BOT_TOKEN="test", MAX_CHANNEL_ID="-123"),
                     patch.object(p, "B", Mock(ADMIN_IDS=set())), patch.object(p, "enabled", return_value=True),
                     patch.object(p, "index_tick"), patch.object(p, "sample_final"),
@@ -48,6 +49,7 @@ class Dual(unittest.TestCase):
     def test_manual_uncertain(self, req):
         p.publish(self.db, 1, 1, 7, {"text":"hello"})
         self.assertEqual(self.finish(), "uncertain")
+        self.assertEqual(self.db.execute("SELECT value FROM state WHERE key=\'mx:post:45\'").fetchone()[0],"manual-1-7")
         p.tick(self.db)
         req.assert_called_once()
         p.B.tg.assert_called_once()

@@ -282,6 +282,9 @@ def run(con, manual_chat=None):
                 pass
         return
     if MODE == "on":
+        if os.getenv("MAX_BOT_TOKEN") or os.getenv("MAX_CHANNEL_ID"):
+            key="digest-"+week_id(B.msk_now())
+            B.PO._max_start(con,key,{"kind":"digest","text":text},COVER if os.path.isfile(COVER) else None)
         try:
             m = send(con, B.CHANNEL, text)
             B.event(con, 0, "digest_pub", str(n))

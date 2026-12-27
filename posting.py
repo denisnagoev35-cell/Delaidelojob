@@ -3318,13 +3318,19 @@ def _max_start(con, key, d, photo):
         text = entities_html(d["original"], d.get("original_entities")) if original else d["text"]
         if original:
             photo = d.get("original_photo")
-        local = False
+        import max_editions
+        button=d.get("button") if original else None
+        lookups={}
+        edition=max_editions.kind(d,text)
+        if edition:
+            text,button=max_editions.adapt(con,B,edition,text,button,_max_warning,lookups)
+        local = edition=="digest" and bool(photo)
         if str(photo).startswith("cover:"):
             row = con.execute("SELECT path,file_id FROM post_covers WHERE id=?", (int(photo[6:]),)).fetchone()
             local = bool(row["path"])
             photo = os.path.join(COVER_DIR, row["path"]) if local else row["file_id"]
         max_delivery.enqueue(con, key, text, photo, local, bool(_sound_params(d)),
-                             d.get("button") if original else None, download, _max_warning)
+                             button, download, _max_warning,lookups=lookups)
     except Exception:
         log.exception("MAX enqueue failed")
         _max_warning(f"MAX {key} — проверь отправку.")
@@ -3731,14 +3737,14 @@ def _publish_q(con, r):
 
 def tick(con):
     """Каждый проход цикла: публикуем всё, чему пришло время (по одному, чтобы не залпом)."""
-    if not enabled():
-        return
     if os.getenv("MAX_BOT_TOKEN"):
         try:
             import max_delivery
             max_delivery.tick(con, download, _max_warning)
         except Exception:
             log.exception("MAX delivery tick failed")
+    if not enabled():
+        return
     try:
         index_tick(con)
     except Exception:

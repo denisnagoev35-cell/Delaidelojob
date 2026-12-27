@@ -708,7 +708,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
     return screen("Начни заново.")
 
 
-def post_url(c,mid):
+def post_url(c,mid,*,deferred=None):
     """Match by publication ID only. Titles and dates are not unique."""
     key=get(c,"post:"+str(mid))
     if not key:
@@ -723,6 +723,9 @@ def post_url(c,mid):
         return None
     row=c.execute("SELECT result FROM max_delivery WHERE id=? AND status='done'",(key,)).fetchone()
     if not row or not row[0] or int(get(c,"retry_url:"+key,"0"))>now():
+        return None
+    if deferred is not None:
+        deferred[mid]=row[0]
         return None
     try:
         msg=call("/messages/"+quote(row[0],safe=""))

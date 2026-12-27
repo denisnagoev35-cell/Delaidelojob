@@ -1,5 +1,7 @@
 """MAX delivery. SQLite stays on the bot thread. Network work runs separately."""
 import json
+import html
+from urllib.parse import quote
 import os
 import time
 import uuid
@@ -27,8 +29,9 @@ def upload(image):
     if not url.startswith("https://"):
         raise ValueError()
     sep = uuid.uuid4().hex
-    start = (f'--{sep}\r\nContent-Disposition: form-data; name="data"; filename="cover.jpg"'
-             '\r\nContent-Type: image/jpeg\r\n\r\n').encode()
+    ext,mime=("png","image/png") if image.startswith(b"\x89PNG\r\n\x1a\n") else ("jpg","image/jpeg")
+    start = (f'--{sep}\r\nContent-Disposition: form-data; name="data"; filename="cover.{ext}"'
+             f'\r\nContent-Type: {mime}\r\n\r\n').encode()
     return request(url, start + image + f"\r\n--{sep}--\r\n".encode(),
                    "multipart/form-data; boundary=" + sep, False)
 
@@ -62,6 +65,18 @@ def placement_links(body):
 def deliver(channel, job, download):
     try:
         body = job["body"]
+        # Resolve older posts in the delivery thread. Never block Telegram on MAX link lookups.
+        deadline=time.monotonic()+15
+        for old,mid in (job.pop("lookups",None) or {}).items():
+            if time.monotonic()>=deadline:
+                break
+            try:
+                msg=request(API+"/messages/"+quote(mid,safe=""),None)
+                if msg.get("body",{}).get("mid")==mid and valid_url(msg.get("url")):
+                    body["text"]=re.sub(r'<a href="'+re.escape(old)+r'">([^<]+) · Telegram</a>',
+                        lambda m:f'<a href="{html.escape(msg["url"],quote=True)}">{m[1]}</a>',body["text"])
+            except Exception:
+                pass
         # MAX channels reject notify=false, including on retries of legacy jobs.
         body.pop("notify", None)
         placement_links(body)
@@ -137,7 +152,7 @@ def form_link(con,body):
                         button["url"]=new
 
 
-def enqueue(con, key, text, photo, local, silent, button, download, warn):
+def enqueue(con, key, text, photo, local, silent, button, download, warn, *, lookups=None):
     channel = os.getenv("MAX_CHANNEL_ID", "").strip()
     if not channel and not os.getenv("MAX_BOT_TOKEN"):
         return
@@ -152,7 +167,7 @@ def enqueue(con, key, text, photo, local, silent, button, download, warn):
     body = {"text": re.sub(r"</?tg-spoiler>| expandable(?=>)", "", text),
             "format": "html", "attachments": attachments}
     form_link(con,body)
-    job = json.dumps(dict(body=body, photo=photo, local=local))
+    job = json.dumps(dict(body=body, photo=photo, local=local, lookups=lookups))
     prepare(con)
     con.execute("INSERT OR IGNORE INTO max_delivery VALUES(?,?,?,'wait',0,0,'')",
                 (key, channel, job))

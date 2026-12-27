@@ -403,9 +403,31 @@ def drop_citizen(g):
 METRO_SRC_RE = re.compile(r"(?:\bм\.|\bметро)[ \t]*«?([А-ЯЁ][А-Яа-яЁё\-]*(?:[ \-][А-ЯЁ0-9][А-Яа-яЁё\-]*)?)")
 
 
+def _clean_place(value):
+    """Remove only standalone missing address components, keeping real names."""
+    if not re.search(r"(?i)\b(?:null|none)\b", value):
+        return value
+    groups = []
+    for group in value.split(";"):
+        parts = [s.strip() for s in group.split(",") if s.strip()
+                 and s.strip().lower() not in ("null", "none")]
+        if parts:
+            groups.append(", ".join(parts))
+    return "; ".join(groups)
+
+
+def _clean_location_lines(text):
+    if not re.search(r"(?i)\b(?:null|none)\b", text):
+        return text
+    def clean(m):
+        place = _clean_place(m[1])
+        return "📍 " + place + m[2] if place else ""
+    return re.sub(r"(?m)^📍[ \t]+([^\n]*\b(?:null|none)\b[^\n]*)(\n|$)", clean, text, flags=re.I)
+
+
 def add_metro(g, src):
     """Нейросеть потеряла метро («м. ЗИЛ — 7 мин пешком») — берём станцию из исходника."""
-    place = _s(g.get("place"), 400)
+    place = _clean_place(_s(g.get("place"), 400))
     if re.search(r"\bм\.|метро", place, re.I):
         return g
     # A line break may introduce a station, or the next unrelated heading.
@@ -797,7 +819,7 @@ def render(g, tags, conts, cut=0, expand=False):
     e = html.escape
     pos = [p for p in g.get("positions", []) if isinstance(p, dict) and _s(p.get("title"))][:4]
     lines = [" ".join(tags), ""] if tags else []
-    venue, place = _cut(_s(g.get("venue"), 400), 50), _s(g.get("place"), 400)
+    venue, place = _cut(_s(g.get("venue"), 400), 50), _clean_place(_s(g.get("place"), 400))
     for p in pos:
         title = _cut(_s(p.get("title"), 200), 60)
         prof = PB.find_prof(title, [], B.PROF_TAGS) or \
@@ -834,7 +856,7 @@ def render(g, tags, conts, cut=0, expand=False):
     place = PB.restore_city(place, g.get("_src", ""))
     place = re.sub(r"\bметро\s+", "м. ", place, flags=re.I)
     addresses = [part.strip() for part in place.split(";") if part.strip()]
-    addresses.extend(g.get("_places", [])[1:])
+    addresses.extend(filter(None, map(_clean_place, g.get("_places", [])[1:])))
     if len(addresses) > 1:
         # Split before shortening. A shared limit used to cut off the last house number.
         city = ""
@@ -1830,6 +1852,8 @@ def preview(con, uid, chat):
     """Пост так, как он уйдёт в канал (с обложкой — фото с подписью), и кнопки под ним."""
     d = _get(con, uid)
     text = d.get("text", "")
+    if d.get("kind") != "button":
+        d["text"] = text = _clean_location_lines(text)
     notes = checks(d, con) if d.get("kind") != "index" else []
     if d.get("by") == "gpt" and d.get("shared_pay_check"):
         notes.append("⚠️ При разных ставках модель повторила условия оплаты. Не включил их в пост: "
@@ -2668,7 +2692,7 @@ def assemble(d, g):
         vacancy_review.recover(g, lines)
         vacancy_review.restore_places(g, base)
         g = add_metro(g, base)
-        d["no_place"] = not _s(g.get("place"))
+        d["no_place"] = not _clean_place(_s(g.get("place")))
     d.pop("local_summary", None)
     d.pop("shared_pay_check", None)
     d["by"] = "gpt" if g else "raw"
@@ -3307,6 +3331,8 @@ def publish(con, uid, chat, mid, d):
     if not _check_len(con, chat, d) or not guard(con, uid, chat, d, "pub"):
         return
     text = d.get("text", "")
+    if d.get("kind") != "button":
+        d["text"] = text = _clean_location_lines(text)
     _max_start(con, f"manual-{uid}-{mid}", d, _cover_file(con, d))
     try:
         if d.get("kind") == "button":
@@ -3536,6 +3562,8 @@ def queue_one(con, chat, qid):
         B.send(chat, "Этот пост уже вышел или удалён.")
         return
     draft = _queued_draft(r)
+    if draft.get("kind") != "button":
+        r = dict(r, text=_clean_location_lines(r["text"]))
     if draft:
         draft["text"] = r["text"]
     kbd = _queue_kb(draft, qid)
@@ -3661,6 +3689,8 @@ def _publish_q(con, r):
     # Правка могла завершиться после чтения очереди и до захвата публикации.
     r = con.execute("SELECT * FROM post_queue WHERE id=?", (r["id"],)).fetchone()
     draft = _queued_draft(r)
+    if draft.get("kind") != "button":
+        r = dict(r, text=_clean_location_lines(r["text"]))
     draft["text"] = r["text"]
     _max_start(con, f"queue-{r['id']}", draft, r["file_id"])
     try:

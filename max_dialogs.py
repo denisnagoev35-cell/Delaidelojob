@@ -313,7 +313,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
         if nonce!=s.get("nonce") or key not in s.get("allowed",[]):
             return
         action = key
-    if text in ("/menu","/start"):
+    if text=="/menu" or (text=="/start" and not action):
         action="home"
     if action=="resume":
         saved=draft(s.get("flow"))

@@ -1,0 +1,125 @@
+"""MAX delivery. SQLite stays on the bot thread. Network work runs separately."""
+import json
+import os
+import time
+import uuid
+import re
+import urllib.request
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+
+_pool = ThreadPoolExecutor(2)
+_active = {}
+API = "https://platform-api2.max.ru"
+
+
+def request(url, data, mime="application/json", auth=True):
+    headers = {"Content-Type": mime}
+    if auth:
+        headers["Authorization"] = os.environ["MAX_BOT_TOKEN"]
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=18) as res:
+        return json.load(res)
+
+
+def upload(image):
+    url = request(API + "/uploads?type=image", b"")["url"]
+    if not url.startswith("https://"):
+        raise ValueError()
+    sep = uuid.uuid4().hex
+    start = (f'--{sep}\r\nContent-Disposition: form-data; name="data"; filename="cover.jpg"'
+             '\r\nContent-Type: image/jpeg\r\n\r\n').encode()
+    return request(url, start + image + f"\r\n--{sep}--\r\n".encode(),
+                   "multipart/form-data; boundary=" + sep, False)
+
+
+def deliver(channel, job, download):
+    try:
+        body = job["body"]
+        if job["photo"]:
+            if job["local"]:
+                with open(job["photo"], "rb") as f:
+                    data = f.read()
+            else:
+                data = download(job["photo"], tries=1)
+            body["attachments"].insert(0, {"type": "image", "payload": upload(data)})
+        payload = json.dumps(body).encode()
+    except Exception:
+        return "retry", "подготовка фото"
+    try:
+        result = request(API + "/messages?disable_link_preview=true&chat_id=" + channel, payload)
+        return "done", result["message"]["body"]["mid"]
+    except urllib.error.HTTPError as e:
+        try:
+            code = json.load(e).get("code")
+        except Exception:
+            code = None
+        if code == "attachment.not.ready" or e.code == 429:
+            return "retry", str(e.code)
+        return ("error" if 400 <= e.code < 500 else "uncertain"), str(e.code)
+    except Exception:
+        return "uncertain", "нет подтверждения"
+
+
+def prepare(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS max_delivery(
+        id TEXT PRIMARY KEY, channel TEXT, job TEXT, status TEXT, attempts INTEGER,
+        due INTEGER, result TEXT)""")
+
+
+def enqueue(con, key, text, photo, local, silent, button, download, warn):
+    channel = os.getenv("MAX_CHANNEL_ID", "").strip()
+    if not channel and not os.getenv("MAX_BOT_TOKEN"):
+        return
+    if not re.fullmatch(r"-?\d+", channel) or not os.getenv("MAX_BOT_TOKEN"):
+        warn("MAX не настроен. Проверь MAX_CHANNEL_ID и MAX_BOT_TOKEN.")
+        return
+    attachments = []
+    if button:
+        label, url = button
+        attachments.append({"type": "inline_keyboard", "payload": {"buttons": [
+            [{"type": "link", "text": label, "url": url}]]}})
+    body = {"text": re.sub(r"</?tg-spoiler>| expandable(?=>)", "", text),
+            "format": "html", "notify": not silent, "attachments": attachments}
+    job = json.dumps(dict(body=body, photo=photo, local=local))
+    prepare(con)
+    con.execute("INSERT OR IGNORE INTO max_delivery VALUES(?,?,?,'wait',0,0,'')",
+                (key, channel, job))
+    con.commit()
+    tick(con, download, warn)
+
+
+def tick(con, download, warn):
+    if not os.getenv("MAX_BOT_TOKEN"):
+        return
+    prepare(con)
+    now = int(time.time())
+    for key, future in list(_active.items()):
+        if not future.done():
+            continue
+        status, result = future.result()
+        count = con.execute("SELECT attempts FROM max_delivery WHERE id=?", (key,)).fetchone()[0]
+        if status == "retry":
+            status = "wait" if count < 4 else "error"
+        con.execute("""UPDATE max_delivery SET status=?,result=?,due=?,
+                    job=CASE WHEN ?='done' THEN '' ELSE job END WHERE id=?""",
+                    (status, result, now + 5 ** count, status, key))
+        con.commit()
+        del _active[key]
+        if status in ("error", "uncertain"):
+            note = "проверь канал перед повтором" if status == "uncertain" else "пост не вышел"
+            warn(f"MAX {key} — {note} ({result}).")
+    for key, in con.execute("SELECT id FROM max_delivery WHERE status='sending' AND due<?", (now,)).fetchall():
+        if key not in _active:
+            con.execute("UPDATE max_delivery SET status='uncertain' WHERE id=? AND status='sending'", (key,))
+            con.commit()
+            warn(f"MAX {key} — отправка прервана, проверь канал.")
+    for key, channel, job in con.execute("""SELECT id,channel,job FROM max_delivery
+            WHERE status='wait' AND due<=? ORDER BY rowid LIMIT ?""",
+            (now, 2-len(_active))).fetchall():
+        if con.execute("""UPDATE max_delivery SET status='sending',attempts=attempts+1,
+                        due=? WHERE id=? AND status='wait'""", (now+180, key)).rowcount:
+            con.commit()
+            _active[key] = _pool.submit(deliver, channel, json.loads(job), download)
+        else:
+            con.commit()

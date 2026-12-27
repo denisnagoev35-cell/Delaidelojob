@@ -3274,10 +3274,40 @@ def _check_len(con, chat, d):
     return True
 
 
+def _max_warning(text):
+    for aid in B.ADMIN_IDS:
+        try:
+            B.send(aid, "⚠️ " + html.escape(text))
+        except Exception:
+            log.warning("MAX notification failed")
+
+
+def _max_start(con, key, d, photo):
+    if not (os.getenv("MAX_BOT_TOKEN") or os.getenv("MAX_CHANNEL_ID")):
+        return
+    try:
+        import max_delivery
+        original = d.get("kind") == "button"
+        text = entities_html(d["original"], d.get("original_entities")) if original else d["text"]
+        if original:
+            photo = d.get("original_photo")
+        local = False
+        if str(photo).startswith("cover:"):
+            row = con.execute("SELECT path,file_id FROM post_covers WHERE id=?", (int(photo[6:]),)).fetchone()
+            local = bool(row["path"])
+            photo = os.path.join(COVER_DIR, row["path"]) if local else row["file_id"]
+        max_delivery.enqueue(con, key, text, photo, local, bool(_sound_params(d)),
+                             d.get("button") if original else None, download, _max_warning)
+    except Exception:
+        log.exception("MAX enqueue failed")
+        _max_warning(f"MAX {key} — проверь отправку.")
+
+
 def publish(con, uid, chat, mid, d):
     if not _check_len(con, chat, d) or not guard(con, uid, chat, d, "pub"):
         return
     text = d.get("text", "")
+    _max_start(con, f"manual-{uid}-{mid}", d, _cover_file(con, d))
     try:
         if d.get("kind") == "button":
             m = _publish_original(con, d)
@@ -3632,6 +3662,7 @@ def _publish_q(con, r):
     r = con.execute("SELECT * FROM post_queue WHERE id=?", (r["id"],)).fetchone()
     draft = _queued_draft(r)
     draft["text"] = r["text"]
+    _max_start(con, f"queue-{r['id']}", draft, r["file_id"])
     try:
         if draft.get("kind") == "button":
             m = _publish_original(con, draft)
@@ -3662,6 +3693,12 @@ def tick(con):
     """Каждый проход цикла: публикуем всё, чему пришло время (по одному, чтобы не залпом)."""
     if not enabled():
         return
+    if os.getenv("MAX_BOT_TOKEN"):
+        try:
+            import max_delivery
+            max_delivery.tick(con, download, _max_warning)
+        except Exception:
+            log.exception("MAX delivery tick failed")
     try:
         index_tick(con)
     except Exception:

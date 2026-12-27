@@ -599,10 +599,12 @@ def notify_published(con, aid):
     con.commit()
 
 
-def publish(con, uid, chat_id, d):
+def publish(con, uid, chat_id, d, *, max_user=False):
+    if max_user and (uid >= 0 or MODE != "on" or d.get("platform") != "max"):
+        return False
     pending=con.execute("SELECT * FROM anketa_attempt WHERE user_id=?",(uid,)).fetchone()
     if pending:
-        B.send(chat_id,"⚠️ Не удалось подтвердить отправку предыдущей анкеты. Данные сохранены, администратор проверит публикацию.")
+        if not max_user: B.send(chat_id,"⚠️ Не удалось подтвердить отправку предыдущей анкеты. Данные сохранены, администратор проверит публикацию.")
         return False
     # The draft remains available if publication is rejected.
     d = {k:v for k,v in d.items() if k not in ("wait", "_mid", "_school_form", "_screen", "_paused")}
@@ -641,18 +643,25 @@ def publish(con, uid, chat_id, d):
                     B.send(admin,f"⚠️ Не подтверждена публикация анкеты №{aid}. Проверь чат: если пост есть, /anketa_recover {aid} НОМЕР_ПОСТА; если его нет, /anketa_recover {aid} not_sent.")
                 except B.TgError:
                     pass
-            B.send(chat_id,"⚠️ Не удалось подтвердить публикацию. Анкета сохранена; прежняя анкета остаётся активной. Администратор проверит, чтобы не создать дубль.")
+            if not max_user: B.send(chat_id,"⚠️ Не удалось подтвердить публикацию. Анкета сохранена; прежняя анкета остаётся активной. Администратор проверит, чтобы не создать дубль.")
         else:
             con.execute("DELETE FROM anketa_attempt WHERE user_id=?",(uid,))
             con.execute("DELETE FROM anketa WHERE id=? AND active=0",(aid,))
             con.commit()
-            B.send(chat_id,"⚠️ Анкету пока не удалось опубликовать. Данные сохранены — попробуй ещё раз.",kb_preview())
+            if not max_user: B.send(chat_id,"⚠️ Анкету пока не удалось опубликовать. Данные сохранены — попробуй ещё раз.",kb_preview())
         return False
     activate_publication(con,uid,aid,first[0],first[1])
     try:
         notify_published(con,aid)
     except Exception:
         B.log.exception("emp_notify %s", aid)
+    if max_user:
+        for admin in B.ADMIN_IDS:
+            try:
+                B.send(admin,f"📝 MAX · опубликована анкета №{aid}")
+            except B.TgError:
+                pass
+        return True
     where = "тебе в личку (тестовый режим)" if test_mode() else "в чате @delaijobchat"
     try:   # не в канале — зовём: человек только что сказал, что ищет работу (ссылка «Бот приманки» — подписка учтётся)
         in_channel = B.member(con, uid, 0)
@@ -679,6 +688,13 @@ def publish(con, uid, chat_id, d):
                           f"{html.escape(place_name(d))} · {html.escape(d.get('name', ''))} {contact_str(d)}")
             except B.TgError:
                 pass
+
+
+def applicant_notice(uid, text, markup=None):
+    if uid < 0:
+        import max_dialogs
+        return max_dialogs.notify(uid, text)
+    return B.send(uid,text,markup)
 
 
 def recover_admin(con,chat,args):
@@ -709,7 +725,7 @@ def recover_admin(con,chat,args):
         con.commit()
         B.send(chat,"Анкета сохранена как черновик, повторная публикация разрешена.")
         try:
-            B.send(uid,"Публикацию проверили: анкета сохранена. Можешь попробовать ещё раз.",kb_preview())
+            applicant_notice(uid,"Публикацию проверили: анкета сохранена. Можешь попробовать ещё раз.",kb_preview())
         except B.TgError:
             pass
     else:
@@ -717,7 +733,7 @@ def recover_admin(con,chat,args):
         try: notify_published(con,aid)
         except Exception: B.log.exception("anketa recover notify %s",aid)
         B.send(chat,"Анкета подтверждена, предыдущая снята.")
-        try: B.send(uid,"✅ Анкета опубликована.",B.kb([[("📝 Моя анкета","an:start")]]))
+        try: applicant_notice(uid,"✅ Анкета опубликована.",B.kb([[("📝 Моя анкета","an:start")]]))
         except B.TgError: pass
 
 
@@ -940,7 +956,7 @@ def req_message(con, msg):
                  f"Напишите кандидату и представьтесь: «{html.escape(venue)}, по анкете в чате Делай Дело». "
                  f"Мы уже предупредили, что вы напишете.")
     try:
-        B.send(row["user_id"], f"👀 <b>Твоей анкетой заинтересовались!</b>\n\n"
+        applicant_notice(row["user_id"], f"👀 <b>Твоей анкетой заинтересовались!</b>\n\n"
                                f"Заведение: <b>{html.escape(venue)}</b>. Скоро напишут"
                                f"{' в Telegram' if not d.get('phone') else ' или позвонят'} — проверь сообщения "
                                f"(в том числе папку «Запросы на переписку»).")

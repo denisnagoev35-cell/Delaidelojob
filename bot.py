@@ -18,6 +18,8 @@ import sys
 import time
 import urllib.parse
 
+import max_dialogs as MX
+import threading
 import anketa as AN
 import digest as DG
 import invite as IV
@@ -114,6 +116,7 @@ _conns = {}
 
 
 def _conn(kind, timeout):
+    kind = (threading.get_ident(), kind)
     c = _conns.get(kind)
     if c is None:
         c = FastHTTPS("api.telegram.org", timeout=timeout)
@@ -146,7 +149,7 @@ def tg(method, **params):
             break
         except (OSError, http.client.HTTPException) as e:
             c.close()
-            _conns.pop(kind, None)
+            _conns.pop((threading.get_ident(), kind), None)
             # Sending another request after a lost response can make a duplicate.
             if non_idempotent and started:
                 raise TgUncertain(f"{method}: confirmation lost ({e.__class__.__name__})") from e
@@ -952,6 +955,7 @@ def on_stats(con, msg):
     lines += ["",f"Новые вакансии — {new} · повторные публикации — {published-new}",
               f"Вакансий в базе без повторов — {len(history)}"]
     lines += [YM.stats_line(con, since), RM.stats_line(con, since), IV.stats_line(con, since)]
+    lines += MX.summary(con,since)
     lines += ["", "/stats · /stats день · /stats неделя"]
     chunk = ""
     for line in lines:
@@ -2369,6 +2373,8 @@ def _answer(cq_id, text=None):
 def handle(con, upd):
     msg = upd.get("message") or {}
     text = msg.get("text") or ""
+    if text.startswith("/max") and MX.admin(sys.modules[__name__],con,msg):
+        return
     if text.startswith("/") and text.split(maxsplit=1)[0].split("@")[0].lower()=="/weekly":
         return WK.send_report(sys.modules[__name__],con,msg)
     if text.startswith("/") and text.split(maxsplit=1)[0].split("@")[0].lower()=="/retention":
@@ -2479,6 +2485,7 @@ def main():
     IV.start_immediate(con)
     PB.backfill_locations(con)
     RC.bootstrap(con)
+    MX.start(sys.modules[__name__],con)
     try:   # меню команд у кнопки «/» в Telegram
         cmds = [{"command": "start", "description": "Главное меню"}]
         if AN.enabled():

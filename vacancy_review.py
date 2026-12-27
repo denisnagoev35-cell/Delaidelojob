@@ -3,26 +3,142 @@ import re
 import html
 
 
+_AMOUNT = r"(?:\d{1,3}(?:[ .,\u00a0]\d{3})+|\d{2,6})"
+_CURRENCY = r"(?:₽|руб(?:лей|ля)?\.?|р\.?)"
+_PERIOD = r"(?:за |в |/\s*)(?:смен[ау]|час|ч|месяц|мес)"
+_SUM = rf"{_AMOUNT}\s*{_CURRENCY}(?:\s*{_PERIOD})?"
+_MIN = rf"(?:гарантированный минимум|минимальная гарантия|гарантия|гарант)\s*[:–—-]?\s*({_SUM})"
+_TOTAL = re.compile(rf"((?:средний |общий |примерный )?(?:доход|заработок|зарплата|заработная плата)"
+                    rf"\s*[:–—-]?\s*(?:от |до |около |более |в среднем )?{_SUM}"
+                    rf"(?: на руки| до вычета налогов| (?:без уч[её]та|с уч[её]том) чаевых)?)"
+                    r"(?:\. Ставка .*)?", re.I)
+
+
+def _sections(roles, lines):
+    """Only use ordered, unambiguous role headings. Never inherit a shared preamble."""
+    if len(roles) == 1:
+        if sum(bool(re.match(r"вакансия:", line, re.I)) for line in lines) > 1:
+            return
+        yield roles[0], lines
+        return
+    headings = []
+    for role in roles:
+        title = re.escape(role["title"].strip())
+        pattern = rf"(?:{title}:|вакансия:\s*{title}(?:\s+.*)?)"
+        found = [i for i,line in enumerate(lines) if re.fullmatch(pattern, line, re.I)]
+        if len(found) != 1:
+            return
+        headings.append(found[0])
+    if len(set(headings)) != len(roles):
+        return
+    for start, role in sorted(zip(headings, roles)):
+        end = min((n for n in headings if n > start), default=len(lines))
+        section = []
+        for line in lines[start+1:end]:
+            if re.match(r"общие условия|для всех|вакансия:|контакты|отклик", line, re.I):
+                break
+            section.append(line)
+        yield role, section
+
+
+def _extra_terms(role, section, single, benefits):
+    pay = str(role.get("pay") or "")
+    current = " ".join(str(role.get(key) or "") for key in ("pay","details","requirements")).lower()
+    current += " " + str(benefits).lower()
+    extra = []
+    for line in section:
+        if len(line)>180 or re.search(r"@|https?:|\d{7}",line,re.I):
+            continue
+        total = _TOTAL.fullmatch(line)
+        if total and numbers(total[1]) - numbers(current):
+            extra.append("💰 " + _format_money(total[1]))
+        if re.fullmatch(r"(?:бесплатное обучение, )?(?:оплачиваемая )?стажировка\b.{0,100}",line,re.I):
+            if (re.search(r"оплачиваемая|\d\s*(?:₽|руб|р/)",line,re.I)
+                    and ("стажиров" not in current or numbers(line)-numbers(current))
+                    and not re.search(r"после стажировки|не оплачивается после",line,re.I)):
+                extra.append("💰 " + (_format_money(line).replace("₽/смена","₽/смену") if "/смена" in line else line))
+        if line.casefold() in ("минимальная стажировка","возможность пройти стажировку") and "стажиров" not in current:
+            extra.append("📌 " + line)
+        if single and re.match(r"после стажировки:\s*ставка", line, re.I):
+            rate = re.search(_SUM,line,re.I)
+            if rate and pay and numbers(rate[0]) == numbers(pay.split("+")[0]) and "стажиров" not in current:
+                extra.append("📌 Указанная ставка действует после стажировки")
+    role["_verified"] = list(dict.fromkeys(extra))
+
+
+def _restore_requirements(g, role, lines):
+    req = list(role.get("requirements") or []) if isinstance(role.get("requirements"),list) else []
+    visible = " ".join(str(x) for x in req + list(role.get("details") or [])).lower()
+    note = str(g.get("contact_note") or "")
+    for line in lines:
+        if re.fullmatch(r"от вас фото в форме[,]? фио[,]? опыт[,]? возраст",line,re.I) and not re.search("фото|фио|возраст",note,re.I):
+            note = (note + ", " if note else "") + "фото в форме, ФИО, опыт и возраст"
+        if len(line)>110 or re.search(r"@|https?:|\d{6}",line):
+            continue
+        if re.fullmatch(r"(?:(?:обязателен|необходим|требуется) )?опыт(?: работы)? (?:от |не менее )?"
+                        r"(?:\d{1,2}|одного|двух|тр[её]х|полутора) (?:лет|год[а]?|месяц\w*)(?: обязателен)?",line,re.I):
+            if "опыт" not in visible and not re.search("без опыта|не обязателен", str(g.get("highlight")),re.I):
+                req.insert(0,line)
+        if re.fullmatch(r"(?:наличие |действующая |необходима )?(?:медицинская книжка|медицинской книжки|медкнижк[аи])(?: обязательна)?",line,re.I):
+            if "книж" not in visible:
+                req.insert(0,line)
+        if re.fullmatch(r"(?:при отклике |в отклике |в сообщении )?(?:укажите |присылайте |пришлите |отправьте )?"
+                        r"(?:фио|резюме|фото|возраст|имя)(?:(?:, | и |, а также )"
+                        r"(?:фио|резюме|фото|возраст|имя|(?:информацию об )?опыт[е]?(?: работы)?)){1,5}",line,re.I):
+            if not note:
+                note = line
+    role["requirements"] = req
+    g["contact_note"] = note
+
+
 def recover(g, lines):
     roles = g.get("positions", [])
-    if len(roles) != 1:
+    if any(re.fullmatch(r"От вас (?:небольшое )?резюме и готовность работать",x,re.I) for x in lines) and not g.get("contact_note"):
+        g["contact_note"] = "пришлите резюме"
+    for role in roles:
+        role.pop("_verified", None)
+    for role, section in _sections(roles, lines):
+        _extra_terms(role, section, len(roles)==1, g.get("perks") if len(roles)==1 else [])
+    if len(roles) != 1 or sum(bool(re.match(r"вакансия:", line, re.I)) for line in lines) > 1:
         return
     role = roles[0]
+    _restore_requirements(g, role, lines)
     place = str(g.get("place") or "").strip()
-    if place and not re.search(r"\bМосква\b", place, re.I) and ";" not in place:
-        if any(line.casefold() == "москва, " + place.casefold() for line in lines):
-            g["place"] = "Москва, " + place
+    if place and ";" not in place:
+        import podbor as pb
+        cities = set()
+        for line in lines:
+            prefix, sep, rest = line.partition(",")
+            if sep and rest.strip().casefold() == place.casefold():
+                key = re.sub(r"^(?:г\.|город)\s*", "", prefix.lower()).strip().replace("ё","е")
+                city = pb.CITY_BY_NORM.get(key) if key != "москва" else "Москва"
+                if city:
+                    cities.add(city)
+        if len(cities)==1:
+            g["place"] = cities.pop()+", "+place
 
     if g.get("_tiers") and isinstance(g.get("perks"), list):
         g["perks"] = [s for s in g["perks"] if not repeated_training_pay(s, g["_tiers"])]
     pay = str(role.get("pay") or "")
-    minimum = r"гарантированный минимум\s*[-–—:]?\s*(\d[\d ]*?)\s*₽"
-    match = re.fullmatch(r"(.+?)\s*(?:\+|,|;)\s*" + minimum, pay, re.I)
-    if match and any(re.fullmatch(minimum, line, re.I) and
-                     line.replace(" ", "").endswith(match[2].replace(" ", "")+"₽") for line in lines):
-        role["pay"] = match[1].strip()
-        g["_minimum"] = match[2] + " ₽"
-
+    if "на руки" not in str(role).lower():
+        for line in lines:
+            m = re.fullmatch(rf"(?:оплата смены:\s*)?((?:{_AMOUNT}\s*[-–—]\s*)?{_SUM})\s*[“«(]?на руки[”»)]?",line,re.I)
+            if m and numbers(m[1]) == numbers(pay) and pay:
+                g["_conditions"].append("💰 Сумма указана на руки")
+                break
+    guarantees = {m[1] for line in lines if (m := re.fullmatch(_MIN, line, re.I))}
+    if len(guarantees)==1:
+        amount = guarantees.pop()
+        match = re.fullmatch(r"(.+?)\s*(?:\+|,|;)\s*" + _MIN, pay, re.I)
+        if match and numbers(match[2]) == numbers(amount):
+            role["pay"] = match[1].strip()
+        if not re.search("гарант",str(role.get("pay") or ""),re.I) and not re.search("гарант",str(role.get("details")),re.I):
+            g["_minimum"] = amount
+    for line in lines:
+        if re.fullmatch(r"компенсация (?:такси|проезда|питания|медкнижки)(?: (?:до )?" + _SUM +
+                        r")?(?: обсуждается| после закрытия| при задержках| по договор[её]нности)?",line,re.I):
+            if line.split()[1].lower() not in str([g.get(k) for k in ("perks","highlight","_conditions","positions")]).lower():
+                g["_conditions"].append("✅ " + line)
     visible = str(role) + str(g.get("perks"))
     for line in lines:
         income = re.fullmatch(r"(\d+(?:[.,]\d+)?% от кассы)\s*[-–—,]\s*"
@@ -36,13 +152,10 @@ def recover(g, lines):
                 g["_conditions"].append("⏰ " + line)
         if re.fullmatch(r"Медкнижка или готовность е[её] оформить обязательна",line,re.I) and "книж" not in visible.lower():
             g["_conditions"].append("📌 " + line)
-        if re.fullmatch(r"Стажировка \d+ недели, оплачиваемая\. Ставка \d+ рублей в час",line,re.I):
-            if line.split()[-4] not in visible:
-                g["_conditions"].append("💰 " + line)
 
 
 def numbers(text):
-    return set(re.findall(r"\d+", re.sub(r"(?<=\d)[ \u00a0.,](?=\d{3}\b)", "", text)))
+    return set(re.findall(r"\d+", _money_text(text)))
 
 
 def omissions(src, rendered):
@@ -64,7 +177,7 @@ def omissions(src, rendered):
             issues.append(label)
     for pattern in (r"\b\d{1,2}:\d{2}\b", r"\b\d{1,2}/\d{1,2}\b", r"\b\d+(?:[.,]\d+)?%"):
         issues.extend(sorted(set(re.findall(pattern,source))-set(re.findall(pattern,out)))[:5])
-    return issues
+    return issues + _extra_checks(source, out)
 
 
 def repeated_training_pay(item, rows):
@@ -72,3 +185,85 @@ def repeated_training_pay(item, rows):
     m = re.fullmatch(r"после аттестации (?:оплата |ставка )?(\d+) ₽/час для (?:новичков|кандидатов без опыта)", item, re.I)
     return bool(m and any("без опыта" in s for s in rows) and any(
         s.startswith(m[1]+" ₽/час — после ") and "аттестации" in s for s in rows))
+
+def _money_text(text):
+    return re.sub(r"(?<=\d)[ .,\u00a0](?=\d{3}(?!\d))", "", text)
+
+
+def _format_money(line):
+    def fmt(match):
+        return f"{int(_money_text(match[1])):,}".replace(",", " ") + " ₽"
+    return re.sub(rf"({_AMOUNT})\s*{_CURRENCY}(?!\w)", fmt, line, flags=re.I)
+
+
+def _rate_periods(text):
+    result = {}
+    pattern = rf"(?<![\d.,])(\d{{2,6}})\s*{_CURRENCY}\s*(?:за\s+|в\s+|/\s*)?(смен[ау]|час|ч|месяц|мес)\b"
+    for amount, unit in re.findall(pattern, _money_text(text), re.I):
+        result.setdefault(amount,set()).add(unit[0])
+    return result
+
+
+def _extra_checks(source, out):
+    issues = []
+    actual = _rate_periods(out)
+    for amount, periods in _rate_periods(source).items():
+        if amount in actual and not periods.issubset(actual[amount]):
+            issues.append("период ставки " + amount + " ₽")
+    for pattern,label in (
+        (r"\bбез уч[её]та чаевых\b|\bбез чаевых\b","доход без чаевых"),
+        (r"\bна руки\b","сумма на руки"),
+        (r"\bдо вычета налогов\b","сумма до вычета налогов"),
+        (r"\bпосле стажировки\b","условия после стажировки"),
+        (r"\bне звонить\b|\bне звоните\b|\bтолько сообщения\b","ограничение на звонки"),
+        (r"\bбез опыта\b|опыт (?:работы )?не (?:требуется|обязателен|нужен)","приём без опыта"),
+    ):
+        if re.search(pattern, source) and not re.search(pattern, out):
+            issues.append(label)
+    for phrase in re.findall(r"(?m)^[^\w\n]*(?:в отклике|при отклике|в сообщении|пришлите|укажите|отправьте|от вас)\b[^\n]{0,150}",source):
+        tail = out.partition("📩")[-1]
+        for field in ("фото","резюме","фио","возраст","опыт"):
+            if re.search(r"\b"+field,phrase) and field not in tail:
+                issues.append("в отклике — "+field)
+    for match in re.finditer(r"\bопыт(?: работы)? (?:от |не менее )(\d{1,2}) (лет|год\w*|месяц\w*)", source):
+        unit = "месяц" if match[2].startswith("месяц") else "(?:год|лет)"
+        if not re.search(rf"опыт[^\n]{{0,45}}\b{match[1]} {unit}", out):
+            issues.append("стаж от "+match[1]+" "+match[2])
+    if re.search(r"компенсаци\w* такси обсуждается",source) and "обсужда" not in out.partition("такси")[2][:35]:
+        issues.append("такси по договорённости")
+    for station in re.findall(r"\b(?:м\.|метро)[ \t]*([а-яё-]{4,})",source):
+        if station not in out:
+            issues.append("метро "+station.capitalize())
+    for name,num in re.findall(r"\b(?:ул\.|улица)\s*([а-яё-]{4,}),?\s*(?:д\.\s*)?(\d+[а-я]?)\b",source):
+        if not re.search(r"\b"+re.escape(name)+r"\b[^\n]{0,25}?\b"+num+r"\b",out):
+            issues.append("улица и номер дома")
+    return list(dict.fromkeys(issues))[:8]
+
+
+def restore_places(g, src):
+    """Use complete consecutive address lists, never addresses from separate ads."""
+    place = g.get("place")
+    if isinstance(place, str):
+        place = re.sub(r"(?i)(?:м\.\s*)?\[null\]\s*,?\s*", "", place)
+        g["place"] = place
+    groups = []
+    group = []
+    for line in src.splitlines()+[""]:
+        m = re.fullmatch(r"\s*(?:[•📍-]|\d+[.)])?\s*м\.\s*([А-ЯЁ][а-яёА-ЯЁ -]{1,34}?"
+                         r"(?:\s+—\s+[А-ЯЁа-яё -]+, \d+[а-яА-Я]?(?:, стр\. \d+)?)?)\s*",line)
+        if m:
+            group.append("м. "+m[1].strip())
+        else:
+            if len(group)>1:
+                groups.append(group)
+            group = []
+    if len(groups)!=1:
+        return
+    addresses = groups[0]
+    if isinstance(place,list) and place != addresses:
+        return
+    if isinstance(place,str) and place not in ("","Москва",*addresses):
+        return
+    if len("; ".join(addresses)) <= 300:
+        g["_places"] = addresses
+        g["place"] = ("Москва, " if place == "Москва" else "") + addresses[0]

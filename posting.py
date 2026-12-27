@@ -401,7 +401,7 @@ def drop_citizen(g):
     return cut
 
 
-METRO_SRC_RE = re.compile(r"(?:\bм\.|\bметро)\s*«?([А-ЯЁ][А-Яа-яЁё\-]*(?:[ \-][А-ЯЁ0-9][А-Яа-яЁё\-]*)?)")
+METRO_SRC_RE = re.compile(r"(?:\bм\.|\bметро)[ \t]*«?([А-ЯЁ][А-Яа-яЁё\-]*(?:[ \-][А-ЯЁ0-9][А-Яа-яЁё\-]*)?)")
 
 
 def add_metro(g, src):
@@ -409,7 +409,12 @@ def add_metro(g, src):
     place = _s(g.get("place"), 400)
     if re.search(r"\bм\.|метро", place, re.I):
         return g
-    m = METRO_SRC_RE.search(src or "")
+    # A line break may introduce a station, or the next unrelated heading.
+    src = re.sub(r"(\bметро)[ \t]*\n[ \t]*(?=[А-ЯЁ][^\n]{0,40}🚇)", r"\1 ", src or "")
+    src = re.sub(r"(\bметро)[ \t]*\n[ \t]*([А-ЯЁ][а-яё-]+)",
+                 lambda m: m[1]+" "+m[2] if re.search(r"\b"+re.escape(m[2])+r"\b",place,re.I) else m[0],
+                 src or "")
+    m = METRO_SRC_RE.search(src)
     if m:
         st = m.group(1).strip(" -")
         suffix = re.match(r"[ \t]+(бульвар|ряд|площадь|проспект|улица|парк|шоссе)\b", src[m.end():], re.I)
@@ -797,6 +802,8 @@ def render(g, tags, conts, cut=0):
     where = " · ".join(x for x in (_cap(venue) if venue and not venue.startswith("«") else venue, place) if x)
     if where:
         lines.append("📍 " + re.sub(r";\s*(?=м\. )", "\n📍 ", e(where)))
+    for address in g.get("_places", [])[1:]:
+        lines.append("📍 " + e(address))
     hl = highlights(g, pos)
     sch1 = _cap(sch_tidy(_s(pos[0].get("schedule"), 400))) if len(pos) == 1 else ""
     if EMPTY_RE.search(sch1):
@@ -852,6 +859,7 @@ def render(g, tags, conts, cut=0):
         blocks.append([head] if head else [])
         if p.get("_pay_rest"):   # не влезло в заголовок — первой строкой подробностей
             blocks[-1].append(f"💰 {e(_cap(_cut(p['_pay_rest'], 250)))}")
+        blocks[-1] += [e(x) for x in p.get("_verified", [])]
         blocks[-1] += [f"• {e(x)}" for x in det]
         req = [x for x in req if not any(_dup(x, y) for y in det) and not _same(x, hl)   # «работа с кальянами» и там и там
                and not (_age(x) and any(_age(x) == _age(y) for y in det))]           # «18+» и «строго от 18 лет»
@@ -1728,7 +1736,7 @@ def checks(d, con=None):
         import vacancy_review
         omissions = vacancy_review.omissions(d.get("src") or "", d.get("text") or "")
         if omissions:
-            out.append("⚠️ Сверь с исходником. В посте не нашёл " + html.escape(", ".join(omissions)))
+            out.append("⚠️ Проверь совпадение с исходником — " + html.escape(", ".join(omissions)))
         cut = cut_words(html.unescape(re.sub(r"<[^>]+>", " ", d.get("text", ""))), d.get("src", ""))
         if cut:
             out.append("⚠️ Похоже, обрезано слово: " + ", ".join(f"«{a}» (в исходнике «{b}»)" for a, b in
@@ -2571,6 +2579,8 @@ def assemble(d, g):
     full_skip = skip + [B.BOT_USERNAME, "delaijobchat"]
     d["contacts"] = contacts(clean(d["src"], full_skip), full_skip)   # «🔁 Переписать ещё» — тоже заново
     if g:
+        for key in ("_places","_usual","_minimum"):
+            g.pop(key, None)
         g = lift_fields(g)
         g["_src"] = base
         g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), d["src"]), base)   # дата — по исходнику с хэштегами (#подработка)
@@ -2587,6 +2597,7 @@ def assemble(d, g):
         lines = list(_benefit_lines(base))
         vacancy_terms.apply(g, lines)
         vacancy_review.recover(g, lines)
+        vacancy_review.restore_places(g, base)
         g = add_metro(g, base)
         d["no_place"] = not _s(g.get("place"))
     d.pop("local_summary", None)

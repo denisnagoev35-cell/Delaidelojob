@@ -43,7 +43,9 @@ def deliver(channel, job, download):
             else:
                 data = download(job["photo"], tries=1)
             body["attachments"].insert(0, {"type": "image", "payload": upload(data)})
-        payload = json.dumps(body).encode()
+        if not body.get("attachments"):
+            body.pop("attachments", None)
+        payload = json.dumps(body, ensure_ascii=False).encode()
     except Exception:
         return "retry", "подготовка фото"
     try:
@@ -51,12 +53,18 @@ def deliver(channel, job, download):
         return "done", result["message"]["body"]["mid"]
     except urllib.error.HTTPError as e:
         try:
-            code = json.load(e).get("code")
+            detail = json.load(e)
+            code = detail.get("code")
+            msg = f"{e.code} {code or ''} {detail.get('message') or ''}"
+            for secret in (os.getenv("MAX_BOT_TOKEN"), os.getenv("BOT_TOKEN")):
+                if secret:
+                    msg = msg.replace(secret, "***")
+            msg = re.sub(r"https?://\S+|\S{32,}|\d{7,}", "***", " ".join(msg.split()))[:240]
         except Exception:
-            code = None
+            code, msg = None, str(e.code)
         if code == "attachment.not.ready" or e.code == 429:
-            return "retry", str(e.code)
-        return ("error" if 400 <= e.code < 500 else "uncertain"), str(e.code)
+            return "retry", msg
+        return ("error" if 400 <= e.code < 500 else "uncertain"), msg
     except Exception:
         return "uncertain", "нет подтверждения"
 
@@ -123,3 +131,28 @@ def tick(con, download, warn):
             _active[key] = _pool.submit(deliver, channel, json.loads(job), download)
         else:
             con.commit()
+
+
+def retry_failed(con, key):
+    with con:
+        return con.execute("""UPDATE max_delivery SET status='wait',due=0,attempts=0
+            WHERE id=? AND status='error' AND job<>''""", (key,)).rowcount
+
+
+if __name__ == "__main__":
+    import argparse
+    import sqlite3
+    parser = argparse.ArgumentParser()
+    parser.add_argument("queue_id", type=int)
+    parser.add_argument("--db", default="data/ddbot.sqlite3")
+    args = parser.parse_args()
+    db = sqlite3.connect("file:" + args.db + "?mode=rw", uri=True)
+    key = f"queue-{args.queue_id}"
+    if retry_failed(db, key):
+        print("Повтор только в MAX. Жду ответ…", flush=True)
+    for _ in range(45):
+        row = db.execute("SELECT status,result FROM max_delivery WHERE id=?", (key,)).fetchone()
+        if not row or row[0] not in ("wait", "sending"):
+            break
+        time.sleep(1)
+    print(key, *(row or ["не найден"]))

@@ -63,3 +63,18 @@ class Dual(unittest.TestCase):
         self.assertEqual(self.finish(), "done")
         p.B.tg.assert_called_once()
         req.assert_called_once()
+
+    def test_only_confirmed_errors(self):
+        mx.prepare(self.db)
+        for status in ("done", "uncertain", "sending", "wait", "error"):
+            self.db.execute("INSERT INTO max_delivery VALUES(?, '1','{}',?,1,0,'400')", (status,status))
+            self.assertEqual(mx.retry_failed(self.db, status), int(status == "error"))
+            self.assertFalse(mx.retry_failed(self.db, status))
+
+    def test_api_reason(self):
+        import io
+        from urllib.error import HTTPError
+        err = HTTPError("url", 400, "", {}, io.BytesIO(b'{"code":"bad","message":"invalid format test"}'))
+        with patch.object(mx, "request", side_effect=err):
+            self.assertEqual(mx.deliver("-1", {"body":{"attachments":[]}, "photo":None}, None),
+                             ("error", "400 bad invalid format ***"))

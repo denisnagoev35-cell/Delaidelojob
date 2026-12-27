@@ -27,6 +27,7 @@ class Journey(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def render(self,data):
+        self.labels=[x["text"] for row in data["attachments"][0]["payload"]["buttons"] for x in row]
         self.links=[x["url"] for row in data["attachments"][0]["payload"]["buttons"] for x in row if x["type"]=="link"]
         self.text=data["text"]
         self.buttons={x["payload"].split(":")[-1]:x["payload"] for row in data["attachments"][0]["payload"]["buttons"] for x in row if x["type"]=="callback"}
@@ -77,7 +78,9 @@ class Journey(unittest.TestCase):
         self.assertIn("₽",self.text)
         self.steps("same","!5000","schedule=any","view=1")
         self.assertIn("Кальянщик",self.text)
-        self.steps("schedule=any","subjobs","home","form","consent","prof=kalyan","place=msk","exp=lt1","!5000","schedule=shift","!/menu","form","resume","!Анна","!123")
+        self.steps("schedule=any","subjobs","home")
+        self.assertIn("📝 Создать анкету",self.labels)
+        self.steps("form","consent","prof=kalyan","place=msk","exp=lt1","!5000","schedule=shift","!/menu","form","resume","!Анна","!123")
         self.assertNotIn("publish",self.buttons)
         self.steps("!+70000000000","publish")
         self.assertIn("опубликована",self.text)
@@ -87,7 +90,10 @@ class Journey(unittest.TestCase):
         self.assertNotIn("70000000000",posts[0])
         self.assertEqual(self.c.execute("SELECT source FROM mx_people WHERE uid=7").fetchone()[0],"salary_ya_direct")
         self.assertEqual([x[0] for x in self.c.execute("SELECT kind FROM mx_events WHERE uid=7 ORDER BY rowid")],["Расчёт","Подбор","Анкета"])
-        self.steps("home","form","remove","delete")
+        self.steps("home")
+        self.assertIn("📝 Управлять анкетой",self.labels)
+        self.steps("form","remove","delete","home")
+        self.assertIn("📝 Создать анкету",self.labels)
         self.assertFalse(self.c.execute("SELECT 1 FROM anketa WHERE user_id=-7").fetchone())
 
     def test_salary_campaign_screens(self):

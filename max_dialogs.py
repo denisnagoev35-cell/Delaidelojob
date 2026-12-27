@@ -494,7 +494,8 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
         s.clear()
         opts = [("💰 Рассчитать зарплату","salary"),("🔎 Подобрать вакансии","jobs")]
         if b.AN.MODE=="on" or get(c,"mode")=="pilot":
-            opts.append(("📝 Моя анкета","form"))
+            active=c.execute("SELECT 1 FROM anketa WHERE user_id=? AND active=1 LIMIT 1",(-u,)).fetchone()
+            opts.append(("📝 Управлять анкетой" if active else "📝 Создать анкету","form"))
         if b.AN.EMP_MODE=="on" or get(c,"mode")=="pilot":
             opts.append(("💼 Я работодатель","employer"))
         opts.append(("🔔 Уведомления","alerts"))
@@ -678,7 +679,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
         if b.AN.publish(c,-u,None,d,max_user=True):
             event("Анкета")
             return screen("Анкета опубликована в @delaijobchat. О запросах контакта сообщу здесь.")
-        return screen("Подтверждения нет. Проверь «Моя анкета» или обратись к администратору.")
+        return screen("Не удалось подтвердить публикацию. Проверь статус анкеты или обратись к администратору.",[("📝 Проверить анкету","form")])
     return screen("Начни заново.")
 
 

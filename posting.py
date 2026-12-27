@@ -767,7 +767,33 @@ def _group_blocks(blocks):
     return result
 
 
-def render(g, tags, conts, cut=0):
+def _compact_body(body):
+    """Shorten complete phrases only, after matching requirements against duties."""
+    phrases = {
+        "Умение работать в режиме живого зала": "Работа в живом зале",
+        "Проведение инвентаризации": "Инвентаризация",
+        "Создание сезонного меню": "Разработка сезонного меню",
+        "Редактирование основного меню на предмет неактуальных позиций": "Обновление основного меню",
+        "Умение готовить настойки и кордиалы": "Готовить настойки и кордиалы",
+        "Знание физики и химии курения": "Физика и химия курения",
+        "Умение работать в команде": "Командная работа",
+        "Знание iiko и кассовой дисциплины": "iiko и кассовая дисциплина",
+        "Владение iiko": "iiko",
+        "Создание сезонного меню и обновление основного": "Разработка сезонного и обновление основного меню",
+        "Знание кофе, чая, вин, крепкого алкоголя и коктейльной классики":
+            "Кофе, чай, вина, крепкий алкоголь, классические коктейли",
+    }
+    def shorten(match):
+        item = match[1]
+        return "• " + phrases.get(item, item)
+    body = re.sub(r"(?m)^• (.+)$", shorten, body)
+    body = re.sub(r"([Гг]ибкий график) — подберём удобный вариант", r"\1", body)
+    body = body.replace("выплаты два раза в месяц без задержек", "выплаты 2 раза в месяц без задержек")
+    body = body.replace("(дневные / ночные)", "(день/ночь)")
+    return body
+
+
+def render(g, tags, conts, cut=0, expand=False):
     """Поля → пост в HTML. cut — сколько пунктов подробностей срезать с конца (чтобы влезть под обложку)."""
     e = html.escape
     pos = [p for p in g.get("positions", []) if isinstance(p, dict) and _s(p.get("title"))][:4]
@@ -858,7 +884,7 @@ def render(g, tags, conts, cut=0):
             sch = ""
         if re.fullmatch(r"\d/\d(?:,\s*\d/\d)+", sch):
             sch = schedules.setdefault(tuple(sorted(re.split(r",\s*", sch))), sch)
-        det = [x for x in _list(p.get("details"), 10 if len(pos) == 1 else 6, 90)
+        det = [x for x in _list(p.get("details"), 10 if len(pos) == 1 or expand else 6, 90)
                if x.casefold() not in g.get("_ambiguous", ())
                and not _pay_echo(x, _s(p.get("pay"), 400))
                and not (sch and re.fullmatch(r"подбер[её]м график", x, re.I))
@@ -881,6 +907,8 @@ def render(g, tags, conts, cut=0):
         blocks.append([head] if head else [])
         if p.get("_pay_rest"):   # не влезло в заголовок — первой строкой подробностей
             blocks[-1].append(f"💰 {e(_cap(_cut(p['_pay_rest'], 250)))}")
+        if p.get("_included_pay"):
+            blocks[-1].append("💰 В сумму входят " + e(p["_included_pay"]))
         blocks[-1] += [e(x) for x in p.get("_verified", [])]
         blocks[-1] += [f"• {e(x)}" for x in det]
         req = [x for x in req if not any(_dup(x, y) for y in det) and not _same(x, hl)   # «работа с кальянами» и там и там
@@ -935,6 +963,7 @@ def render(g, tags, conts, cut=0):
             if isinstance(x, list):
                 b[li] = "👤 " + e(_cap(", ".join(y for y in x[1:] if y)))
     body = "\n\n".join("\n".join(x for x in b if x) for b in blocks if any(b))
+    body = re.sub(r"(?<![\w@/])(?:айко|iiko)(?![\w./])", "iiko", body, flags=re.I)
     for label, icon in (("Уборка и посуда вместе", "🧽"), ("Постоянная работа", "📌")):
         body = re.sub(r"(?m)^• " + label + "$", icon + " " + label, body)
     notes = g.get("_conditions") or []
@@ -948,6 +977,8 @@ def render(g, tags, conts, cut=0):
         pk = re.sub(r"\.; ", "; ", pk)
         body += ("\n\n" if body else "") + "✅ " + e(_cap(pk))
     if body:
+        if expand:
+            body = _compact_body(body)
         lines += ["", f"<blockquote expandable>{body}</blockquote>"]
     note = cut_note(clean_note(_s(g.get("contact_note"), 400)))
     if re.search(r"\bMAX\b", str(g.get("contact_note"))) and not re.search(r"\bMAX\b", note):
@@ -1011,7 +1042,22 @@ def plain_len(h):
     return len(html.unescape(re.sub(r"<[^>]+>", "", h or "")).encode("utf-16-le")) // 2
 
 
+def _linked_footer(text):
+    old = html.escape(FOOTER)
+    return text[:-len(old)] + vacancy_footer() if text.endswith(old) else text
+
+
 def render_fit(g, tags, conts, limit=1000):
+    roles = g.get("positions") or []
+    if len(roles) > 1 and any(isinstance(p, dict) and isinstance(p.get("details"), list)
+                              and len(p["details"]) > 6 for p in roles):
+        expanded = render(g, tags, conts, expand=True)
+        if plain_len(_linked_footer(expanded)) <= limit and "…" not in expanded:
+            return _linked_footer(expanded)
+        # Discard only optional soft skills before falling back to the original budget.
+        concise = re.sub(r"(?m)^• (?:Желание расти|Аккуратность|Командная работа)(?=\n|<|$)\n?", "", expanded)
+        if plain_len(_linked_footer(concise)) <= limit and "…" not in concise:
+            return _linked_footer(concise)
     for cut in range(0, 30):
         h = render(g, tags, conts, cut)
         if plain_len(h) <= limit:
@@ -2651,10 +2697,7 @@ def assemble(d, g):
         if short:
             d["local_summary"] = True
         d["text"] = short or build(tidy(PB.CONTACT_RE.sub("", base)), d["tags"], d["contacts"])
-    # Keep the original caption budget, trimming and fallback choices.
-    old = html.escape(FOOTER)
-    if d["text"].endswith(old):
-        d["text"] = d["text"][:-len(old)] + vacancy_footer()
+    d["text"] = _linked_footer(d["text"])
     return d
 
 

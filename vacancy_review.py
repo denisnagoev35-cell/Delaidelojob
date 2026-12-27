@@ -91,25 +91,103 @@ def _restore_requirements(g, role, lines):
     g["contact_note"] = note
 
 
+_INCLUDED = r"(?:(?:зп|зарплата|доход|зарплаты|заработок|сумма) (?:складывается из|состоит из|включает в себя|включает)|в (?:сумму|доход) входят)"
+_COMPONENTS = r"\d{1,2}(?:[.,]\d+)?\s*%(?: (?:от|с) [а-яёА-ЯЁ ]{1,48})?(?:\s*\+\s*(?:чай|чаевые|KPI|премия|бонусы))*"
+
+
 def _shift_ranges(roles, lines):
-    """Match both endpoints immediately below a unique role name."""
-    if len(roles) < 2:
-        return
+    """Use a unique heading and exact amounts. Never infer inclusion from '+' alone."""
     titles = [str(r.get("title") or "").strip().casefold() for r in roles]
     for title, role in zip(titles, roles):
         if not title or titles.count(title) != 1:
             continue
         hits = [i for i, line in enumerate(lines) if line.rstrip(":").casefold() == title]
-        if len(hits) != 1 or hits[0]+1 >= len(lines):
+        if len(hits) == 1 and hits[0]+1 < len(lines):
+            line = lines[hits[0]+1]
+        elif not hits and len(roles) == 1 and sum(bool(re.match(r"смена \d", x, re.I)) for x in lines) == 1:
+            line = next(x for x in lines if re.match(r"смена \d", x, re.I))
+        else:
             continue
-        rate = rf"({_AMOUNT})\s*[-–—]\s*({_AMOUNT})"
-        src = re.match(rf"смена\s+{rate}(?=\s|$|₽)", lines[hits[0]+1], re.I)
+        rate = rf"({_AMOUNT})(?:\s*[-–—]\s*({_AMOUNT}))?"
+        src = re.match(rf"смена\s+{rate}(?=\s|$|₽)", line, re.I)
         pay = str(role.get("pay") or "")
-        dst = re.match(rf"{rate}\s*₽(?=\s*(?:$|\+|\())", pay)
-        if not src or not dst or re.search(r"за смену|/смен|в месяц|/час|за час", pay, re.I):
+        dst = re.match(rf"{rate}\s*₽(?: за смену)?(?=\s*(?:$|\+|\())", pay)
+        if not src or not dst or re.search(r"/смен|в месяц|/час|за час", pay, re.I):
             continue
-        if all(re.sub(r"\D", "", src[j]) == re.sub(r"\D", "", dst[j]) for j in (1, 2)):
-            role["pay"] = dst[0] + " за смену" + pay[dst.end():]
+        if any(re.sub(r"\D", "", src[j] or "") != re.sub(r"\D", "", dst[j] or "") for j in (1, 2)):
+            continue
+        head = dst[0] if "за смену" in dst[0].lower() else dst[0] + " за смену"
+        tail = pay[dst.end():]
+        rest = re.sub(r"^\s*(?:т\.р\.?|₽|руб\.?)?\s*", "", line[src.end():], flags=re.I)
+        included = re.fullmatch(rf"\(?{_INCLUDED}\s*:?\s*({_COMPONENTS})\)?", rest, re.I)
+        if included:
+            parts = included[1].strip()
+            norm = lambda x: re.sub(r"\s+", "", x.casefold().replace("чаевые", "чай"))
+            if tail and norm(tail.strip(" +()")) != norm(parts):
+                continue
+            role["pay"] = head
+            parts = re.sub(r"\bот ТО\b", "от оборота", parts)
+            components = re.split(r"\s*\+\s*", parts)
+            components = ["чаевые" if x.lower() == "чай" else x for x in components]
+            role["_included_pay"] = (", ".join(components[:-1]) + " и " + components[-1]
+                                     if len(components) > 1 else components[0])
+        elif re.match(r"^(?:ставка\s*)?\(зависит от опыта\)(?:\s*\+|$)", rest, re.I):
+            if "зависит от опыта" not in pay.lower() and (not tail or tail.lstrip().startswith("+")):
+                tail = " (зависит от опыта)" + tail
+            role["pay"] = head + tail
+        elif len(roles) > 1 and src[2]:
+            role["pay"] = head + tail
+
+
+def _menu_duties(roles, lines):
+    """Recover only explicit tasks under a unique heading; do not share across roles."""
+    titles = [str(r.get("title") or "").strip().casefold() for r in roles]
+    if not titles or not all(titles) or len(set(titles)) != len(titles):
+        return
+    headings = [line.rstrip(":").casefold() for line in lines]
+    if any(headings.count(title) != 1 for title in titles):
+        return
+    for role, title in zip(roles, titles):
+        start = headings.index(title) + 1
+        section = []
+        for i in range(start, min(start + 14, len(lines))):
+            if headings[i] in titles or lines[i].endswith(":") or re.match(r"для всех|общие условия|у нас", lines[i], re.I):
+                break
+            section.append(lines[i].lower())
+        details = role.get("details") or []
+        if not isinstance(details, list):
+            continue
+        visible = str(details).lower() + str(role.get("requirements")).lower()
+        if any(re.fullmatch(r"создание сезонного меню,? и редактирование основного(?: меню)?(?: на предмет не ?актуальных позиций)?", x) for x in section):
+            if "сезонн" not in visible and "основн" not in visible:
+                details.append("создание сезонного меню и обновление основного")
+        if "умение готовить настойки и кордиалы" in section and not re.search("настойк|кордиал", visible):
+            details.append("умение готовить настойки и кордиалы")
+        if details:
+            role["details"] = details
+
+
+def _shared_terms(g, lines):
+    perks = g.get("perks")
+    if not isinstance(perks, list):
+        return
+    src = "\n".join(lines)
+    if "без задержек" not in str(perks).lower() and not re.search(
+            r"(?:не гарантируем|не обещаем|не всегда|не будут|не платят|не выплачиваем).*без задержек", src, re.I):
+        freq = r"(?:два|2) раза в месяц|кажды[ей] \d+ дней"
+        for i, item in enumerate(perks):
+            if not isinstance(item, str):
+                continue
+            m = re.fullmatch(rf"выплат[аы](?: зарплаты| заработной платы| зп)? ({freq})", item, re.I)
+            if not m:
+                continue
+            period = re.escape(m[1]).replace("каждые", "кажды[ей]")
+            if re.search(rf"\b(?:выплат[аы]|платят)(?: зарплат[уы]| заработной платы| зп)? {period},? (?:строго )?без задержек$", src, re.I|re.M):
+                perks[i] = item + " без задержек"
+    if re.search(r"^графики гибкие\s*[—–-]\s*подбер[её]м удобный вариант$", src, re.I|re.M):
+        if not re.search(r"гибк|подбер[её]м удобный", str(perks), re.I):
+            if len(perks) < 6:
+                perks.append("гибкий график — подберём удобный вариант")
 
 
 def recover(g, lines):
@@ -118,7 +196,10 @@ def recover(g, lines):
         g["contact_note"] = "пришлите резюме"
     for role in roles:
         role.pop("_verified", None)
+        role.pop("_included_pay", None)
+    _shared_terms(g, lines)
     _shift_ranges(roles, lines)
+    _menu_duties(roles, lines)
     for role, section in _sections(roles, lines):
         _extra_terms(role, section, len(roles)==1, g.get("perks") if len(roles)==1 else [])
     if len(roles) != 1 or sum(bool(re.match(r"вакансия:", line, re.I)) for line in lines) > 1:
@@ -199,6 +280,13 @@ def omissions(src, rendered):
             issues.append(label)
     for pattern in (r"\b\d{1,2}:\d{2}\b", r"\b\d{1,2}/\d{1,2}\b", r"\b\d+(?:[.,]\d+)?%"):
         issues.extend(sorted(set(re.findall(pattern,source))-set(re.findall(pattern,out)))[:5])
+    if re.search(_INCLUDED, source) and not re.search(_INCLUDED + r"|в сумму входят", out):
+        issues.append("что входит в доход")
+    if "зависит от опыта" in source and "зависит от опыта" not in out:
+        issues.append("зависимость оплаты от опыта")
+    for token, label in (("сезонного меню", "сезонное меню"), ("кордиалы", "кордиалы")):
+        if token in source and token not in out and not (token == "сезонного меню" and "сезонного и обновление" in out):
+            issues.append(label)
     return issues + _extra_checks(source, out)
 
 

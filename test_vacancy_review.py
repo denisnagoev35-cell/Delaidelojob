@@ -87,3 +87,81 @@ class Review(unittest.TestCase):
         for role in roles:
             self.assertIn(role["title"] + " — " + role["pay"] + "</b>", text)
         self.assertEqual(text.count("чаевые"), 2)
+
+    def test_included_pay_variants(self):
+        for clause in ("ЗП складывается из:", "Доход состоит из", "В сумму входят", "Зарплата включает"):
+            for tail in ("", " + 8% от выручки + чай + KPI", " (8% от выручки + чай + KPI)"):
+                with self.subTest(clause=clause, tail=tail):
+                    src = f"Бариста\nСмена 4.500–5.500 ₽ ({clause} 8% от выручки + чай + KPI)"
+                    role = dict(title="Бариста", pay="4 500–5 500 ₽" + tail)
+                    text = p.assemble(dict(src=src,tags=[]),dict(positions=[role]))["text"]
+                    self.assertIn("В сумму входят 8% от выручки, чаевые и KPI", text)
+                    self.assertEqual(text.count("8%"), 1)
+                    self.assertIn("4 500–5 500 ₽ за смену", text)
+                    self.assertNotIn("что входит в доход", omissions(src, text))
+
+    def test_no_invented_components(self):
+        for line in ("+ 8% от продаж", "8% сверх ставки", "без учёта 8%", "не включает 8%", "условия обсуждаются"):
+            src = "Повар\nСмена 5 000 ₽ " + line
+            text = p.assemble(dict(src=src,tags=[]),dict(positions=[dict(title="Повар",pay="5 000 ₽ за смену")]))["text"]
+            self.assertNotIn("В сумму входят", text)
+
+    def test_conflicting_pay_is_flagged(self):
+        src = "Повар\nСмена 5 000 ₽ (доход состоит из 7% от кассы + чай)"
+        for pay in ("6 000 ₽", "5 000 ₽ + 9% от кассы", "5 000 ₽ в месяц"):
+            text = p.assemble(dict(src=src,tags=[]),dict(positions=[dict(title="Повар",pay=pay)]))["text"]
+            self.assertNotIn("В сумму входят", text)
+            self.assertIn("что входит в доход", omissions(src, text))
+
+    def test_long_roles_and_source_recovery(self):
+        src = """Бармен
+Смена 4.500-5.500 ставка (зависит от опыта) + чай + KPI
+Создание сезонного меню и редактирование основного
+Умение готовить настойки и кордиалы
+Бариста
+Смена 6.000-7.000 (ЗП складывается из: 5% от ТО бара + чай + KPI)
+Выплаты два раза в месяц без задержек
+Графики гибкие — подберём удобный вариант"""
+        roles = [dict(title="Бармен",pay="4 500–5 500 ₽ + чай + KPI",
+                      details=["опыт от 2 лет","аккуратность","знание айко","работа с гостями","учёт","инвентаризация"]),
+                 dict(title="Бариста",pay="6 000–7 000 ₽",details=["владение IIKO","опыт от 3 лет"])]
+        text = p.assemble(dict(src=src,tags=[]),dict(positions=roles,perks=["выплаты два раза в месяц"]))["text"]
+        self.assertIn("за смену (зависит от опыта)", text)
+        first, second = text.split("<b>Бариста</b>")
+        self.assertIn("сезонного", first)
+        self.assertIn("кордиалы", first)
+        self.assertNotIn("5%", first)
+        self.assertIn("В сумму входят 5% от оборота бара", second)
+        self.assertIn("без задержек", second)
+        self.assertIn("гибкий график", second.lower())
+        self.assertIn("iiko", first)
+        self.assertIn("iiko", second)
+        self.assertLessEqual(p.plain_len(text), 1024)
+
+    def test_no_false_promise(self):
+        src = "Не гарантируем выплаты 2 раза в месяц без задержек"
+        text = p.assemble(dict(src=src,tags=[]),dict(positions=[dict(title="Официант")],
+                          perks=["выплаты 2 раза в месяц"]))["text"]
+        self.assertNotIn("без задержек", text)
+
+    def test_expanded_caption_budget_and_footer(self):
+        for size in (5, 15, 30, 52, 74):
+            with self.subTest(size=size):
+                roles = [dict(title=name, pay=rate, schedule="2/2", details=[
+                    "Опыт от 2 лет", "Владение IIKO", "Работа с гостями", "Подача блюд",
+                    "Знание кассы", "Проверка зала", "Участие в обучении",
+                    "Учет расходников " + "а" * size, "Обязанность " + "я" * size])
+                    for name, rate in [("Бариста", "3 500 ₽ за смену"), ("Официант", "4 500 ₽ за смену")]]
+                g = dict(positions=roles, place="Москва, ул. Садовая, 12")
+                text = p.assemble(dict(src="Бариста и официант",tags=[]), g)["text"]
+                for value in ("3 500 ₽", "4 500 ₽", "2/2", "Садовая, 12", "iiko"):
+                    self.assertIn(value, text)
+                self.assertEqual(text.count("Оставить анкету"), 1)
+                self.assertEqual(text.count("Разместить вакансию"), 1)
+                self.assertLessEqual(p.plain_len(text), 1000)
+
+    def test_duplicate_headings_do_not_assign_percentage(self):
+        src = "Повар\nСмена 5 000 ₽ (доход состоит из 7% от кассы + чай)\nПовар\nСмена 5 000 ₽"
+        text = p.assemble(dict(src=src,tags=[]),dict(positions=[dict(title="Повар",pay="5 000 ₽")]))["text"]
+        self.assertNotIn("В сумму входят", text)
+        self.assertIn("что входит в доход", omissions(src, text))

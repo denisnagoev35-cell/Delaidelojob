@@ -42,6 +42,16 @@ class Dialogs(unittest.TestCase):
     def write(self,text):
         m.dialog(b,self.c,7,text=text)
 
+    def test_silent_buttons_and_stale_warning(self):
+        m.dialog(b,self.c,7,"home")
+        self.call.reset_mock()
+        old=self.click("alerts")
+        self.assertEqual(self.call.call_args_list[0].args,("/answers?callback_id=cb",{}))
+        self.assertIn("Подписок нет",self.screen()["text"])
+        self.call.reset_mock()
+        m.process(b,self.c,[7,"message_callback","","","old",old])
+        self.call.assert_called_once_with("/answers?callback_id=old",{"notification":"Кнопка устарела. Открой /menu."})
+
     def test_ad(self):
         m.process(b,self.c,[7,"bot_started","salary_ads1","",None,""])
         for key in ["prof=cook","reg=msk","exp=lt1"]:

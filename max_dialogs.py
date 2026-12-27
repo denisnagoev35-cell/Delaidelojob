@@ -925,7 +925,8 @@ def process(b,c,args):
         nonce,_,key=action.partition(":")
         stale=action!="home" and (nonce!=current.get("nonce") or key not in current.get("allowed",[]))
         try:
-            call("/answers?callback_id="+quote(cid,safe=""),{"notification":"Кнопка устарела. Открой /menu." if stale else "✓"})
+            answer={"notification":"Кнопка устарела. Открой /menu."} if stale else {}
+            call("/answers?callback_id="+quote(cid,safe=""),answer)
         except Exception:
             log.warning("MAX callback expired")
         if stale:

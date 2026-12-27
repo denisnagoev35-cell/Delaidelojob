@@ -107,3 +107,19 @@ class Dual(unittest.TestCase):
         self.assertEqual(self.finish(), "done")
         self.assertNotIn("notify", json.loads(req.call_args.args[1]))
         self.assertTrue(p.B.tg.call_args.kwargs["disable_notification"])
+
+    def test_max_footer(self):
+        p.B.BOT_USERNAME = "delaidelo24bot"
+        body = {"text": p.vacancy_footer()}
+        mx.placement_links(body)
+        self.assertIn('href="https://max.ru/u/f9LHodD0cOJa2X3FkCZFdtSm9WNdEhfAhYIcLBftdOsDv7hVrxGX3hVvAB8"', body["text"])
+        self.assertIn("t.me/delaidelo24bot?start=anketa", body["text"])
+        self.assertIn("t.me/delaidelojob?direct", p.vacancy_footer())
+
+    def test_legacy_and_keyboard(self):
+        button = {"type":"link","url":"https://t.me/delaidelojob?direct"}
+        body = {"text":"💼 Разместить вакансию: t.me/delaidelojob?direct",
+                "attachments":[{"type":"inline_keyboard","payload":{"buttons":[[button]]}}]}
+        mx.placement_links(body)
+        self.assertEqual(body["text"], "💼 Разместить вакансию: " + mx.PLACEMENT_URL)
+        self.assertEqual(button["url"], mx.PLACEMENT_URL)

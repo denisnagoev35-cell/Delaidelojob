@@ -44,11 +44,27 @@ def photo_payload(result):
     return {"token": token}
 
 
+PLACEMENT_URL = "https://max.ru/u/f9LHodD0cOJa2X3FkCZFdtSm9WNdEhfAhYIcLBftdOsDv7hVrxGX3hVvAB8"
+_PLACEMENT = re.compile(r"""(?<![\w./@-])(?:https?://)?t\.me/delaidelojob\?direct(?=$|[\s"'<>),.!])""", re.I)
+
+
+def placement_links(body):
+    if body.get("text"):
+        body["text"] = _PLACEMENT.sub(PLACEMENT_URL, body["text"])
+    for item in body.get("attachments") or []:
+        if item.get("type") == "inline_keyboard":
+            for row in item["payload"]["buttons"]:
+                for button in row:
+                    if _PLACEMENT.fullmatch(button.get("url", "")):
+                        button["url"] = PLACEMENT_URL
+
+
 def deliver(channel, job, download):
     try:
         body = job["body"]
         # MAX channels reject notify=false, including on retries of legacy jobs.
         body.pop("notify", None)
+        placement_links(body)
         if job["photo"]:
             if job["local"]:
                 with open(job["photo"], "rb") as f:

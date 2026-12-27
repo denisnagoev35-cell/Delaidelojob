@@ -271,14 +271,16 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
     def screen(title, options=(), step="", menu=True, profiles=None):
         nonce = secrets.token_hex(5)
         opts = list(options)
-        if action in roots:
+        in_ad_quiz = s.get("ad_entry") and s.get("flow")=="salary" and (
+            action=="salary" or action.startswith(("prof=","reg=")))
+        if action in roots and not in_ad_quiz:
             saved=draft(action)
             if saved and saved.get("pilot_mode")==get(c,"mode") and opts:
                 opts.insert(0,("↩️ Продолжить с прошлого шага","resume"))
         trail=s.get("trail",[])
         if menu and len(trail)>1 and not action.startswith("view="):
             opts.append(("⬅️ Назад","back"))
-        if menu:
+        if menu and not in_ad_quiz:
             opts.append(HOME)
         c.commit()
         buttons=[(label,a if a.startswith("https://") or a=="home" else nonce+":"+a) for label,a in opts]
@@ -289,7 +291,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
                 track_cards(c,u,ref[0],ref[1],profiles,buttons)
         if len(trail)>1 and trail[-1] not in ("remove","delete","publish","subscribed","off","input:name","input:phone") and not trail[-1].startswith("view="):
             # Persist choices, never contact details or executable confirmations.
-            keep=("flow","trail","prof","place","reg","exp","schedule","salary","consent","unit","hours","rate","shifts")
+            keep=("flow","trail","ad_entry","prof","place","reg","exp","schedule","salary","consent","unit","hours","rate","shifts")
             data={k:s[k] for k in keep if k in s}
             data["pilot_mode"]=get(c,"mode")
             c.execute("INSERT OR REPLACE INTO mx_draft VALUES(?,?,?,?)",(u,s["flow"],ts,json.dumps(data)))
@@ -335,7 +337,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
             field=action[6:]
             s["step"]=field
             text=str(s[field])
-        if action.startswith("exp=") and s["trail"][0]=="salary":
+        if (action.startswith("exp=") or action=="input:shifts") and s["trail"][0]=="salary":
             s["flow"]="salary"
         if action=="consent":
             action="professions"
@@ -354,6 +356,10 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
         return screen("Все уведомления отключены.")
     profs = {k:v["emoji"]+" "+v["name"] for k,v in b.T.PROFESSIONS.items()}
     def professions():
+        if s["flow"]=="salary" and s.get("ad_entry"):
+            return choose("💰 <b>Узнай, сколько ты можешь зарабатывать</b>\n\n"
+                          "Сравни свою ставку с предложениями в вакансиях Москвы и Подмосковья.\n\n"
+                          "Выбери свою профессию 👇","prof",profs)
         return choose("Кем хочешь работать?" if s["flow"]!="employer" else "Кого ищете?","prof",profs)
 
     if action=="home" or (not action and not s.get("step")):
@@ -374,8 +380,12 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
         c.execute("DELETE FROM mx_alerts WHERE uid=? AND kind=?",(u,action[4:]))
         return screen("Уведомления отключены.")
     if action in roots:
+        ad_entry = s.get("ad_entry",False) if replay else (
+            source.startswith("salary_") and source not in ("salary_pin","salary_site"))
         s.clear()
         s.update(flow=action,trail=[action])
+        if action=="salary" and ad_entry:
+            s["ad_entry"]=True
         if action=="form":
             if b.AN.MODE!="on" and get(c,"mode")!="pilot":
                 return screen("Анкеты пока недоступны.")
@@ -412,7 +422,8 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
     if action.startswith("prof="):
         s["prof"]=action[5:]
         if flow=="salary":
-            return choose("Где работаешь?","reg",b.T.REGIONS)
+            title="📍 <b>Где ты работаешь или планируешь работать?</b>" if s.get("ad_entry") else "Где работаешь?"
+            return choose(title,"reg",b.T.REGIONS)
         places={"msk":"Москва","any":"Москва и область"}
         if flow=="jobs":
             places["mo"]="Только область"
@@ -435,6 +446,13 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
             live=b.ZP.pick(c,s["prof"],s["reg"],s["exp"]) if b.ZP.MODE!="off" else None
             value,src=live or (p.get("range_by_exp",{}).get(s["exp"]) or p["range"],p["source"])
             title=f'<b>{profs[s["prof"]]} · {b.T.REGIONS[s["reg"]]}</b>\n{b.T.EXPERIENCE[s["exp"]]}\n\n💰 <b>{html.escape(value)}</b>\n{html.escape(src)}'
+            if s.get("ad_entry"):
+                title=(f'💰 <b>{html.escape(value)}</b>\n{html.escape(src)}\n\n'
+                       f'{profs[s["prof"]]} · {b.T.REGIONS[s["reg"]]}\nОпыт работы · {b.T.EXPERIENCE[s["exp"]]}\n\n'
+                       '<b>Тебе платят выше или ниже рынка?</b>\n'
+                       'Укажи ставку и график, чтобы сравнить оплату с вакансиями. '
+                       'Или сразу посмотри, кто сейчас нанимает.')
+                return screen(title,[("📊 Сравнить мою ставку","compare"),("🔎 Подобрать вакансии","same"),("📈 Обзор недели","week")])
             return screen(title,[("📊 Сравнить свою ставку","compare"),("🔎 Вакансии по профессии","same"),("📈 Обзор недели","week")])
         return screen("Минимальная ставка за смену в рублях? Пришли число.",[("Не важно","zero")],"salary")
     if action=="week":
@@ -466,7 +484,11 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
         if field=="shifts":
             event("Сравнение")
             snap=b.RC.current(c)
-            return screen(b.RC.report(s,snap)[0].split("\nСумму твоей ставки")[0] if snap else "Индекс ставок ещё не подготовлен.")
+            result=b.RC.report(s,snap)[0].split("\nСумму твоей ставки")[0].rstrip() if snap else "Индекс ставок ещё не подготовлен."
+            if s.get("ad_entry"):
+                return screen(result+"\n\n🔎 <b>Посмотреть вакансии?</b>\nПрофессию, регион и опыт я уже учёл. Осталось выбрать ставку и график.",
+                              [("🔎 Подобрать вакансии","same")])
+            return screen(result)
         return choose("Какой график подходит?","schedule",b.PB_SCHED_NAMES)
     if action.startswith("schedule="):
         s["schedule"]=action[9:]

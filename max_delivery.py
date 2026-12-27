@@ -118,6 +118,25 @@ def prepare(con):
         due INTEGER, result TEXT)""")
 
 
+def form_link(con,body):
+    if os.getenv("ANKETA_MODE","").strip().lower()!="on":
+        return
+    config=dict(con.execute("SELECT key,value FROM state WHERE key IN ('mx:mode','mx:bot_url','mx:tg_bot')"))
+    root=config.get("mx:bot_url","")
+    tg=config.get("mx:tg_bot","")
+    if config.get("mx:mode")!="live" or not tg or not re.fullmatch(r"https://max\.ru/[a-zA-Z0-9_]+\?start=",root):
+        return
+    old=f"https://t.me/{tg}?start=anketa"
+    new=root+"anketa_post"
+    body["text"]=body["text"].replace(f'href="{old}"',f'href="{new}"')
+    for item in body.get("attachments",[]):
+        if item.get("type")=="inline_keyboard":
+            for row in item["payload"]["buttons"]:
+                for button in row:
+                    if button.get("url")==old:
+                        button["url"]=new
+
+
 def enqueue(con, key, text, photo, local, silent, button, download, warn):
     channel = os.getenv("MAX_CHANNEL_ID", "").strip()
     if not channel and not os.getenv("MAX_BOT_TOKEN"):
@@ -132,6 +151,7 @@ def enqueue(con, key, text, photo, local, silent, button, download, warn):
             [{"type": "link", "text": label, "url": url}]]}})
     body = {"text": re.sub(r"</?tg-spoiler>| expandable(?=>)", "", text),
             "format": "html", "attachments": attachments}
+    form_link(con,body)
     job = json.dumps(dict(body=body, photo=photo, local=local))
     prepare(con)
     con.execute("INSERT OR IGNORE INTO max_delivery VALUES(?,?,?,'wait',0,0,'')",

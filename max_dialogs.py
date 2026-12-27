@@ -117,9 +117,54 @@ def summary(c, since=0):
     return lines
 
 
+def refresh_link(b,c):
+    name=call("/me")["username"].lstrip("@")
+    if not re.fullmatch(r"[a-zA-Z0-9_]+",name):
+        raise ValueError("Invalid MAX username")
+    root=f"https://max.ru/{name}?start="
+    put(c,"bot_url",root)
+    put(c,"tg_bot",b.BOT_USERNAME.lstrip("@"))
+    return root
+
+
+def links(b,c,uid):
+    if get(c,"mode")!="live":
+        return b.send(uid,"Публичный режим MAX выключен.")
+    try:
+        root=refresh_link(b,c)
+    except Exception:
+        return b.send(uid,"Не удалось получить ссылку через MAX. Повтори /maxlinks позже.")
+    form=b.AN.MODE=="on"
+    employer=b.AN.EMP_MODE=="on"
+    lines=["👋 <b>Добро пожаловать в «Делай Дело JOB»</b>",
+           "Работа и подработка в ресторанах, кафе, барах и кальянных Москвы и области.",
+           "<b>Ищешь работу?</b>",
+           f'💰 <a href="{root}salary_pin">Узнать свою ставку</a> и сравнить её с предложениями работодателей.',
+           f'🔎 <a href="{root}jobs_pin">Подобрать вакансии</a> по опыту, графику и ставке. После подбора можно включить уведомления.']
+    if form:
+        lines.append(f'📝 <a href="{root}anketa_pin">Оставить анкету</a> в MAX. Бот опубликует её в Telegram без имени и телефона.')
+    lines.extend(["<b>Поиск по профессии</b>",
+                  "#км #пкм #универсал #бармен #бариста #официант #повар #хостес #администратор #менеджер #хозперсонал",
+                  "<b>Что ещё публикуем?</b>\nПн — ТОП-10 вакансий недели\nПт — «Общепит в цифрах»\nРаз в месяц — индекс зарплат HoReCa.",
+                  "<b>Ищете сотрудника?</b>"])
+    if employer:
+        lines.append(f'🔍 <a href="{root}kandidaty_pin">Найти кандидатов</a> в MAX. Для запроса контакта понадобится Telegram.')
+    lines.append(f'📢 <a href="{api.PLACEMENT_URL}">Разместить вакансию</a>')
+    b.send(uid,"\n\n".join(lines))
+    ads=[("Яндекс Директ","salary_ya_direct"),("Telegram Ads","salary_tgads"),
+         ("Сайт","salary_site"),("Подбор с сайта","jobs_site")]
+    if form:
+        ads.append(("Анкета из вакансии","anketa_post"))
+    b.send(uid,"<b>Ссылки MAX · первый запуск</b>\n\n"+"\n\n".join(
+        f"{label}\n<code>{root}{tag}</code>" for label,tag in ads)+
+        "\n\nИсточники — /maxstats. Закреп выше отправлен только тебе."+
+        ("" if form else "\n⚠️ Публичные анкеты выключены. Проверь ANKETA_MODE.")+
+        ("" if employer else "\n⚠️ Поиск кандидатов выключен. Проверь EMP_MODE."))
+
+
 def admin(b,c,msg):
     cmd = (msg.get("text") or "").split("@")[0].strip()
-    if cmd not in ("/maxpilot","/maxoff","/maxstats","/maxon","/maxhook","/maxcheck"):
+    if cmd not in ("/maxpilot","/maxoff","/maxstats","/maxon","/maxhook","/maxcheck","/maxlinks"):
         return False
     uid = msg.get("from",{}).get("id")
     if uid not in b.ADMIN_IDS or msg.get("chat",{}).get("id") != uid:
@@ -127,7 +172,9 @@ def admin(b,c,msg):
     if not os.getenv("MAX_BOT_TOKEN"):
         b.send(uid,"Нет MAX_BOT_TOKEN.")
         return True
-    if cmd == "/maxcheck":
+    if cmd == "/maxlinks":
+        links(b,c,uid)
+    elif cmd == "/maxcheck":
         import max_check
         max_check.begin(b,c,uid)
     elif cmd == "/maxstats":
@@ -590,7 +637,7 @@ def process(b,c,args):
         if stale:
             return
     elif kind=="bot_started" or text=="/start":
-        action={"anketa":"form","kandidaty":"employer","jobs":"jobs"}.get(payload,"salary" if payload.startswith("salary") else "home")
+        action={"anketa":"form","kandidaty":"employer","jobs":"jobs"}.get(payload.partition("_")[0],"salary" if payload.startswith("salary") else "home")
     source=payload if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}",payload) else "direct"
     dialog(b,c,uid,action,text,source)
 
@@ -642,6 +689,11 @@ def worker(b):
     hook=bool(os.getenv("MAX_WEBHOOK_SECRET"))
     if hook:
         threading.Thread(target=webhook,args=(b,),daemon=True).start()
+    if get(c,"mode")=="live":
+        try:
+            refresh_link(b,c)
+        except Exception:
+            log.warning("MAX username refresh failed")
     maintenance=warned=0
     while True:
         try:

@@ -289,7 +289,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
                 track_cards(c,u,ref[0],ref[1],profiles,buttons)
         if len(trail)>1 and trail[-1] not in ("remove","delete","publish","subscribed","off","input:name","input:phone") and not trail[-1].startswith("view="):
             # Persist choices, never contact details or executable confirmations.
-            keep=("flow","trail","prof","place","reg","exp","schedule","salary","consent","unit","hours","rate","shifts")
+            keep=("flow","trail","ad_entry","prof","place","reg","exp","schedule","salary","consent","unit","hours","rate","shifts")
             data={k:s[k] for k in keep if k in s}
             data["pilot_mode"]=get(c,"mode")
             c.execute("INSERT OR REPLACE INTO mx_draft VALUES(?,?,?,?)",(u,s["flow"],ts,json.dumps(data)))
@@ -354,6 +354,10 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
         return screen("Все уведомления отключены.")
     profs = {k:v["emoji"]+" "+v["name"] for k,v in b.T.PROFESSIONS.items()}
     def professions():
+        if s["flow"]=="salary" and s.get("ad_entry"):
+            return choose("💰 <b>Узнай, сколько ты можешь зарабатывать</b>\n\n"
+                          "Сравни свою ставку с предложениями в вакансиях Москвы и Подмосковья.\n\n"
+                          "Выбери свою профессию 👇","prof",profs)
         return choose("Кем хочешь работать?" if s["flow"]!="employer" else "Кого ищете?","prof",profs)
 
     if action=="home" or (not action and not s.get("step")):
@@ -374,8 +378,12 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
         c.execute("DELETE FROM mx_alerts WHERE uid=? AND kind=?",(u,action[4:]))
         return screen("Уведомления отключены.")
     if action in roots:
+        ad_entry = s.get("ad_entry",False) if replay else (
+            source.startswith("salary_") and source not in ("salary_pin","salary_site"))
         s.clear()
         s.update(flow=action,trail=[action])
+        if action=="salary" and ad_entry:
+            s["ad_entry"]=True
         if action=="form":
             if b.AN.MODE!="on" and get(c,"mode")!="pilot":
                 return screen("Анкеты пока недоступны.")
@@ -412,7 +420,8 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
     if action.startswith("prof="):
         s["prof"]=action[5:]
         if flow=="salary":
-            return choose("Где работаешь?","reg",b.T.REGIONS)
+            title="📍 <b>Где ты работаешь или планируешь работать?</b>" if s.get("ad_entry") else "Где работаешь?"
+            return choose(title,"reg",b.T.REGIONS)
         places={"msk":"Москва","any":"Москва и область"}
         if flow=="jobs":
             places["mo"]="Только область"

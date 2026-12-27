@@ -85,3 +85,24 @@ class Journey(unittest.TestCase):
         self.assertEqual([x[0] for x in self.c.execute("SELECT kind FROM mx_events WHERE uid=7 ORDER BY rowid")],["Расчёт","Подбор","Анкета"])
         self.steps("home","form","remove","delete")
         self.assertFalse(self.c.execute("SELECT 1 FROM anketa WHERE user_id=-7").fetchone())
+
+    def test_salary_campaign_screens(self):
+        for tag in ("salary_ya_direct","salary_tgads","salary_ads1"):
+            self.update("bot_started",user={"user_id":7},payload=tag)
+            self.assertIn("Узнай, сколько",self.text)
+            self.assertIn("prof=kalyan",self.buttons)
+            self.steps("prof=kalyan")
+            self.assertIn("планируешь работать",self.text)
+            self.steps("back")
+            self.assertIn("Узнай, сколько",self.text)
+            self.steps("resume")
+            self.assertIn("планируешь работать",self.text)
+            self.steps("home","salary")
+            self.assertEqual(self.text,"Кем хочешь работать?")
+            self.steps("prof=kalyan")
+            self.assertEqual(self.text,"Где работаешь?")
+        for tag in ("salary_pin","salary_site"):
+            self.steps("!/start "+tag)
+            self.assertEqual(self.text,"Кем хочешь работать?")
+        self.steps("!/start salary_ya_direct")
+        self.assertIn("Узнай, сколько",self.text)

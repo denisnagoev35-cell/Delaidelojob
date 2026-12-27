@@ -33,6 +33,17 @@ def upload(image):
                    "multipart/form-data; boundary=" + sep, False)
 
 
+def photo_payload(result):
+    token = result.get("token")
+    if not token:
+        photos = result.get("photos") or {}
+        if isinstance(photos, dict) and len(photos) == 1:
+            token = next(iter(photos.values())).get("token")
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("missing image token")
+    return {"token": token}
+
+
 def deliver(channel, job, download):
     try:
         body = job["body"]
@@ -42,7 +53,7 @@ def deliver(channel, job, download):
                     data = f.read()
             else:
                 data = download(job["photo"], tries=1)
-            body["attachments"].insert(0, {"type": "image", "payload": upload(data)})
+            body["attachments"].insert(0, {"type": "image", "payload": photo_payload(upload(data))})
         if not body.get("attachments"):
             body.pop("attachments", None)
         payload = json.dumps(body, ensure_ascii=False).encode()
@@ -59,9 +70,16 @@ def deliver(channel, job, download):
             for secret in (os.getenv("MAX_BOT_TOKEN"), os.getenv("BOT_TOKEN")):
                 if secret:
                     msg = msg.replace(secret, "***")
-            msg = re.sub(r"https?://\S+|\S{32,}|\d{7,}", "***", " ".join(msg.split()))[:240]
+            msg = re.sub(r"https?://\S+|[A-Za-z0-9_=-]{32,}|\d{7,}", "***", " ".join(msg.split()))[:240]
         except Exception:
             code, msg = None, str(e.code)
+        if (code == "attachment.not.ready" or "attachment.file.not.processed" in msg) and job.get("photo"):
+            if not job.get("_waited"):
+                job["_waited"] = True
+                job["photo"] = None
+                time.sleep(3)
+                return deliver(channel, job, download)
+            return "retry", msg
         if code == "attachment.not.ready" or e.code == 429:
             return "retry", msg
         return ("error" if 400 <= e.code < 500 else "uncertain"), msg

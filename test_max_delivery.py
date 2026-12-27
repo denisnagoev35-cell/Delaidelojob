@@ -54,7 +54,7 @@ class Dual(unittest.TestCase):
 
     @patch.object(mx, "request", return_value={"message":{"body":{"mid":"ok"}}})
     @patch.object(p, "download", side_effect=[OSError(), b"photo"])
-    @patch.object(mx, "upload", return_value={"photos":{}})
+    @patch.object(mx, "upload", return_value={"photos":{"123":{"token":"cover"}}})
     def test_only_max_retries(self, upload, download, req):
         p.publish(self.db, 1, 1, 9, {"text":"hello","cover":"src","photo":"abc"})
         self.assertEqual(self.finish(), "wait")
@@ -76,5 +76,21 @@ class Dual(unittest.TestCase):
         from urllib.error import HTTPError
         err = HTTPError("url", 400, "", {}, io.BytesIO(b'{"code":"bad","message":"invalid format test"}'))
         with patch.object(mx, "request", side_effect=err):
+            self.addCleanup(err.close)
             self.assertEqual(mx.deliver("-1", {"body":{"attachments":[]}, "photo":None}, None),
                              ("error", "400 bad invalid format ***"))
+
+    def test_photo(self):
+        for result in [{"photos":{"1":{"token":"ok"}}}, {"token":"ok","extra":3}]:
+            self.assertEqual(mx.photo_payload(result), {"token":"ok"})
+        with self.assertRaises(ValueError):
+            mx.photo_payload({"photos":{}})
+
+    def test_payload_detail(self):
+        import io
+        from urllib.error import HTTPError
+        err = HTTPError("url", 400, "", {}, io.BytesIO(b'{"code":"proto.payload","message":"errors.process.attachment.image.invalid"}'))
+        self.addCleanup(err.close)
+        with patch.object(mx, "request", side_effect=err):
+            self.assertEqual(mx.deliver("-1", {"body":{}, "photo":None}, None),
+                             ("error", "400 proto.payload errors.process.attachment.image.invalid"))

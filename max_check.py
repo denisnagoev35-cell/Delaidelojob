@@ -6,6 +6,28 @@ from contextlib import closing
 import max_dialogs as mx
 
 
+def temporary(c,uid,message,platform="tg"):
+    if not isinstance(message,dict):
+        return
+    mid=message.get("message_id") if platform=="tg" else message.get("message",{}).get("body",{}).get("mid")
+    if mid:
+        with c:
+            c.execute("INSERT OR REPLACE INTO mx_test_cleanup VALUES(?,?,?,?)",(platform,uid,str(mid),mx.now()+900))
+
+
+def cleanup(b,c):
+    for platform,uid,mid in c.execute("SELECT platform,uid,mid FROM mx_test_cleanup WHERE due<=? LIMIT 2",(mx.now(),)).fetchall():
+        try:
+            if platform=="tg":
+                b.remove_prompt(uid,int(mid))
+            else:
+                mx.api.request(mx.api.API+"/messages?message_id="+mx.quote(mid,safe=""),None,method="DELETE")
+        except Exception:
+            mx.log.info("Test card cleanup unavailable")
+        with c:
+            c.execute("DELETE FROM mx_test_cleanup WHERE platform=? AND uid=? AND mid=?",(platform,uid,mid))
+
+
 def profile():
     return dict(prof="kalyan", exp="lt1", place="msk", salary=6000, sched="shift")
 
@@ -18,7 +40,7 @@ def begin(b,c,admin):
     record=dict(admin=admin,uid=int(pilot),token=secrets.token_hex(10),
                 expires=mx.now()+900,step="pending")
     mx.put(c,"check",json.dumps(record))
-    b.send(admin,"🧪 Проверь MAX. Придут тестовая вакансия и анкета. Нажми кнопку под анкетой. На проверку есть 15 минут.")
+    temporary(c,admin,b.send(admin,"🧪 Проверь MAX. Придут тестовая вакансия и анкета. Нажми кнопку под анкетой. На проверку есть 15 минут."))
 
 
 def take(b,c,stage,next_stage,uid=None,admin=None,token=None):
@@ -60,7 +82,7 @@ def run(b,c):
     try:
         with closing(b.db_connect(":memory:")) as sandbox:
             seed(b,sandbox,r["uid"],mx.now())
-            sent=mx.alerts(b,sandbox,probe=r)
+            sent=mx.alerts(b,sandbox,probe=dict(r,cleanup=lambda msg: temporary(c,r["uid"],msg,"max")))
         if sent!={"jobs","employer"}:
             raise RuntimeError("Incomplete matches")
         take(b,c,"running","preview",token=r["token"])
@@ -77,7 +99,7 @@ def preview(b,c,uid,token,cid):
         pass
     if r:
         markup=b.kb([[("🧪 Проверить запрос контакта","mxcheck:"+token)]])
-        b.AN.post(r["admin"],profile(),None,True,pilot_markup=markup)
+        temporary(c,r["admin"],b.AN.post(r["admin"],profile(),None,True,pilot_markup=markup))
 
 
 def contact(b,c,cq):
@@ -88,8 +110,9 @@ def contact(b,c,cq):
     b._answer(cq["id"],None if r else "Проверка устарела или уже выполнена.")
     if r:
         try:
-            mx.send(r["uid"],"🧪 Тест · твоей анкетой заинтересовались!\nЗаведение — кофейня «Пример».\nКонтакты не передавались.")
+            result=mx.send(r["uid"],"🧪 Тест · твоей анкетой заинтересовались!\nЗаведение — кофейня «Пример».\nКонтакты не передавались.")
         except Exception:
             b.send(admin,"⚠️ MAX не подтвердил уведомление о запросе контакта.")
             return
-        b.send(admin,"✅ MAX принял уведомление о запросе контакта. Проверь его в диалоге. Публикаций в общем чате не было.")
+        temporary(c,r["uid"],result,"max")
+        temporary(c,admin,b.send(admin,"✅ MAX принял уведомление о запросе контакта. Проверь его в диалоге. Публикаций в общем чате не было."))

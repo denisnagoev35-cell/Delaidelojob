@@ -247,6 +247,12 @@ def my_anketa(con, uid):
                        (uid,)).fetchone()
 
 
+def dismiss_phone_keyboard(chat,text):
+    sent=B.tg("sendMessage",chat_id=chat,text=text,reply_markup={"remove_keyboard":True})
+    if isinstance(sent,dict) and sent.get("message_id"):
+        B.remove_prompt(chat,sent["message_id"])
+
+
 def pause_form(con, uid, chat, mid):
     if chat != uid:
         return
@@ -257,7 +263,7 @@ def pause_form(con, uid, chat, mid):
     d = st_get(con, f"an:{uid}")
     if d.get("_screen") and d.get("consent") and d.get("_mid") == mid:
         if d.pop("wait", None) == "phone":
-            B.tg("sendMessage", chat_id=chat, text="Ввод номера отменён.", reply_markup={"remove_keyboard": True})
+            dismiss_phone_keyboard(chat,"Ввод номера отменён.")
         d["_paused"] = True
         st_set(con, f"an:{uid}", d)
 
@@ -333,7 +339,7 @@ def callback(con, cq, uid, chat_id, mid, data):
             return
         prev = form_back(d)
         if d.get("wait") == "phone":
-            B.tg("sendMessage", chat_id=chat_id, text="Ввод номера отменён.", reply_markup={"remove_keyboard": True})
+            dismiss_phone_keyboard(chat_id,"Ввод номера отменён.")
             prev = "contact"
         if prev:
             form_screen(uid, chat_id, d, prev)
@@ -348,7 +354,7 @@ def callback(con, cq, uid, chat_id, mid, data):
             B.edit(chat_id, mid, B.welcome(con, uid), B.home_kb(con, uid))
             return
         if d.get("wait") == "phone":
-            B.tg("sendMessage", chat_id=chat_id, text="Ввод номера отменён.", reply_markup={"remove_keyboard": True})
+            dismiss_phone_keyboard(chat_id,"Ввод номера отменён.")
         st_set(con, f"an:{uid}", None)
         text = ("Изменения отменены. Опубликованная анкета осталась без изменений."
                 if my_anketa(con, uid) else "Заполнение отменено. Анкета не сохранена.")
@@ -501,7 +507,7 @@ def on_message(con, msg):
             return True
         d["phone"] = "+" + c["phone_number"].lstrip("+")
         d.pop("wait", None)
-        B.tg("sendMessage", chat_id=chat, text="✅ Номер получил.", reply_markup={"remove_keyboard": True})
+        dismiss_phone_keyboard(chat,"✅ Номер получил.")
         preview(con, uid, chat, d)
         st_set(con, f"an:{uid}", d)
     return True
@@ -696,7 +702,7 @@ def applicant_notice(uid, text, markup=None):
     if uid < 0:
         import max_dialogs
         return max_dialogs.notify(uid, text)
-    return B.send(uid,text,markup)
+    return B.send(uid,text,markup or B.kb([[("🏠 В меню","bottom:menu")]]))
 
 
 def recover_admin(con,chat,args):
@@ -1222,7 +1228,7 @@ def emp_city(con, msg):
 
 def emp_card_kb(aid):
     return B.kb([[("📩 Связаться", f"ae:c:{aid}")],
-                 [("⚙️ Изменить запрос", "ae:new"), ("🔕 Выключить", "ae:off")]])
+                 [("⚙️ Изменить запрос", "ae:new"), ("🔕 Выключить", "ae:off")], [("🏠 В меню","bottom:menu")]])
 
 
 def emp_deliver(con, sub, row, d, force=False):

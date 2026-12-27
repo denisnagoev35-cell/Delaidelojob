@@ -17,6 +17,8 @@ import max_delivery as api
 log = logging.getLogger(__name__)
 HOME = ("🏠 Главное меню", "home")
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS mx_test_cleanup(platform TEXT,uid INTEGER,mid TEXT,due INTEGER,PRIMARY KEY(platform,uid,mid));
+CREATE TABLE IF NOT EXISTS mx_draft(uid INTEGER, flow TEXT, saved INTEGER, data TEXT, PRIMARY KEY(uid,flow));
 CREATE TABLE IF NOT EXISTS mx_people(uid INTEGER PRIMARY KEY, source TEXT, first_seen INTEGER,
  last_seen INTEGER, dialog TEXT DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS mx_events(uid INTEGER, ts INTEGER, kind TEXT);
@@ -61,12 +63,13 @@ def send(uid, text, buttons=()):
                 message_body(text,buttons))
 
 
-def menu_screen(c,uid,text,buttons):
+def menu_screen(c,uid,text,buttons,*,lower=False):
     # Only IDs returned by our own menu sends are eligible for edits.
     key="menu:"+str(uid)
     saved=json.loads(get(c,key,"{}"))
     mid=saved.get("mid")
-    if mid and now()-saved["created"] < 7*86400-60:
+    previous=mid
+    if mid and not lower and now()-saved["created"] < 7*86400-60:
         payload=message_body(text,buttons)
         payload["notify"]=False
         payload.setdefault("attachments",[])
@@ -95,6 +98,13 @@ def menu_screen(c,uid,text,buttons):
     if isinstance(mid,str) and mid:
         stamp=now()
         put(c,key,json.dumps({"mid":mid,"created":stamp}))
+        if lower and previous and previous!=mid:
+            try:
+                api.request(api.API+"/messages?message_id="+quote(previous,safe=""),None,method="DELETE")
+                c.execute("DELETE FROM mx_cards WHERE mid=?",(previous,))
+                c.commit()
+            except Exception:
+                log.info("Could not retire prior MAX menu")
         return mid,stamp
 
 
@@ -239,14 +249,21 @@ def admin(b,c,msg):
     return True
 
 
-def dialog(b,c,u,action="",text="",source="direct"):
+def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
     ts = now()
     c.execute("INSERT OR IGNORE INTO mx_people(uid,source,first_seen,last_seen) VALUES(?,?,?,?)",(u,source,ts,ts))
     raw,last = c.execute("SELECT dialog,last_seen FROM mx_people WHERE uid=?",(u,)).fetchone()
     s = json.loads(raw) if last>ts-86400 else {}
     c.commit()
+    lower=lower or bool(text)
+    replay=False
+    roots=("salary","jobs","form","employer")
+    def draft(flow):
+        row=c.execute("SELECT data FROM mx_draft WHERE uid=? AND flow=? AND saved>?",(u,flow,ts-86400)).fetchone()
+        return json.loads(row[0]) if row else None
+
     def event(kind):
-        if get(c,"mode")=="pilot":
+        if replay or get(c,"mode")=="pilot":
             return
         c.execute("INSERT INTO mx_events VALUES(?,?,?)",(u,ts,kind))
         c.commit()
@@ -254,15 +271,28 @@ def dialog(b,c,u,action="",text="",source="direct"):
     def screen(title, options=(), step="", menu=True, profiles=None):
         nonce = secrets.token_hex(5)
         opts = list(options)
+        if action in roots:
+            saved=draft(action)
+            if saved and saved.get("pilot_mode")==get(c,"mode") and opts:
+                opts.insert(0,("↩️ Продолжить с прошлого шага","resume"))
+        trail=s.get("trail",[])
+        if menu and len(trail)>1 and not action.startswith("view="):
+            opts.append(("⬅️ Назад","back"))
         if menu:
             opts.append(HOME)
         c.commit()
         buttons=[(label,a if a.startswith("https://") or a=="home" else nonce+":"+a) for label,a in opts]
-        ref=menu_screen(c,u,title,buttons)
+        ref=menu_screen(c,u,title,buttons,lower=lower)
         if ref:
             c.execute("DELETE FROM mx_cards WHERE mid=?",(ref[0],))
             if profiles:
                 track_cards(c,u,ref[0],ref[1],profiles,buttons)
+        if len(trail)>1 and trail[-1] not in ("remove","delete","publish","subscribed","off","input:name","input:phone") and not trail[-1].startswith("view="):
+            # Persist choices, never contact details or executable confirmations.
+            keep=("flow","trail","prof","place","reg","exp","schedule","salary","consent","unit","hours","rate","shifts")
+            data={k:s[k] for k in keep if k in s}
+            data["pilot_mode"]=get(c,"mode")
+            c.execute("INSERT OR REPLACE INTO mx_draft VALUES(?,?,?,?)",(u,s["flow"],ts,json.dumps(data)))
         s.update(step=step, nonce=nonce, allowed=[a for _,a in opts if not a.startswith("https://")])
         c.execute("UPDATE mx_people SET dialog=?, last_seen=? WHERE uid=?", (json.dumps(s),ts,u))
         c.commit()
@@ -275,6 +305,7 @@ def dialog(b,c,u,action="",text="",source="direct"):
         c.execute("INSERT OR REPLACE INTO mx_alerts VALUES(?,?,?,?)",
                   (u,kind,json.dumps({k:s[k] for k in fields}),cursor))
         c.commit()
+        s.setdefault("trail",[]).append("subscribed")
         return screen("🔔 Подписка включена. Управление — в разделе «Уведомления».")
 
     if action and action not in ("home","salary","form","jobs","employer","alerts"):
@@ -282,12 +313,45 @@ def dialog(b,c,u,action="",text="",source="direct"):
         if nonce!=s.get("nonce") or key not in s.get("allowed",[]):
             return
         action = key
+    if text in ("/menu","/start"):
+        action="home"
+    if action=="resume":
+        saved=draft(s.get("flow"))
+        if saved and saved.get("pilot_mode")==get(c,"mode"):
+            s=saved
+            replay=True
+        else:
+            action="home"
+    if action=="back":
+        if len(s.get("trail",[]))>1:
+            s["trail"].pop()
+            replay=True
+        else:
+            action="home"
+    if replay:
+        action=s["trail"][-1]
+        s["step"]=""
+        if action.startswith("input:"):
+            field=action[6:]
+            s["step"]=field
+            text=str(s[field])
+        if action.startswith("exp=") and s["trail"][0]=="salary":
+            s["flow"]="salary"
+        if action=="consent":
+            action="professions"
+    elif action in ("home","alerts") or text=="/stop":
+        s.clear()
+    elif action.startswith("off="):
+        s["trail"]=["alerts","off"]
+    elif action.startswith("schedule=") and (s.get("trail") or [""])[-1].startswith("view="):
+        s["trail"].pop()
+        replay=True
+    elif action and action not in roots and action not in ("zero","subjobs","subemp","weekly"):
+        s.setdefault("trail",[]).append(action)
     if text=="/stop":
         c.execute("DELETE FROM mx_alerts WHERE uid=?",(u,))
         s.clear()
         return screen("Все уведомления отключены.")
-    if text in ("/start","/menu"):
-        action = "home"
     profs = {k:v["emoji"]+" "+v["name"] for k,v in b.T.PROFESSIONS.items()}
     def professions():
         return choose("Кем хочешь работать?" if s["flow"]!="employer" else "Кого ищете?","prof",profs)
@@ -309,9 +373,9 @@ def dialog(b,c,u,action="",text="",source="direct"):
     if action.startswith("off="):
         c.execute("DELETE FROM mx_alerts WHERE uid=? AND kind=?",(u,action[4:]))
         return screen("Уведомления отключены.")
-    if action in ("salary","jobs","employer","form"):
+    if action in roots:
         s.clear()
-        s["flow"]=action
+        s.update(flow=action,trail=[action])
         if action=="form":
             if b.AN.MODE!="on" and get(c,"mode")!="pilot":
                 return screen("Анкеты пока недоступны.")
@@ -333,9 +397,12 @@ def dialog(b,c,u,action="",text="",source="direct"):
     if action=="delete":
         if get(c,"mode")!="live":
             return screen("Снятие недоступно в тесте.")
+        c.execute("DELETE FROM mx_draft WHERE uid=? AND flow='form'",(u,))
         ok=b.AN.delete_all(c,-u)
         s.clear()
         return screen("Анкета снята." if ok else "Данные удалены. Снятие публикации ещё проверяется.")
+    if action=="professions":
+        return professions()
     if action=="consent":
         s["consent"]=ts
         return professions()
@@ -389,6 +456,8 @@ def dialog(b,c,u,action="",text="",source="direct"):
         n="0" if action=="zero" else text.replace(" ","")
         if not re.fullmatch(r"[0-9]{1,7}",n) or not lo<=int(n)<=hi:
             return screen(f"Введи целое число от {lo} до {hi}.",step=field)
+        if not replay:
+            s.setdefault("trail",[]).append("input:"+field)
         s[field]=int(n)
         if field=="rate":
             return screen("Сколько часов в смене?",step="hours")
@@ -427,12 +496,15 @@ def dialog(b,c,u,action="",text="",source="direct"):
     if s.get("step")=="name":
         if not b.AN.NAME_RE.fullmatch(text):
             return screen("Напиши имя без цифр и ссылок.",step="name")
+        if not replay:
+            s.setdefault("trail",[]).append("input:name")
         s["name"]=text.title()
         return screen("Введи свой номер телефона с +7. В публикации его не будет.",step="phone")
     if s.get("step")=="phone":
         phone=re.sub(r"[\s()-]","",text)
         if not re.fullmatch(r"(?:\+7|8)\d{10}",phone):
             return screen("Проверь номер. Нужен формат +7 и ещё 10 цифр.",step="phone")
+        s.setdefault("trail",[]).append("input:phone")
         s["phone"]="+7"+phone[-10:]
         s["sched"]=s["schedule"]
         pilot=get(c,"mode")=="pilot"
@@ -444,6 +516,7 @@ def dialog(b,c,u,action="",text="",source="direct"):
         if get(c,"mode") not in ("pilot","live") or pilot!=s["pilot"] or not (pilot or b.AN.MODE=="on"):
             return screen("Режим изменился. Открой анкету заново.")
         d={k:s[k] for k in ("prof","exp","place","salary","sched","name","phone","consent")}
+        c.execute("DELETE FROM mx_draft WHERE uid=? AND flow='form'",(u,))
         d.update(uid=-u,platform="max",consent_v=b.AN.CONSENT_VERSION)
         s.clear()
         c.execute("UPDATE mx_people SET dialog='{}' WHERE uid=?",(u,))
@@ -617,7 +690,9 @@ def alerts(b,c,*,probe=None):
                 text=re.sub(r"<a [^>]+>(.*?) · Telegram</a>", r"\1", text)
                 text=text.replace("Анкеты · контакт через Telegram","Новая анкета")
                 buttons=[("Отправить тестовую анкету в Telegram","check:"+probe["token"])] if kind=="employer" else []
-                send(uid,"🧪 Тест · "+text.strip(),buttons)
+                response=send(uid,"🧪 Тест · "+text.strip(),buttons)
+                if "cleanup" in probe:
+                    probe["cleanup"](response)
                 sent.add(kind)
                 continue
             try:
@@ -701,6 +776,8 @@ def process(b,c,args):
     elif kind=="bot_started" or text=="/start":
         action={"anketa":"form","kandidaty":"employer","jobs":"jobs"}.get(payload.partition("_")[0],"salary" if payload.startswith("salary") else "home")
     source=payload if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}",payload) else "direct"
+    if (kind=="bot_started" or (cid and action=="home")) and get(c,"menu:"+str(uid)):
+        return dialog(b,c,uid,action,text,source,lower=True)
     dialog(b,c,uid,action,text,source)
 
 
@@ -760,6 +837,9 @@ def worker(b):
     while True:
         try:
             mode=get(c,"mode","off")
+            if c.execute("SELECT 1 FROM mx_test_cleanup WHERE due<=? LIMIT 1",(now(),)).fetchone():
+                import max_check
+                max_check.cleanup(b,c)
             if mode=="off" or (mode=="live" and (not hook or get(c,"verified")!=hook_id())):
                 time.sleep(2)
                 continue
@@ -783,6 +863,7 @@ def worker(b):
             if now()-maintenance>=60:
                 maintenance=now()
                 with c:
+                    c.execute("DELETE FROM mx_draft WHERE saved<=?",(now()-86400,))
                     c.execute("DELETE FROM mx_seen WHERE ts<?",(now()-7*86400,))
                     c.execute("UPDATE mx_people SET dialog='{}' WHERE last_seen<? AND dialog!='{}'",(now()-86400,))
                 refresh_cards(b,c)

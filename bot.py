@@ -20,6 +20,7 @@ import urllib.parse
 
 import max_dialogs as MX
 import threading
+from contextvars import ContextVar
 import anketa as AN
 import digest as DG
 import invite as IV
@@ -194,9 +195,37 @@ def send(chat_id, text, markup=None):
               disable_web_page_preview=True, reply_markup=markup)
 
 
+_menu_input = ContextVar("menu_input", default=None)
+
+
+def after_input(msg, fn, *args):
+    """Move only the current interactive prompt, never unrelated broadcasts."""
+    uid = msg["from"]["id"]
+    marker = _menu_input.set((uid, msg.get("message_id")) if msg["chat"]["id"] == uid else None)
+    try:
+        return fn(*args)
+    finally:
+        _menu_input.reset(marker)
+
+
+def remove_prompt(uid, mid):
+    if not mid or uid <= 0:
+        return
+    try:
+        tg("deleteMessage",chat_id=uid,message_id=mid)
+    except TgError:
+        log.info("Could not remove old private prompt")
+
+
 def edit(chat_id, message_id, text, markup=None, *, strict=False):
     if not message_id:
         return send(chat_id, text, markup)
+    entry = _menu_input.get()
+    if entry and entry[0] == chat_id and entry[1] and message_id < entry[1] and markup:
+        sent = send(chat_id,text,markup)
+        if isinstance(sent,dict) and sent.get("message_id",0)>entry[1]:
+            remove_prompt(chat_id,message_id)
+        return sent
     try:
         return tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text,
                   parse_mode="HTML", disable_web_page_preview=True, reply_markup=markup)
@@ -967,6 +996,15 @@ def on_stats(con, msg):
         send(msg["chat"]["id"], chunk)
 
 
+def bottom_menu(con,uid):
+    draft=AN.st_get(con,f"an:{uid}")
+    AN.pause_form(con,uid,uid,draft.get("_mid"))
+    AN.st_set(con,f"ac:{uid}",None)
+    pb_leave_city(con,uid)
+    RC.clear(uid)
+    return send(uid,welcome(con,uid),home_kb(con,uid))
+
+
 def on_callback(con, cq):
     uid = cq["from"]["id"]
     data = cq.get("data", "")
@@ -976,6 +1014,11 @@ def on_callback(con, cq):
     actions = [item.get("callback_data", "")
                for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []) for item in row]
     from_full = any(a.startswith("pb:quick:full:") for a in actions)
+    if data=="bottom:menu":
+        _answer(cq["id"])
+        if chat_id==uid:
+            return bottom_menu(con,uid)
+        return
     if data.startswith("mxcheck:"):
         import max_check
         return max_check.contact(sys.modules[__name__],con,cq)
@@ -1914,7 +1957,7 @@ def vac_line(r):
 
 def sub_kb(menu=False):
     return kb([[("⚙️ Изменить запрос", "sb:edit"), ("🔕 Отписаться", "sb:off")],
-               [("📢 Все вакансии", CHANNEL_INVITE)]] + ([nav_row("nav:jobs")] if menu else []))
+               [("📢 Все вакансии", CHANNEL_INVITE)]] + ([nav_row("nav:jobs")] if menu else [[("🏠 В меню","bottom:menu")]]))
 
 
 def sub_callback(con, uid, chat_id, mid, data, *, menu=False):
@@ -2438,20 +2481,26 @@ def handle(con, upd):
         set_pending_blocked(con, uid, False)
     if text.startswith("/"):
         RC.clear(uid)
-    if text.startswith("/start"):
+    if text=="/start":
+        draft = AN.st_get(con,f"an:{uid}")
+        AN.pause_form(con,uid,uid,draft.get("_mid"))
+        AN.st_set(con,f"ac:{uid}",None)
+    if text == "/menu":
+        bottom_menu(con,uid)
+    elif text.startswith("/start"):
         on_start(con, msg)
     elif text.split()[:1] == ["/anketa"] and AN.enabled():
         if get_user(con, uid):
             touch_user(con, uid)
             RM.record_flow(con, uid, "other")
         AN.start(con, uid, msg["chat"]["id"])
-    elif AN.enabled() and AN.waiting(con, uid) and not text.startswith("/") and AN.on_message(con, msg):
+    elif AN.enabled() and AN.waiting(con, uid) and not text.startswith("/") and after_input(msg, AN.on_message, con, msg):
         if get_user(con, uid):
             touch_user(con, uid)
             RM.record_flow(con, uid, "other")
     elif IV.waiting(con, uid) and not text.startswith("/") and IV.on_message(con, msg):
         pass
-    elif RC.message(sys.modules[__name__], con, uid, text, msg.get("message_id")):
+    elif after_input(msg, RC.message, sys.modules[__name__], con, uid, text, msg.get("message_id")):
         pass
     elif PO.allowed(uid) and PO.on_message(con, msg):
         pass
@@ -2460,7 +2509,7 @@ def handle(con, upd):
     elif msg["from"]["id"] in ADMIN_IDS and text.startswith("/"):
         on_admin(con, msg, text)
     elif podbor_allowed(msg["from"]["id"]) and pb_get(con, msg["from"]["id"]).get("wait") == "city":
-        pb_city_text(con, msg, text)
+        after_input(msg, pb_city_text, con, msg, text)
     else:
         new_user = get_user(con, uid) is None
         touch_user(con, uid)
@@ -2490,7 +2539,7 @@ def main():
     RC.bootstrap(con)
     MX.start(sys.modules[__name__],con)
     try:   # меню команд у кнопки «/» в Telegram
-        cmds = [{"command": "start", "description": "Главное меню"}]
+        cmds = [{"command": "menu", "description": "Показать меню внизу"}, {"command": "start", "description": "Главное меню"}]
         if AN.enabled():
             cmds.append({"command": "anketa", "description": "Моя анкета: заполнить, изменить, удалить"})
         tg("setMyCommands", commands=cmds)

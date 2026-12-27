@@ -51,3 +51,39 @@ class Review(unittest.TestCase):
         text = p.assemble(dict(src=src,tags=[]),dict(positions=[dict(title="Официант",pay="350 ₽ за час")]))["text"]
         for x in ("18:30","320 рублей","Медкнижка"):
             self.assertIn(x,text)
+
+    def test_choice_from_source_and_complete_addresses(self):
+        rows = ["м. Северная — Улица Первая, 10, стр. 2",
+                "м. Южная — Улица Вторая, 20",
+                "м. Западная — Длинный Бульвар, 35"]
+        src = "Набор в Москве\nТри заведения на выбор:\n" + "\n".join(rows)
+        for place in ["Москва", "; ".join(rows), "; ".join("Москва, " + x.replace(" — ", ", ") for x in rows)]:
+            g = dict(venue="Кафе Тест", place=place, positions=[dict(title="Бармен")])
+            text = p.assemble(dict(src=src, tags=[]), g)["text"]
+            self.assertIn("Три заведения на выбор:", text)
+            self.assertEqual(text.count("Москва"), 1)
+            for row in rows:
+                self.assertEqual(text.count("📍 " + row), 1)
+            self.assertNotIn("…", text)
+
+    def test_different_cities_without_choice(self):
+        place = "Москва, ул. Садовая, 10; Видное, ул. Полевая, 20"
+        text = p.render(dict(place=place, positions=[dict(title="Повар")]), [], [])
+        self.assertIn("Москва, ул. Садовая, 10\n📍 Видное, ул. Полевая, 20", text)
+        self.assertNotIn("на выбор", text)
+
+    def test_shift_range_only_for_matching_role(self):
+        src = "Бариста\nСмена 3.500-4.500 ставка\nПовар\nСмена 5.000-6.000 ставка"
+        g = dict(positions=[dict(title="Бариста", pay="3 500–4 500 ₽ + чай"),
+                            dict(title="Повар", pay="5 000–6 500 ₽")])
+        text = p.assemble(dict(src=src, tags=[]), g)["text"]
+        self.assertIn("3 500–4 500 ₽ за смену + чай", text)
+        self.assertNotIn("6 500 ₽ за смену", text)
+
+    def test_percentage_basis_in_each_heading(self):
+        roles = [dict(title=title, pay=f"1 800 ₽ за выход + 8% от продаж {basis} кассы + чаевые")
+                 for title, basis in [("Бариста", "кофейной"), ("Бармен", "барной")]]
+        text = p.render(dict(positions=roles, perks=["чаевые"]), [], [])
+        for role in roles:
+            self.assertIn(role["title"] + " — " + role["pay"] + "</b>", text)
+        self.assertEqual(text.count("чаевые"), 2)

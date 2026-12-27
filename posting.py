@@ -622,6 +622,13 @@ def split_pay(pay, extra=0):
     tr = trial_last(pay)
     if tr:
         return tr
+    # Keep short additive pay formulas intact, including the basis of the percentage.
+    if len(pay) <= 65 and re.fullmatch(
+            r"\d[\d –—-]* ₽ за смену(?: \(зависит от опыта\))? \+ ча(?:й|евые) \+ KPI", pay, re.I):
+        return pay, ""
+    if len(pay) <= 75 and re.fullmatch(
+            r"\d[\d ]* ₽ за (?:выход|смену) \+ \d+(?:[.,]\d+)?% (?:от|с) [а-яё ]+ \+ чаевые", pay, re.I):
+        return pay, ""
     if len(pay) <= (PAY_HEAD + extra):
         return pay, ""
     # куски: по «,» «;» вне скобок, по « + » и по скобкам «(…)»
@@ -793,17 +800,32 @@ def render(g, tags, conts, cut=0):
     venue = re.sub(r"[\'\"„“”]([^\'\"„“”]+)[\'\"„“”]", r"«\1»", venue)   # 'MASKOFF' → «MASKOFF»
     if venue and "«" not in venue:
         venue = f"«{venue}»"                                             # уже есть «…» внутри — не оборачиваем
+    if venue and not venue.startswith("«"):
+        venue = _cap(venue)
     marked = re.findall(r"(?m)^[ \t]*Ⓜ️?\s*([^,\n]+),", g.get("_src", ""))
     for station in marked:
         place = re.sub(r"(^|;\s*)" + re.escape(station.strip()) + r"(?=,)",
                        lambda m: m[1] + "м. " + _cap(station.strip().lower()), place, flags=re.I)
     place = PB.restore_city(place, g.get("_src", ""))
-    place = _cut(short_place(re.sub(r"\bметро\s+", "м. ", place, flags=re.I)), 110)
-    where = " · ".join(x for x in (_cap(venue) if venue and not venue.startswith("«") else venue, place) if x)
-    if where:
-        lines.append("📍 " + re.sub(r";\s*(?=м\. )", "\n📍 ", e(where)))
-    for address in g.get("_places", [])[1:]:
-        lines.append("📍 " + e(address))
+    place = re.sub(r"\bметро\s+", "м. ", place, flags=re.I)
+    addresses = [part.strip() for part in place.split(";") if part.strip()]
+    addresses.extend(g.get("_places", [])[1:])
+    if len(addresses) > 1:
+        # Split before shortening. A shared limit used to cut off the last house number.
+        city = ""
+        if all(re.match(r"Москва,\s*", x, re.I) for x in addresses):
+            city = "Москва"
+            addresses = [re.sub(r"^Москва,\s*", "", x, flags=re.I) for x in addresses]
+        where = " · ".join(filter(None, (venue, city)))
+        if where:
+            lines.append("📍 " + e(where))
+        if g.get("_place_choice"):
+            lines.append(e(g["_place_choice"]) + ":")
+        lines.extend("📍 " + e(x) for x in addresses)
+    else:
+        where = " · ".join(filter(None, (venue, short_place(place))))
+        if where:
+            lines.append("📍 " + e(where))
     hl = highlights(g, pos)
     sch1 = _cap(sch_tidy(_s(pos[0].get("schedule"), 400))) if len(pos) == 1 else ""
     if EMPTY_RE.search(sch1):
@@ -869,6 +891,8 @@ def render(g, tags, conts, cut=0):
             [x for blk in blocks for b in blk if isinstance(b, list) for x in b[1:]]
     perks = [x for x in _list(g.get("perks"), 6, 120)
              if not _same(x, hl) and not any(_dup(x, html.unescape(re.sub(r"<[^>]+>", "", y))) for y in shown)]
+    if pos and all(re.search(r"\+\s*чаевые$", _s(p.get("pay"), 400), re.I) for p in pos):
+        perks = [x for x in perks if x.casefold() != "чаевые"]
     if g.get("_training"):
         perks.append(g["_training"])
     for item in moved:
@@ -2579,7 +2603,7 @@ def assemble(d, g):
     full_skip = skip + [B.BOT_USERNAME, "delaijobchat"]
     d["contacts"] = contacts(clean(d["src"], full_skip), full_skip)   # «🔁 Переписать ещё» — тоже заново
     if g:
-        for key in ("_places","_usual","_minimum"):
+        for key in ("_places","_place_choice","_usual","_minimum"):
             g.pop(key, None)
         g = lift_fields(g)
         g["_src"] = base

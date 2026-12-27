@@ -91,12 +91,34 @@ def _restore_requirements(g, role, lines):
     g["contact_note"] = note
 
 
+def _shift_ranges(roles, lines):
+    """Match both endpoints immediately below a unique role name."""
+    if len(roles) < 2:
+        return
+    titles = [str(r.get("title") or "").strip().casefold() for r in roles]
+    for title, role in zip(titles, roles):
+        if not title or titles.count(title) != 1:
+            continue
+        hits = [i for i, line in enumerate(lines) if line.rstrip(":").casefold() == title]
+        if len(hits) != 1 or hits[0]+1 >= len(lines):
+            continue
+        rate = rf"({_AMOUNT})\s*[-–—]\s*({_AMOUNT})"
+        src = re.match(rf"смена\s+{rate}(?=\s|$|₽)", lines[hits[0]+1], re.I)
+        pay = str(role.get("pay") or "")
+        dst = re.match(rf"{rate}\s*₽(?=\s*(?:$|\+|\())", pay)
+        if not src or not dst or re.search(r"за смену|/смен|в месяц|/час|за час", pay, re.I):
+            continue
+        if all(re.sub(r"\D", "", src[j]) == re.sub(r"\D", "", dst[j]) for j in (1, 2)):
+            role["pay"] = dst[0] + " за смену" + pay[dst.end():]
+
+
 def recover(g, lines):
     roles = g.get("positions", [])
     if any(re.fullmatch(r"От вас (?:небольшое )?резюме и готовность работать",x,re.I) for x in lines) and not g.get("contact_note"):
         g["contact_note"] = "пришлите резюме"
     for role in roles:
         role.pop("_verified", None)
+    _shift_ranges(roles, lines)
     for role, section in _sections(roles, lines):
         _extra_terms(role, section, len(roles)==1, g.get("perks") if len(roles)==1 else [])
     if len(roles) != 1 or sum(bool(re.match(r"вакансия:", line, re.I)) for line in lines) > 1:
@@ -248,22 +270,34 @@ def restore_places(g, src):
         g["place"] = place
     groups = []
     group = []
-    for line in src.splitlines()+[""]:
+    rows = src.splitlines()
+    for i, line in enumerate(rows+[""]):
         m = re.fullmatch(r"\s*(?:[•📍-]|\d+[.)])?\s*м\.\s*([А-ЯЁ][а-яёА-ЯЁ -]{1,34}?"
                          r"(?:\s+—\s+[А-ЯЁа-яё -]+, \d+[а-яА-Я]?(?:, стр\. \d+)?)?)\s*",line)
         if m:
             group.append("м. "+m[1].strip())
         else:
             if len(group)>1:
-                groups.append(group)
+                groups.append((group, rows[:i-len(group)]))
             group = []
     if len(groups)!=1:
         return
-    addresses = groups[0]
-    if isinstance(place,list) and place != addresses:
-        return
-    if isinstance(place,str) and place not in ("","Москва",*addresses):
-        return
+    addresses, before = groups[0]
+    parts = place.split(";") if isinstance(place, str) else place
+    if isinstance(parts, list) and parts and place not in ("", "Москва"):
+        def key(x):
+            return re.sub(r"[^\w]", "", re.sub(r"^Москва,\s*", "", str(x).strip(), flags=re.I)).casefold()
+        if not {key(x) for x in parts} <= {key(x) for x in addresses}:
+            return
     if len("; ".join(addresses)) <= 300:
-        g["_places"] = addresses
-        g["place"] = ("Москва, " if place == "Москва" else "") + addresses[0]
+        heading = next((x.strip(" 📍:") for x in reversed(before) if x.strip()), "")
+        choice = re.fullmatch(r"(?:(два|три|четыре|пять|\d+) )?(?:заведения|заведений|адреса|адресов|локации|локаций|точки|точек) на выбор", heading, re.I)
+        if choice:
+            count = (choice[1] or "").lower()
+            if not count or {"два":"2","три":"3","четыре":"4","пять":"5"}.get(count, count) == str(len(addresses)):
+                g["_place_choice"] = heading
+        moscow = place == "Москва" or (isinstance(place, str) and place.startswith("Москва,"))
+        if choice and re.search(r"\bв Москве\b", src, re.I):
+            moscow = True
+        g["_places"] = [("Москва, " if moscow else "") + x for x in addresses]
+        g["place"] = g["_places"][0]

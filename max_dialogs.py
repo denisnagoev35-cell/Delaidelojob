@@ -17,6 +17,7 @@ import max_delivery as api
 log = logging.getLogger(__name__)
 HOME = ("🏠 Главное меню", "home")
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS mx_wait(uid INTEGER PRIMARY KEY, nonce TEXT, due INTEGER, expires INTEGER);
 CREATE TABLE IF NOT EXISTS mx_test_cleanup(platform TEXT,uid INTEGER,mid TEXT,due INTEGER,PRIMARY KEY(platform,uid,mid));
 CREATE TABLE IF NOT EXISTS mx_draft(uid INTEGER, flow TEXT, saved INTEGER, data TEXT, PRIMARY KEY(uid,flow));
 CREATE TABLE IF NOT EXISTS mx_people(uid INTEGER PRIMARY KEY, source TEXT, first_seen INTEGER,
@@ -249,7 +250,83 @@ def admin(b,c,msg):
     return True
 
 
-def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
+def membership(uid):
+    channel=os.getenv("MAX_CHANNEL_ID","").strip()
+    if not re.fullmatch(r"-?\d+",channel):
+        return None
+    try:
+        rows=call(f"/chats/{channel}/members?user_ids={uid}")["members"]
+        if not isinstance(rows,list):
+            return None
+        if not rows:
+            return False
+        return True if any(int(r["user_id"])==uid for r in rows) else None
+    except Exception as exc:
+        log.warning("MAX membership check failed: %s",type(exc).__name__)
+        return None
+
+
+def channel_link(c):
+    configured=os.getenv("MAX_CHANNEL_URL","").strip()
+    if re.fullmatch(r"https://max\.ru/[^\s]+",configured):
+        return configured
+    channel=os.getenv("MAX_CHANNEL_ID","").strip()
+    if not re.fullmatch(r"-?\d+",channel):
+        return ""
+    key="join:"+channel
+    cached=json.loads(get(c,key,"{}"))
+    if cached.get("until",0)>now():
+        return cached["url"]
+    try:
+        url=call("/chats/"+channel).get("link") or ""
+        if re.fullmatch(r"https://max\.ru/[^\s]+",url):
+            put(c,key,json.dumps(dict(url=url,until=now()+1800)))
+            return url
+    except Exception as exc:
+        log.warning("MAX channel link unavailable: %s",type(exc).__name__)
+    return ""
+
+
+def locked_feature(action,s):
+    if action in ("home","alerts","form","salary","employer") or action.startswith("off="):
+        return
+    if action in ("subjobs","subemp","weekly"):
+        return "Уведомления"
+    if action=="week":
+        return "Обзор недели"
+    if action in ("jobs","same") or action.startswith("view="):
+        return "Подбор вакансий"
+    trail=s.get("trail",[])
+    if action=="back":
+        trail=trail[:-1]
+        if not trail or (trail[-1].startswith("exp=") and trail[0]=="salary"):
+            return
+    if s.get("flow")=="jobs":
+        return "Подбор вакансий"
+    if action=="compare" or "compare" in trail:
+        return "Сравнение ставок"
+    if "week" in trail:
+        return "Обзор недели"
+
+
+def check_waiting(b,c):
+    ts=now()
+    with c:
+        c.execute("DELETE FROM mx_wait WHERE expires<=?",(ts,))
+    for uid,nonce,expires in c.execute("SELECT uid,nonce,expires FROM mx_wait WHERE due<=? ORDER BY due LIMIT 2",(ts,)).fetchall():
+        row=c.execute("SELECT dialog FROM mx_people WHERE uid=?",(uid,)).fetchone()
+        state=json.loads(row[0]) if row else {}
+        if state.get("nonce")!=nonce or not state.get("gate") or get(c,"mode")!="live":
+            with c:
+                c.execute("DELETE FROM mx_wait WHERE uid=?",(uid,))
+            continue
+        with c:
+            delay=10 if expires-ts>1680 else 60
+            c.execute("UPDATE mx_wait SET due=? WHERE uid=?",(ts+delay,uid))
+        dialog(b,c,uid,nonce+":retry",automatic=True)
+
+
+def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False):
     ts = now()
     c.execute("INSERT OR IGNORE INTO mx_people(uid,source,first_seen,last_seen) VALUES(?,?,?,?)",(u,source,ts,ts))
     raw,last = c.execute("SELECT dialog,last_seen FROM mx_people WHERE uid=?",(u,)).fetchone()
@@ -289,7 +366,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
             c.execute("DELETE FROM mx_cards WHERE mid=?",(ref[0],))
             if profiles:
                 track_cards(c,u,ref[0],ref[1],profiles,buttons)
-        if len(trail)>1 and trail[-1] not in ("remove","delete","publish","subscribed","off","input:name","input:phone") and not trail[-1].startswith("view="):
+        if not s.get("gate") and len(trail)>1 and trail[-1] not in ("remove","delete","publish","subscribed","off","input:name","input:phone") and not trail[-1].startswith("view="):
             # Persist choices, never contact details or executable confirmations.
             keep=("flow","trail","ad_entry","prof","place","reg","exp","schedule","salary","consent","unit","hours","rate","shifts")
             data={k:s[k] for k in keep if k in s}
@@ -308,7 +385,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
                   (u,kind,json.dumps({k:s[k] for k in fields}),cursor))
         c.commit()
         s.setdefault("trail",[]).append("subscribed")
-        return screen("🔔 Подписка включена. Управление — в разделе «Уведомления».")
+        return screen("🔔 Уведомления включены. Настроить их можно в разделе «Уведомления».")
 
     if action and action not in ("home","salary","form","jobs","employer","alerts"):
         nonce,_,key = action.partition(":")
@@ -317,13 +394,64 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
         action = key
     if text=="/menu" or (text=="/start" and not action):
         action="home"
+    pending=s.get("gate")
+    if automatic and (not pending or action!="retry" or get(c,"mode")!="live"):
+        return
+    if pending and text!="/stop" and (action=="retry" or not action):
+        action=pending["action"]
+        text=""
+    elif pending and action=="result":
+        s.pop("gate")
+        s["trail"]=s["trail"][:4]
+        s["flow"]="salary"
+        s["step"]=""
+        replay=True
+    if pending and not automatic:
+        with c:
+            c.execute("DELETE FROM mx_wait WHERE uid=?",(u,))
     if action=="resume":
         saved=draft(s.get("flow"))
         if saved and saved.get("pilot_mode")==get(c,"mode"):
             s=saved
             replay=True
+            action=s["trail"][-1]
         else:
             action="home"
+    feature=locked_feature(action,s) if text!="/stop" and action!="result" else None
+    if feature and get(c,"mode")=="live":
+        status=membership(u)
+        if status is not True:
+            if automatic:
+                return
+            url=channel_link(c)
+            if action=="jobs":
+                s.clear()
+            s["gate"]=dict(action=action,replay=replay)
+            if status is None:
+                title="Не удалось проверить подписку в MAX. Попробуй ещё раз через минуту."
+            else:
+                title=f"🔒 <b>{feature} для подписчиков</b>\n\nПодпишись на «Делай Дело JOB» в MAX. В канале каждый день выходят вакансии Москвы и Подмосковья."
+            if not url:
+                title+="\n\nСсылка временно недоступна. Найди канал «Делай Дело JOB» через поиск MAX."
+            title+="\n\nПосле подписки раздел откроется автоматически. Проверяю в течение 30 минут."
+            opts=[("📢 Открыть канал",url)] if url else []
+            opts.append(("🔓 Проверить подписку","retry"))
+            trail=s.get("trail",[])
+            if len(trail)>=4 and trail[0]=="salary" and trail[3].startswith("exp="):
+                opts.append(("⬅️ К расчёту зарплаты","result"))
+            opts.append(HOME)
+            screen(title,opts,menu=False)
+            with c:
+                c.execute("INSERT OR REPLACE INTO mx_wait VALUES(?,?,?,?)",(u,s["nonce"],ts+6,ts+1800))
+            return
+        if pending:
+            with c:
+                c.execute("DELETE FROM mx_wait WHERE uid=?",(u,))
+            if pending["action"]==action:
+                replay=pending["replay"]
+                if not action and s.get("trail"):
+                    replay=True
+    s.pop("gate",None)
     if action=="back":
         if len(s.get("trail",[]))>1:
             s["trail"].pop()
@@ -451,7 +579,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False):
                        f'{profs[s["prof"]]} · {b.T.REGIONS[s["reg"]]}\nОпыт работы · {b.T.EXPERIENCE[s["exp"]]}\n\n'
                        '<b>Тебе платят выше или ниже рынка?</b>\n'
                        'Укажи ставку и график, чтобы сравнить оплату с вакансиями. '
-                       'Или сразу посмотри, кто сейчас нанимает.')
+                       'Или подбери вакансии по своей профессии.')
                 return screen(title,[("📊 Сравнить мою ставку","compare"),("🔎 Подобрать вакансии","same"),("📈 Обзор недели","week")])
             return screen(title,[("📊 Сравнить свою ставку","compare"),("🔎 Вакансии по профессии","same"),("📈 Обзор недели","week")])
         return screen("Минимальная ставка за смену в рублях? Пришли число.",[("Не важно","zero")],"salary")
@@ -702,6 +830,12 @@ def alerts(b,c,*,probe=None):
             rows=[pair for pair in b.AN.emp_find(c,q) if pair[0]["created"]>cursor and pair[0]["user_id"]!=-uid]
             if rows:
                 text=candidates(b,rows)
+        if text and not probe and get(c,"mode")=="live":
+            status=membership(uid)
+            if status is None:
+                continue
+            if not status:
+                text=""
         # Claim before network I/O; never blindly repeat a notification on timeout.
         c.execute("UPDATE mx_alerts SET cursor=? WHERE uid=? AND kind=?",(ts,uid,kind))
         c.commit()
@@ -855,7 +989,7 @@ def worker(b):
             refresh_link(b,c)
         except Exception:
             log.warning("MAX username refresh failed")
-    maintenance=warned=0
+    maintenance=warned=next_check=0
     while True:
         try:
             mode=get(c,"mode","off")
@@ -882,6 +1016,9 @@ def worker(b):
                     fresh=c.execute("INSERT OR IGNORE INTO mx_seen VALUES(?,?)",(key,now())).rowcount
                 if fresh:
                     process(b,c,json.loads(raw))
+            if mode=="live" and now()>=next_check:
+                next_check=now()+2
+                check_waiting(b,c)
             if now()-maintenance>=60:
                 maintenance=now()
                 with c:

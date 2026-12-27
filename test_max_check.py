@@ -8,6 +8,9 @@ import max_check as probe
 
 class Check(unittest.TestCase):
     def setUp(self):
+        access=patch.object(m,"membership",return_value=True)
+        self.membership=access.start()
+        self.addCleanup(access.stop)
         self.c=b.db_connect(":memory:")
         self.addCleanup(self.c.close)
         self.c.executescript(m.SCHEMA)

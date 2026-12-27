@@ -8,6 +8,9 @@ import max_check
 
 class Journey(unittest.TestCase):
     def setUp(self):
+        access=patch.object(m,"membership",return_value=True)
+        self.membership=access.start()
+        self.addCleanup(access.stop)
         self.c=b.db_connect(":memory:")
         self.addCleanup(self.c.close)
         max_check.seed(b,self.c,88,m.now())
@@ -24,6 +27,7 @@ class Journey(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def render(self,data):
+        self.links=[x["url"] for row in data["attachments"][0]["payload"]["buttons"] for x in row if x["type"]=="link"]
         self.text=data["text"]
         self.buttons={x["payload"].split(":")[-1]:x["payload"] for row in data["attachments"][0]["payload"]["buttons"] for x in row if x["type"]=="callback"}
 
@@ -125,3 +129,94 @@ class Journey(unittest.TestCase):
             self.steps("same","back","same","!5000","schedule=any","view=1")
             self.assertIn("Кальянщик",self.text)
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM mx_events WHERE kind='Сравнение'").fetchone()[0],1)
+
+    def test_channel_gate(self):
+        self.membership.return_value=False
+        self.steps("!/start salary_ya_direct","prof=kalyan","reg=msk","exp=lt1")
+        self.membership.assert_not_called()
+        for key in ("compare","week","same"):
+            self.steps(key)
+            self.assertEqual(set(self.buttons),{"home","result","retry"})
+            self.steps("result")
+            self.assertIn("₽",self.text)
+        self.steps("compare")
+        self.membership.return_value=None
+        self.steps("retry")
+        self.assertIn("Не удалось",self.text)
+        self.membership.return_value=True
+        self.steps("retry")
+        self.assertIn("unit=shift",self.buttons)
+        self.assertFalse(self.c.execute("SELECT * FROM mx_wait").fetchall())
+        self.membership.return_value=False
+        self.steps("unit=shift")
+        self.assertIn("retry",self.buttons)
+        self.steps("home","form","consent","prof=kalyan","place=msk","exp=lt1","!5000","schedule=shift","!Анна","!+70000000000","publish")
+        self.assertIn("опубликована",self.text)
+        self.steps("home","employer","find","prof=kalyan","place=msk","subemp")
+        self.assertIn("retry",self.buttons)
+        self.assertFalse(self.c.execute("SELECT 1 FROM mx_alerts WHERE uid=7").fetchone())
+
+    @patch.dict(m.os.environ,MAX_CHANNEL_ID="-123",MAX_CHANNEL_URL="")
+    def test_link_and_free_optout(self):
+        self.membership.return_value=False
+        original=m.call
+        with patch.object(m,"call",side_effect=lambda path,data=None: {"link":"https://max.ru/example"} if path=="/chats/-123" else original(path,data)):
+            self.steps("!/start jobs_site")
+            self.assertEqual(self.links,["https://max.ru/example"])
+        self.c.execute("INSERT INTO mx_alerts VALUES(7,'jobs','{}',0)")
+        self.steps("home","alerts","off=jobs")
+        self.assertFalse(self.c.execute("SELECT 1 FROM mx_alerts WHERE uid=7").fetchone())
+
+    def test_auto_resume_and_cancel(self):
+        self.membership.return_value=False
+        self.steps("!/start jobs_pin")
+        self.assertIn("retry",self.buttons)
+        def poll():
+            self.c.execute("UPDATE mx_wait SET due=0")
+            m.check_waiting(b,self.c)
+        poll()
+        self.assertIn("retry",self.buttons)
+        self.membership.return_value=True
+        poll()
+        self.assertIn("prof=kalyan",self.buttons)
+        self.steps("prof=kalyan","place=msk","exp=lt1","!5000")
+        self.membership.return_value=False
+        self.steps("schedule=any")
+        self.assertIn("retry",self.buttons)
+        self.membership.return_value=True
+        poll()
+        self.assertIn("view=1",self.buttons)
+        self.membership.return_value=False
+        self.steps("subjobs","home")
+        self.membership.return_value=True
+        poll()
+        self.assertIn("salary",self.buttons)
+        self.assertFalse(self.c.execute("SELECT 1 FROM mx_alerts WHERE uid=7").fetchone())
+
+    def test_not_subscribed_alerts(self):
+        self.membership.return_value=False
+        with patch.object(m.time,"gmtime",return_value=m.time.struct_time((2026,12,28,12,0,0,0,362,0))), patch.object(m,"send") as send:
+            m.alerts(b,self.c)
+            self.membership.assert_called()
+            send.assert_not_called()
+        self.steps("!/start jobs_pin")
+        self.c.execute("UPDATE mx_wait SET expires=0,due=0")
+        self.membership.return_value=True
+        m.check_waiting(b,self.c)
+        self.assertIn("retry",self.buttons)
+        self.assertFalse(self.c.execute("SELECT * FROM mx_wait").fetchall())
+
+
+class ChannelApi(unittest.TestCase):
+    @patch.dict(m.os.environ,MAX_CHANNEL_ID="-123")
+    @patch.object(m,"call")
+    def test_members(self,call):
+        call.return_value={"members":[{"user_id":7}]}
+        self.assertIs(m.membership(7),True)
+        call.assert_called_with("/chats/-123/members?user_ids=7")
+        call.return_value={"members":[]}
+        self.assertIs(m.membership(7),False)
+        call.return_value={"members":[{"user_id":77}]}
+        self.assertIsNone(m.membership(7))
+        call.side_effect=TimeoutError()
+        self.assertIsNone(m.membership(7))

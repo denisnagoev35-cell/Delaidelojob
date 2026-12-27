@@ -13,6 +13,7 @@ import urllib.error
 from urllib.parse import quote
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import max_delivery as api
+import max_metrics as metrics
 
 log = logging.getLogger(__name__)
 HOME = ("🏠 Главное меню", "home")
@@ -27,7 +28,7 @@ CREATE TABLE IF NOT EXISTS mx_seen(id TEXT PRIMARY KEY, ts INTEGER);
 CREATE TABLE IF NOT EXISTS mx_alerts(uid INTEGER, kind TEXT, query TEXT, cursor INTEGER, PRIMARY KEY(uid,kind));
 CREATE TABLE IF NOT EXISTS mx_cards(mid TEXT PRIMARY KEY, uid INTEGER, ids TEXT, buttons TEXT, created INTEGER, day INTEGER);
 CREATE TABLE IF NOT EXISTS mx_inbox(id TEXT PRIMARY KEY, body TEXT, ts INTEGER);
-"""
+""" + metrics.SCHEMA
 
 
 def now():
@@ -177,7 +178,10 @@ def links(b,c,uid):
 
 
 def admin(b,c,msg):
-    cmd = (msg.get("text") or "").split("@")[0].strip()
+    raw=(msg.get("text") or "").strip()
+    cmd=raw.split("@")[0].strip()
+    if raw and raw.split()[0].split("@")[0]=="/maxstats":
+        cmd="/maxstats"
     if cmd not in ("/maxpilot","/maxoff","/maxstats","/maxon","/maxhook","/maxcheck","/maxlinks"):
         return False
     uid = msg.get("from",{}).get("id")
@@ -192,7 +196,11 @@ def admin(b,c,msg):
         import max_check
         max_check.begin(b,c,uid)
     elif cmd == "/maxstats":
-        b.send(uid, "Режим MAX · "+get(c,"mode","off")+"\n"+"\n".join(summary(c)))
+        ts=now()
+        since,title,_=b.stats_period(raw,ts)
+        lines=["Режим MAX · "+get(c,"mode","off")]+metrics.report(c,since,title,ts)
+        for block in metrics.chunks(lines):
+            b.send(uid,block)
     elif cmd == "/maxoff":
         put(c,"check","")
         put(c,"mode","off")
@@ -328,10 +336,16 @@ def check_waiting(b,c):
 
 def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False):
     ts = now()
-    c.execute("INSERT OR IGNORE INTO mx_people(uid,source,first_seen,last_seen) VALUES(?,?,?,?)",(u,source,ts,ts))
+    live=get(c,"mode")=="live"
+    if live and source=="pilot":
+        source="direct"
+    fresh=c.execute("INSERT OR IGNORE INTO mx_people(uid,source,first_seen,last_seen) VALUES(?,?,?,?)",(u,source,ts,ts)).rowcount
     raw,last = c.execute("SELECT dialog,last_seen FROM mx_people WHERE uid=?",(u,)).fetchone()
     s = json.loads(raw) if last>ts-86400 else {}
     c.commit()
+    if live and fresh:
+        initial=membership(u)
+        metrics.observe(c,u,initial,ts,first=True)
     lower=lower or bool(text)
     replay=False
     roots=("salary","jobs","form","employer")
@@ -362,6 +376,16 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
         c.commit()
         buttons=[(label,a if a.startswith("https://") or a=="home" else nonce+":"+a) for label,a in opts]
         ref=menu_screen(c,u,title,buttons,lower=lower)
+        if live and not replay and not s.get("gate") and s.get("flow")=="salary":
+            if action=="salary":
+                metrics.step(c,u,1)
+            elif action.startswith("prof="):
+                metrics.step(c,u,2)
+            elif action.startswith("reg="):
+                metrics.step(c,u,3)
+            elif action.startswith("exp="):
+                metrics.step(c,u,4)
+                event("Расчёт")
         if ref:
             c.execute("DELETE FROM mx_cards WHERE mid=?",(ref[0],))
             if profiles:
@@ -419,7 +443,9 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
             action="home"
     feature=locked_feature(action,s) if text!="/stop" and action!="result" else None
     if feature and get(c,"mode")=="live":
-        status=membership(u)
+        status=initial if fresh and live else membership(u)
+        if not fresh:
+            metrics.observe(c,u,status,ts)
         if status is not True:
             if automatic:
                 return
@@ -570,10 +596,9 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
     if action.startswith("exp="):
         s["exp"]=action[4:]
         if flow=="salary":
-            event("Расчёт")
             p=b.T.PROFESSIONS[s["prof"]]
-            live=b.ZP.pick(c,s["prof"],s["reg"],s["exp"]) if b.ZP.MODE!="off" else None
-            value,src=live or (p.get("range_by_exp",{}).get(s["exp"]) or p["range"],p["source"])
+            estimate=b.ZP.pick(c,s["prof"],s["reg"],s["exp"]) if b.ZP.MODE!="off" else None
+            value,src=estimate or (p.get("range_by_exp",{}).get(s["exp"]) or p["range"],p["source"])
             title=f'<b>{profs[s["prof"]]} · {b.T.REGIONS[s["reg"]]}</b>\n{b.T.EXPERIENCE[s["exp"]]}\n\n💰 <b>{html.escape(value)}</b>\n{html.escape(src)}'
             if s.get("ad_entry"):
                 title=(f'💰 <b>{html.escape(value)}</b>\n{html.escape(src)}\n\n'
@@ -833,6 +858,7 @@ def alerts(b,c,*,probe=None):
                 text=candidates(b,rows)
         if text and not probe and get(c,"mode")=="live":
             status=membership(uid)
+            metrics.observe(c,uid,status,now())
             if status is None:
                 continue
             if not status:
@@ -981,6 +1007,27 @@ def webhook(b):
     server.serve_forever()
 
 
+def track_membership(b):
+    # Background checks use a separate SQLite connection and never block the inbox.
+    c=connect(b)
+    seeded=False
+    while True:
+        try:
+            if get(c,"mode")!="live":
+                seeded=False
+                time.sleep(10)
+                continue
+            if not seeded:
+                metrics.seed_existing(c,now())
+                seeded=True
+            busy=metrics.poll_one(c,membership,now())
+            time.sleep(1 if busy else 10)
+        except Exception as exc:
+            c.rollback()
+            log.warning("MAX analytics: %s",type(exc).__name__)
+            time.sleep(30)
+
+
 def worker(b):
     c=connect(b)
     hook=bool(os.getenv("MAX_WEBHOOK_SECRET"))
@@ -1048,3 +1095,4 @@ def start(b,c):
     if os.getenv("MAX_BOT_TOKEN"):
         c.executescript(SCHEMA)
         threading.Thread(target=worker,args=(b,),daemon=True,name="max-dialogs").start()
+        threading.Thread(target=track_membership,args=(b,),daemon=True,name="max-membership").start()

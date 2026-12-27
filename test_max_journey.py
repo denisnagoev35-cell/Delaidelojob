@@ -88,6 +88,7 @@ class Journey(unittest.TestCase):
         self.assertEqual(len(posts),1)
         self.assertNotIn("Анна",posts[0])
         self.assertNotIn("70000000000",posts[0])
+        self.assertEqual(self.c.execute("SELECT stage FROM mx_salary_steps WHERE uid=7").fetchone()[0],4)
         self.assertEqual(self.c.execute("SELECT source FROM mx_people WHERE uid=7").fetchone()[0],"salary_ya_direct")
         self.assertEqual([x[0] for x in self.c.execute("SELECT kind FROM mx_events WHERE uid=7 ORDER BY rowid")],["Расчёт","Подбор","Анкета"])
         self.steps("home")
@@ -139,7 +140,8 @@ class Journey(unittest.TestCase):
     def test_channel_gate(self):
         self.membership.return_value=False
         self.steps("!/start salary_ya_direct","prof=kalyan","reg=msk","exp=lt1")
-        self.membership.assert_not_called()
+        # Free salary calculation records the initial status but never requires a subscription.
+        self.membership.assert_called_once_with(7)
         for key in ("compare","week","same"):
             self.steps(key)
             self.assertEqual(set(self.buttons),{"home","result","retry"})

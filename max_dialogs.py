@@ -198,7 +198,7 @@ def dialog(b,c,u,action="",text="",source="direct"):
             opts.append(("💼 Я работодатель","employer"))
         opts.append(("🔔 Уведомления","alerts"))
         return screen('👋 <b>Делай Дело JOB</b>\nРабота в общепите Москвы и области.\n\n'
-                      f'С чего начнём?\n<a href="{b.T.PRIVACY_URL}">Обработка данных</a>',opts,menu=False)
+                      f'С чего начнём?\n\n🔒 <a href="{b.T.PRIVACY_URL}">Какие данные мы собираем и зачем</a>',opts,menu=False)
     if action=="alerts":
         labels = {"jobs":"Вакансии","weekly":"Обзор недели","employer":"Новые анкеты"}
         opts = [("Отключить · "+labels[k],"off="+k) for k, in c.execute("SELECT kind FROM mx_alerts WHERE uid=?",(u,))]
@@ -311,8 +311,12 @@ def dialog(b,c,u,action="",text="",source="direct"):
         if not row:
             return screen("Вакансия уже закрыта.",opts)
         raw=row[0]
-        if len(raw)>3400:
+        url=post_url(c,mid)
+        if url:
+            opts.append(("Открыть пост в MAX",url))
+        elif len(raw)>3400:
             opts.append(("Оригинал в Telegram",b.post_link(mid)))
+        if len(raw)>3400:
             raw=raw[:3400]+"…"
         return screen(html.escape(raw),opts)
     if action=="subjobs":
@@ -352,6 +356,34 @@ def dialog(b,c,u,action="",text="",source="direct"):
     return screen("Начни заново.")
 
 
+def post_url(c,mid):
+    """Match by publication ID only. Titles and dates are not unique."""
+    key=get(c,"post:"+str(mid))
+    if not key:
+        row=c.execute("SELECT id FROM post_queue WHERE message_id=? AND status='done'",(mid,)).fetchone()
+        if not row:
+            return None
+        key="queue-"+str(row[0])
+    url=get(c,"url:"+key)
+    if api.valid_url(url):
+        return url
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE name='max_delivery'").fetchone():
+        return None
+    row=c.execute("SELECT result FROM max_delivery WHERE id=? AND status='done'",(key,)).fetchone()
+    if not row or not row[0] or int(get(c,"retry_url:"+key,"0"))>now():
+        return None
+    try:
+        msg=call("/messages/"+quote(row[0],safe=""))
+        url=msg.get("url")
+        if msg.get("body",{}).get("mid")==row[0] and api.valid_url(url):
+            put(c,"url:"+key,url)
+            return url
+    except Exception as exc:
+        log.warning("MAX post URL lookup: %s",type(exc).__name__)
+    put(c,"retry_url:"+key,now()+600)
+    return None
+
+
 def jobs(b,c,s,after=0,buttons=None):
     exact,near=b.PB.match(c,s)
     rows=[(r,d) for r,d in exact if r["date"]>after]
@@ -364,7 +396,10 @@ def jobs(b,c,s,after=0,buttons=None):
         if buttons is not None:
             buttons.append((f"Вакансия {len(buttons)+1} · подробнее","view="+str(r["message_id"])))
         title=b.vac_title(r["text"],title=r["title"])
-        lines.append(f'<a href="{b.post_link(r["message_id"])}">{html.escape(title[:120])}</a>\n'
+        url=post_url(c,r["message_id"])
+        href=html.escape(url or b.post_link(r["message_id"]),quote=True)
+        suffix="" if url else " · Telegram"
+        lines.append(f'<a href="{href}">{html.escape(title[:120])}{suffix}</a>\n'
                      +html.escape(b.PB.place_str(r)[:140]+" · "+b.PB.salary_str(r)[:100]))
         if diff:
             lines.append(html.escape("; ".join(diff)[:140]))

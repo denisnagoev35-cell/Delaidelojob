@@ -3345,6 +3345,13 @@ def publish(con, uid, chat, mid, d):
     except B.TgError as e:
         B.send(chat, f"❌ Не опубликовал: {html.escape(str(e))}")
         return
+    if os.getenv("MAX_BOT_TOKEN") and m.get("message_id"):
+        try:
+            con.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?,?)",
+                        ("mx:post:"+str(m["message_id"]), f"manual-{uid}-{mid}"))
+            con.commit()
+        except Exception:
+            log.exception("MAX manual post mapping failed")
     _set(con, uid, {})
     _markup(chat, mid, None)
     if d.get("kind") != "button" and is_salary_index(text):

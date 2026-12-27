@@ -241,7 +241,7 @@ def report(s, snap):
     region = T.REGIONS[s["reg"]]
     where = "Москве" if s["reg"] == "msk" else "Московской области"
     whose = "Москвы" if s["reg"] == "msk" else "Московской области"
-    target = "с Москвой" if s["reg"] == "msk" else "с Московской областью"
+    comparison_region = "с Москвой" if s["reg"] == "msk" else "с Московской областью"
     rate, hours, shifts = s["rate"], s["hours"], s["shifts"]
     unit = s["unit"]
     name = T.PROFESSIONS[s["prof"]]["name"]
@@ -257,7 +257,7 @@ def report(s, snap):
     if s.get("tips"):
         total = rate + converted(dict(s, rate=s["tips"], unit="shift"), unit)["rate"]
         lines.append(f"С доплатами — около {number(total)} ₽ {ZP.UNIT_TXT[unit]}.")
-    lines += ["", f"📍 <b>Сравнение {target} · {UNITS[unit].lower()}</b>"]
+    lines += ["", f"📍 <b>Сравнение {comparison_region} · {UNITS[unit].lower()}</b>"]
     observations, level = sample(snap, s)
     values = [r[0] for r in observations]
     n = len(values)

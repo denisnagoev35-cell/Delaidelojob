@@ -79,7 +79,10 @@ def deliver(channel, job, download):
         return "retry", "подготовка фото"
     try:
         result = request(API + "/messages?disable_link_preview=true&chat_id=" + channel, payload)
-        return "done", result["message"]["body"]["mid"]
+        message = result["message"]
+        mid = message["body"]["mid"]
+        url = message.get("url")
+        return ("done", mid, url) if url else ("done", mid)
     except urllib.error.HTTPError as e:
         try:
             detail = json.load(e)
@@ -103,6 +106,10 @@ def deliver(channel, job, download):
         return ("error" if 400 <= e.code < 500 else "uncertain"), msg
     except Exception:
         return "uncertain", "нет подтверждения"
+
+
+def valid_url(url):
+    return isinstance(url, str) and bool(re.fullmatch(r"https://(?:www\.)?max\.ru/[^\s<>\"']+", url))
 
 
 def prepare(con):
@@ -141,7 +148,9 @@ def tick(con, download, warn):
     for key, future in list(_active.items()):
         if not future.done():
             continue
-        status, result = future.result()
+        status, result, *links = future.result()
+        if status == "done" and links and valid_url(links[0]):
+            con.execute("INSERT OR REPLACE INTO state(key,value) VALUES(?,?)", ("mx:url:"+key, links[0]))
         count = con.execute("SELECT attempts FROM max_delivery WHERE id=?", (key,)).fetchone()[0]
         if status == "retry":
             status = "wait" if count < 4 else "error"

@@ -47,6 +47,8 @@ def photo_payload(result):
 def deliver(channel, job, download):
     try:
         body = job["body"]
+        # MAX channels reject notify=false, including on retries of legacy jobs.
+        body.pop("notify", None)
         if job["photo"]:
             if job["local"]:
                 with open(job["photo"], "rb") as f:
@@ -106,7 +108,7 @@ def enqueue(con, key, text, photo, local, silent, button, download, warn):
         attachments.append({"type": "inline_keyboard", "payload": {"buttons": [
             [{"type": "link", "text": label, "url": url}]]}})
     body = {"text": re.sub(r"</?tg-spoiler>| expandable(?=>)", "", text),
-            "format": "html", "notify": not silent, "attachments": attachments}
+            "format": "html", "attachments": attachments}
     job = json.dumps(dict(body=body, photo=photo, local=local))
     prepare(con)
     con.execute("INSERT OR IGNORE INTO max_delivery VALUES(?,?,?,'wait',0,0,'')",

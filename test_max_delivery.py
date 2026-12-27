@@ -94,3 +94,16 @@ class Dual(unittest.TestCase):
         with patch.object(mx, "request", side_effect=err):
             self.assertEqual(mx.deliver("-1", {"body":{}, "photo":None}, None),
                              ("error", "400 proto.payload errors.process.attachment.image.invalid"))
+
+    @patch.object(mx, "request", return_value={"message":{"body":{"mid":"ok"}}})
+    def test_old_silent_channel_job(self, req):
+        job = {"body":{"text":"old","notify":False}, "photo":None}
+        self.assertEqual(mx.deliver("-1", job, None), ("done","ok"))
+        self.assertNotIn("notify", json.loads(req.call_args.args[1]))
+
+    @patch.object(mx, "request", return_value={"message":{"body":{"mid":"ok"}}})
+    def test_silent_telegram_only(self, req):
+        p.publish(self.db, 1, 1, 8, {"text":"hello", "silent":True})
+        self.assertEqual(self.finish(), "done")
+        self.assertNotIn("notify", json.loads(req.call_args.args[1]))
+        self.assertTrue(p.B.tg.call_args.kwargs["disable_notification"])

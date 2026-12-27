@@ -1081,11 +1081,26 @@ def emp_matches(row_data, q):
 def emp_find(con, q):
     since = int(time.time()) - EMP_DAYS * 86400
     out = []
-    for r in con.execute("SELECT * FROM anketa WHERE active=1 AND created>=? ORDER BY id DESC", (since,)).fetchall():
+    for r in con.execute("SELECT * FROM anketa WHERE active=1 AND created>=? ORDER BY created DESC,id DESC", (since,)).fetchall():
         d = json.loads(r["data"])
         if emp_matches(d, q):
             out.append((r, d))
     return out
+
+
+def profile_date(row):
+    ts = row["created"] if "created" in row.keys() else None
+    if not ts:
+        return "Дата не указана"
+    day = int(ts + 10800) // 86400
+    days = max(0, int(time.time() + 10800) // 86400 - day)
+    short = time.strftime("%d.%m", time.gmtime(ts + 10800))
+    if days < 2:
+        age = "сегодня" if not days else "вчера"
+    else:
+        suffix = "дней" if 11 <= days % 100 <= 14 else {1:"день",2:"дня",3:"дня",4:"дня"}.get(days % 10, "дней")
+        age = f"{days} {suffix} назад"
+    return f"{short} · {age}"
 
 
 def emp_line(r, d):
@@ -1094,7 +1109,7 @@ def emp_line(r, d):
     parts = [B.T.EXPERIENCE.get(d.get("exp"), ""), "от " + B.PB.money(sal) + " ₽/смена" if sal else "ставка — договоримся",
              "любой график" if sched in (None, "any") else SCHED_NAMES.get(sched, "")]
     s = (f"<b>№{r['id']} · {html.escape(prof_name(d.get('prof'), d))}</b> · {html.escape(place_name(d))}"
-         f"{' · 📸' if d.get('photo') else ''}\n   " + html.escape(" · ".join(x for x in parts if x)))
+         f"{' · 📸' if d.get('photo') else ''}\n📅 {profile_date(r)}\n   " + html.escape(" · ".join(x for x in parts if x)))
     if d.get("about"):
         a = d["about"] if len(d["about"]) <= 120 else d["about"][:117].rsplit(" ", 1)[0] + "…"
         s += f"\n   <i>{html.escape(a)}</i>"
@@ -1225,7 +1240,7 @@ def emp_deliver(con, sub, row, d, force=False):
         con.commit()
         return "queued"
     q = json.loads(sub["query"])
-    text = f"🆕 <b>Новая анкета</b> · <i>{html.escape(emp_q_title(q))}</i>\n\n" + public_text(d)
+    text = f"🆕 <b>Новая анкета</b> · {profile_date(row)}\n<i>{html.escape(emp_q_title(q))}</i>\n\n" + public_text(d)
     ids=B.DL.claim(con,"emp",uid,[aid])
     if not ids:
         return "duplicate"

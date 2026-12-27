@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS mx_people(uid INTEGER PRIMARY KEY, source TEXT, first
 CREATE TABLE IF NOT EXISTS mx_events(uid INTEGER, ts INTEGER, kind TEXT);
 CREATE TABLE IF NOT EXISTS mx_seen(id TEXT PRIMARY KEY, ts INTEGER);
 CREATE TABLE IF NOT EXISTS mx_alerts(uid INTEGER, kind TEXT, query TEXT, cursor INTEGER, PRIMARY KEY(uid,kind));
+CREATE TABLE IF NOT EXISTS mx_cards(mid TEXT PRIMARY KEY, uid INTEGER, ids TEXT, buttons TEXT, created INTEGER, day INTEGER);
 CREATE TABLE IF NOT EXISTS mx_inbox(id TEXT PRIMARY KEY, body TEXT, ts INTEGER);
 """
 
@@ -88,11 +89,13 @@ def menu_screen(c,uid,text,buttons):
                 raise RuntimeError("MAX menu edit rejected")
             saved["edited"]=time.time()
             put(c,key,json.dumps(saved))
-            return
+            return mid,saved["created"]
     response=send(uid,text,buttons)
     mid=response.get("message",{}).get("body",{}).get("mid")
     if isinstance(mid,str) and mid:
-        put(c,key,json.dumps({"mid":mid,"created":now()}))
+        stamp=now()
+        put(c,key,json.dumps({"mid":mid,"created":stamp}))
+        return mid,stamp
 
 
 def notify(uid, text):
@@ -248,13 +251,18 @@ def dialog(b,c,u,action="",text="",source="direct"):
         c.execute("INSERT INTO mx_events VALUES(?,?,?)",(u,ts,kind))
         c.commit()
 
-    def screen(title, options=(), step="", menu=True):
+    def screen(title, options=(), step="", menu=True, profiles=None):
         nonce = secrets.token_hex(5)
         opts = list(options)
         if menu:
             opts.append(HOME)
         c.commit()
-        menu_screen(c,u,title,[(label,a if a.startswith("https://") or a=="home" else nonce+":"+a) for label,a in opts])
+        buttons=[(label,a if a.startswith("https://") or a=="home" else nonce+":"+a) for label,a in opts]
+        ref=menu_screen(c,u,title,buttons)
+        if ref:
+            c.execute("DELETE FROM mx_cards WHERE mid=?",(ref[0],))
+            if profiles:
+                track_cards(c,u,ref[0],ref[1],profiles,buttons)
         s.update(step=step, nonce=nonce, allowed=[a for _,a in opts if not a.startswith("https://")])
         c.execute("UPDATE mx_people SET dialog=?, last_seen=? WHERE uid=?", (json.dumps(s),ts,u))
         c.commit()
@@ -348,7 +356,7 @@ def dialog(b,c,u,action="",text="",source="direct"):
         if flow=="employer":
             event("Работодатель")
             rows=b.AN.emp_find(c,s)
-            return screen(candidates(b,rows),[("🔔 Новые анкеты","subemp")])
+            return screen(candidates(b,rows),[("🔔 Новые анкеты","subemp")],profiles=rows)
         return choose("Сколько у тебя опыта?","exp",b.T.EXPERIENCE)
     if action=="subemp":
         return save_alert("employer",["prof","place"],ts)
@@ -523,6 +531,55 @@ def candidates(b,rows):
     return "\n\n".join(lines)
 
 
+def track_cards(c,uid,mid,created,rows,buttons):
+    ids=[r["id"] for r,_ in rows[:4]]
+    c.execute("INSERT OR REPLACE INTO mx_cards VALUES(?,?,?,?,?,?)",
+              (mid,uid,json.dumps(ids),json.dumps(buttons),created,(now()+10800)//86400))
+
+
+def refresh_cards(b,c):
+    ts=now()
+    day=(ts+10800)//86400
+    cutoff=ts-b.AN.EMP_DAYS*86400
+    with c:
+        c.execute("DELETE FROM mx_cards WHERE created<=?",(ts-7*86400+60,))
+    # Work in small batches. Keep only the IDs, never a copy of the applicant's data.
+    changed=c.execute("""SELECT mid,uid,ids,buttons FROM mx_cards AS m
+        WHERE day<>? OR EXISTS(SELECT 1 FROM json_each(m.ids) AS j
+          LEFT JOIN anketa AS a ON a.id=j.value
+          WHERE a.id IS NULL OR a.active<>1 OR a.created<?)
+        ORDER BY (day=?) DESC,created LIMIT 8""",(day,cutoff,day)).fetchall()
+    for mid,uid,ids,buttons in changed:
+        rows=[]
+        for aid in json.loads(ids):
+            r=c.execute("SELECT id,data,created FROM anketa WHERE id=? AND active=1 AND created>=?",(aid,cutoff)).fetchone()
+            if r:
+                rows.append((r,json.loads(r["data"])))
+        text=candidates(b,rows) if rows else "В этой подборке больше нет активных анкет."
+        payload=message_body(text,json.loads(buttons))
+        payload["notify"]=False
+        try:
+            result=api.request(api.API+"/messages?message_id="+quote(mid,safe=""),
+                               json.dumps(payload).encode(),method="PUT")
+            if result.get("success") is False:
+                continue
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code not in (404,410):
+                log.warning("MAX card refresh: HTTP %s",error.code)
+                continue
+            rows=[]
+        except Exception as error:
+            log.warning("MAX card refresh: %s",type(error).__name__)
+            continue
+        with c:
+            if rows:
+                c.execute("UPDATE mx_cards SET ids=?,day=? WHERE mid=?",
+                          (json.dumps([r["id"] for r,_ in rows]),day,mid))
+            else:
+                c.execute("DELETE FROM mx_cards WHERE mid=?",(mid,))
+
+
 def alerts(b,c,*,probe=None):
     sent=set()
     if probe and c.execute("PRAGMA database_list").fetchone()[2]:
@@ -564,7 +621,12 @@ def alerts(b,c,*,probe=None):
                 sent.add(kind)
                 continue
             try:
-                send(uid,text,[HOME])
+                response=send(uid,text,[HOME])
+                if kind=="employer":
+                    mid=response.get("message",{}).get("body",{}).get("mid")
+                    if isinstance(mid,str) and mid:
+                        track_cards(c,uid,mid,ts,rows,[HOME])
+                        c.commit()
             except Exception:
                 log.warning("MAX alert failed: %s",kind)
     return sent
@@ -723,6 +785,7 @@ def worker(b):
                 with c:
                     c.execute("DELETE FROM mx_seen WHERE ts<?",(now()-7*86400,))
                     c.execute("UPDATE mx_people SET dialog='{}' WHERE last_seen<? AND dialog!='{}'",(now()-86400,))
+                refresh_cards(b,c)
                 alerts(b,c)
             if hook:
                 time.sleep(.25)

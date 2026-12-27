@@ -190,6 +190,70 @@ def _shared_terms(g, lines):
                 perks.append("гибкий график — подберём удобный вариант")
 
 
+def _offer_sections(g, role, lines):
+    """Recover explicit perks from one role. Keep training duties in their own section."""
+    offers=[]
+    inside=False
+    for line in lines:
+        if line.endswith(":"):
+            inside=bool(re.fullmatch(r"условия(?: работы)?|мы предлагаем|что предлагаем|у нас",line[:-1].strip(),re.I))
+        elif inside:
+            offers.append(line)
+
+    def replace(pattern, value):
+        # A model may have combined several benefits in one string.
+        for obj,key in ((g,"perks"),(g,"highlight"),(role,"details"),(role,"requirements")):
+            if not isinstance(obj.get(key),list):
+                continue
+            kept=[]
+            for item in obj[key]:
+                if not isinstance(item,str):
+                    continue
+                pieces=re.split(r";\s*",item)
+                parts=[x for x in pieces if not re.fullmatch(pattern,x.strip(" ."),re.I)]
+                if parts:
+                    kept.append("; ".join(parts) if len(parts)!=len(pieces) else item)
+            obj[key]=kept
+        if value:
+            g.setdefault("_conditions",[]).append("✅ "+value)
+
+    for line in dict.fromkeys(offers):
+        if re.fullmatch(r"обучение (?:новичков|новых сотрудников)",line,re.I) and lines.count(line)==1:
+            if not re.search(r"обучение (?:новичков|новых сотрудников)",str(g.get("_training","")),re.I):
+                replace(r"обучение(?: новичков| новых сотрудников)?",line)
+        elif re.fullmatch(r"атмосфера [а-яё-]{3,30}",line,re.I):
+            replace(re.escape(line),line)
+        elif re.fullmatch(r"ежедневн(?:ая выплата|ые выплаты)(?: зарплаты)?",line,re.I):
+            replace(r"ежедневн(?:ая выплата|ые выплаты)(?: зп| зарплаты)?|выплаты каждый день","Ежедневные выплаты")
+        else:
+            cost=r"по (?:себесу|себестоимости)"
+            free=r"бесплатн(?:ый|ые|ая|ое) (?:кальян|чай|кофе|питание|напитки)(?:\s*/\s*(?:чай|кофе|кальян))?"
+            m=re.fullmatch(rf"(?:({free}) и )?((?:позиции|блюда|напитки|еда)(?: из меню)?) {cost}",line,re.I)
+            if m:
+                if m[1]:
+                    replace(re.escape(m[1])+rf"(?: и (?:{re.escape(m[2])}|выплаты) {cost})?",m[1])
+                replace(rf"(?:выплат[аы]|оплата|{re.escape(m[2])}) {cost}",m[2]+" по себестоимости")
+
+    # A slash-separated pair represents two stations at the same address.
+    station=r"[А-ЯЁ][а-яё-]{2,30}(?: [А-ЯЁ][а-яё-]{2,20})?"
+    pairs=[m.groups() for x in lines if (m:=re.fullmatch(rf"(?:м\.|метро)\s*({station})\s*/\s*(?:м\.\s*)?({station})",x))]
+    place=g.get("place")
+    if len(pairs)!=1 or not isinstance(place,str) or ";" in place:
+        return
+    names=pairs[0]
+    alt="|".join(map(re.escape,names))
+    pattern=rf"(?<!\w)(?:м\.|метро)\s*(?:{alt})(?:\s*/\s*(?:м\.\s*)?(?:{alt}))?(?=,|$)"
+    if len(re.findall(pattern,place,re.I))!=1 or len(re.findall(r"\b(?:м\.|метро)\s*",place,re.I))!=1:
+        return
+    labels=[]
+    for name in names:
+        distance=next((x for x in offers if re.fullmatch(rf"\d{{1,2}} мин(?:ут[аы]?)?\.? от м\.\s*{re.escape(name)}",x,re.I)),None)
+        if distance:
+            replace(re.escape(distance),None)
+        labels.append(distance or "м. "+name)
+    g["place"]=re.sub(pattern,", ".join(labels),place,count=1,flags=re.I)
+
+
 def recover(g, lines):
     roles = g.get("positions", [])
     if any(re.fullmatch(r"От вас (?:небольшое )?резюме и готовность работать",x,re.I) for x in lines) and not g.get("contact_note"):
@@ -206,6 +270,7 @@ def recover(g, lines):
         return
     role = roles[0]
     _restore_requirements(g, role, lines)
+    _offer_sections(g,role,lines)
     place = str(g.get("place") or "").strip()
     if place and ";" not in place:
         import podbor as pb

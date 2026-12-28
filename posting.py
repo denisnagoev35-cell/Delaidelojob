@@ -817,6 +817,25 @@ def _compact_body(body):
     return body
 
 
+_QUALIFICATION = re.compile(
+    r"(?:(?:большой )?опыт|умение|(?:базовые )?знани[ея]|навыки?|владение|владеть|"
+    r"пунктуальность|аккуратность|грамотная речь|грамотная русская речь|"
+    r"опрятный внешний вид|желание работать|уверенно готовить)\b", re.I)
+
+
+def _split_qualifications(details, requirements):
+    # Prefer the requirement only when its full wording survived the display limits.
+    def normalize(x):
+        return re.sub(r"^работ(?:ать|а) за (.+ от \d+ (?:лет|год|года))$",
+                      r"опыт работы за \1", x, flags=re.I)
+
+    req = [normalize(x) for x in requirements]
+    skills = {x.casefold() for x in req if _QUALIFICATION.match(x)}
+    tasks = [x for x in details if normalize(x).casefold() not in skills
+             and x.casefold() != "заниматься любимым делом"]
+    return tasks, req
+
+
 def render(g, tags, conts, cut=0, expand=False):
     """Поля → пост в HTML. cut — сколько пунктов подробностей срезать с конца (чтобы влезть под обложку)."""
     e = html.escape
@@ -922,8 +941,14 @@ def render(g, tags, conts, cut=0, expand=False):
                and not (sch and re.match(r"график\b", x, re.I))]            # «График договорной» — уже в строке графика
         if any(x.casefold().rstrip(".") == "подмена" for x in det):
             det = [x for x in det if x.casefold().rstrip(".") not in ("разовая смена", "разовый выход")]
+        req_limit = 70
+        if len(pos) == 1 and not cut and any(70 < len(x) <= 90 and _QUALIFICATION.match(x)
+                                             for x in det):
+            req_limit = 90
         req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:]
-               for x in _list(_key_first(p.get("requirements"), KEY_REQ_RE), 6, 70)]
+               for x in _list(_key_first(p.get("requirements"), KEY_REQ_RE), 6, req_limit)]
+        if len(pos) == 1 and not cut:
+            det, req = _split_qualifications(det, req)
         if above:
             sch = ""   # график уже стоит под адресом
         head = (f"<b>{e(_cut(_s(p.get('title'), 200), 60))}</b>" if len(pos) > 1 else "") + \

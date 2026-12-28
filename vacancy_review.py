@@ -254,6 +254,55 @@ def _offer_sections(g, role, lines):
     g["place"]=re.sub(pattern,", ".join(labels),place,count=1,flags=re.I)
 
 
+def _protect_pay(g, roles, lines):
+    # A shift breakdown belongs only to its own hiring section.
+    headings = [(i, m[1].strip()) for i, line in enumerate(lines)
+                if (m := re.match(r"(?:мы в поисках|ищем)\s+([а-яё /-]+)", line, re.I))]
+    if len(headings) > len(roles):
+        return
+    breakdown = re.compile(
+        rf"смена от ({_AMOUNT}\s*{_CURRENCY})\s*\(ставка ({_AMOUNT}\s*{_CURRENCY})"
+        r" \+ (от \d+(?:[.,]\d+)?% от личных продаж)\)( \+ личные чаевые)?", re.I)
+    matches = [(i, m) for i, line in enumerate(lines) if (m := breakdown.fullmatch(line))]
+    if len(matches) == 1 and len(roles) == 1:
+        role = roles[0]
+        pay = str(role.get("pay") or "")
+        amount = _format_money(matches[0][1][1])
+        if _format_money(pay).startswith(amount + " (") and "ставка" in pay.lower():
+            role["pay"] = "от " + pay
+    if len(roles) > 1 and len(headings) == len(roles) and len(matches) == 1:
+        i, m = matches[0]
+        start, name = headings[-1]
+        owners = [r for r in roles if name.lower() in
+                  (r["title"].lower(), r["title"].lower() + "ов")]
+        if (len(owners) == 1 and start < i <= start + 5
+                and all(re.match(r"доход |график |смена с ", x, re.I) for x in lines[start+1:i])
+                and len({str(r.get("pay") or "") for r in roles}) == len(roles)):
+            total, base = map(_format_money, (m[1], m[2]))
+            # Restore only fragments otherwise suppressed as ambiguous across jobs.
+            shared = set.intersection(*[{_format_money(str(x)).lower() for x in r.get("details") or []}
+                                        for r in roles])
+            if (f"смена от {total}" in shared
+                    and f"ставка {base} + {m[3][3:].lower()}" in shared):
+                owners[0].setdefault("_verified", []).append(
+                    f"💰 Смена от {total} (ставка {base} + {m[3].lower()}){m[4] or ''}")
+    if len(roles) != 1:
+        return
+    role = roles[0]
+    for line in lines:
+        if not role.get("pay") and re.fullmatch(
+                r"(?:заработная плата|зарплата|ставка) обсуждается индивидуально"
+                r" и зависит от опыта(?:, графика и количества смен)?", line, re.I):
+            role.setdefault("_verified", []).append("💰 " + line)
+        m = re.search(r"(?:^|[.!?] )(?:уже )?с первого месяца (?:ты можешь|вы можете|можно) "
+                      rf"зарабатывать (более {_AMOUNT}\s*{_CURRENCY}) при графике "
+                      r"(\d/\d по \d{1,2} час(?:а|ов)?)$", line, re.I)
+        if m and m[2] == role.get("schedule"):
+            income = _format_money(m[1])
+            if income.split(" ", 1)[1] not in _format_money(str(role.get("pay") or "")):
+                g.setdefault("_usual", f"С первого месяца можно зарабатывать {income} при графике {m[2]}")
+
+
 def recover(g, lines):
     roles = g.get("positions", [])
     if any(re.fullmatch(r"От вас (?:небольшое )?резюме и готовность работать",x,re.I) for x in lines) and not g.get("contact_note"):
@@ -266,6 +315,8 @@ def recover(g, lines):
     _menu_duties(roles, lines)
     for role, section in _sections(roles, lines):
         _extra_terms(role, section, len(roles)==1, g.get("perks") if len(roles)==1 else [])
+    if sum(bool(re.match(r"вакансия:", line, re.I)) for line in lines) <= 1:
+        _protect_pay(g, roles, lines)
     if len(roles) != 1 or sum(bool(re.match(r"вакансия:", line, re.I)) for line in lines) > 1:
         return
     role = roles[0]

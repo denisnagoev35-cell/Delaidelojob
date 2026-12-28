@@ -919,9 +919,9 @@ def delete_all(con,uid):
 # ---------- работодатель: «Связаться» ----------
 
 def req_start(con, uid, chat_id, aid):
-    row = con.execute("SELECT * FROM anketa WHERE id=?", (aid,)).fetchone()
-    if not row or not row["active"]:
-        B.send(chat_id, "😕 Эта анкета уже снята — кандидат нашёл работу или удалил её.\n\n"
+    row = emp_profile(con,aid)
+    if not row:
+        B.send(chat_id, "😕 Эта анкета больше недоступна.\n\n"
                         "Свежие анкеты — в чате @delaijobchat")
         return
     if row["user_id"] == uid and not test_mode():
@@ -949,7 +949,7 @@ def req_message(con, msg):
     if not (2 <= len(venue) <= 60) or LINK_RE.search(venue):
         B.send(chat, "Напишите просто название заведения, например: <b>Кофейня «Зерно»</b>")
         return True
-    row = con.execute("SELECT * FROM anketa WHERE id=?", (s.get("aid"),)).fetchone()
+    row = emp_profile(con,s.get("aid"))
     st_set(con, f"ac:{uid}", None)
     if not row or not row["active"]:
         B.send(chat, "😕 Анкета уже снята.")
@@ -1057,11 +1057,51 @@ def emp_allowed(uid):
     return EMP_MODE == "test" and (uid in B.ADMIN_IDS or uid in B.TESTER_IDS)
 
 
+def emp_queries(q):
+    # Rows written by older versions contain just one query.
+    return q.get("queries", [q])
+
+
+def emp_query(st):
+    return {k: st[k] for k in ("prof", "place", "experience", "budget", "hours")
+            if st.get(k) and (k in ("prof", "place") or st[k] != "any")}
+
+
+def emp_key(q):
+    import hashlib
+    return hashlib.sha256(json.dumps(q, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def emp_filters():
+    return {
+        "experience": ("Опыт", {"any":"Любой опыт", **B.T.EXPERIENCE}),
+        "budget": ("Ставка", {"any":"Любая ставка", **{str(n):f"До {B.PB.money(n)} ₽ за смену"
+                                                       for n in (3000,4000,5000,6000,7000,8000,10000)}}),
+        "hours": ("График", SCHED_NAMES),
+    }
+
+
+def emp_profile(con, aid):
+    return con.execute("SELECT * FROM anketa WHERE id=? AND active=1 AND created>=?",
+                       (aid, int(time.time()) - EMP_DAYS * 86400)).fetchone()
+
+
+def emp_full(row):
+    d = json.loads(row["data"])
+    return f"№{row['id']} · {profile_date(row)}\n\n" + public_text(d)
+
+
 def emp_q_title(q):
+    if "queries" in q:
+        return emp_q_title(q["queries"][0]) if len(q["queries"])==1 else f"Запросов: {len(q['queries'])}"
     prof = q.get("prof") or "any"
     p = "Все профессии" if prof == "any" else prof_name(prof, {"prof_text": "Другие профессии"})
     pl = {"msk": "Москва", "any": "Москва и МО"}.get(q.get("place"), q.get("place") or "Москва и МО")
-    return f"{p} · {pl}"
+    parts = [p, pl]
+    for k, (_, opts) in emp_filters().items():
+        if q.get(k) in opts:
+            parts.append(opts[q[k]])
+    return " · ".join(parts)
 
 
 def emp_kb_prof():
@@ -1076,6 +1116,14 @@ def emp_kb_place():
 
 
 def emp_matches(row_data, q):
+    if "queries" in q:
+        return any(emp_matches(row_data, item) for item in q["queries"])
+    if q.get("experience") and row_data.get("exp") != q["experience"]:
+        return False
+    if q.get("budget") and int(row_data.get("salary") or 0) > int(q["budget"]):
+        return False
+    if q.get("hours") and row_data.get("sched") not in (None, "any", q["hours"]):
+        return False
     if q.get("prof") not in (None, "any") and row_data.get("prof") != q["prof"]:
         return False
     want, have = q.get("place") or "any", row_data.get("place") or "any"
@@ -1126,33 +1174,63 @@ def emp_sub_state(con, uid, q):
     r = con.execute("SELECT query, active FROM emp_subs WHERE user_id=?", (uid,)).fetchone()
     if not r or not r["active"]:
         return "none"
-    return "same" if json.loads(r["query"]) == q else "other"
+    return "same" if q in emp_queries(json.loads(r["query"])) else "other"
 
 
-def emp_show(con, uid, chat_id, mid, q, *, notice=""):
-    found = emp_find(con, q)
-    lines = [f"📋 <b>Анкеты: {html.escape(emp_q_title(q))}</b>", f"<i>за {EMP_DAYS} дней, свежие сверху</i>", ""]
-    shown = found[:EMP_LIST_MAX]
-    if shown:
-        lines += [emp_line(r, d) + "\n" for r, d in shown]
-        if len(found) > len(shown):
-            lines.append(f"<i>…и ещё {len(found) - len(shown)} в чате @delaijobchat</i>")
-    else:
-        lines.append("😕 Пока анкет под этот запрос нет. Включите уведомления — пришлём, как только появится.")
-    state = emp_sub_state(con, uid, q)
-    if state == "same":
-        lines.append("🔔 <i>Уведомления включены: новые анкеты под этот запрос бот пришлёт сам.</i>")
-    rows = []
-    btns = [(f"📩 Связаться №{r['id']}", f"ae:c:{r['id']}") for r, _ in shown]
-    rows += [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    rows.append([{"none": ("🔔 Присылать новые анкеты", "ae:on"), "same": ("🔕 Выключить уведомления", "ae:off"),
-                  "other": ("🔔 Присылать по этому запросу", "ae:on")}[state]])
-    rows.append([("⚙️ Изменить запрос", "ae:new")])
+def emp_saved(con, uid):
+    row=con.execute("SELECT query FROM emp_subs WHERE user_id=? AND active=1",(uid,)).fetchone()
+    return emp_queries(json.loads(row["query"])) if row else []
+
+
+def emp_store(con, uid, queries):
+    with con:
+        if queries:
+            con.execute("INSERT INTO emp_subs(user_id,query,active,created,day,sent_today) VALUES(?,?,1,?,'',0) "
+                        "ON CONFLICT(user_id) DO UPDATE SET query=excluded.query,active=1",
+                        (uid,json.dumps({"queries":queries}),int(time.time())))
+        else:
+            con.execute("UPDATE emp_subs SET active=0 WHERE user_id=?", (uid,))
+            con.execute("DELETE FROM emp_queue WHERE user_id=?", (uid,))
+
+
+def emp_manage(con, uid, chat, mid):
+    queries=emp_saved(con,uid)
+    lines=["🔔 <b>Подписки на новые анкеты</b>" if queries else "Активных подписок пока нет."]
+    rows=[]
+    for i, query in enumerate(queries,1):
+        lines.append(f"{i}. {html.escape(emp_q_title(query))}")
+        rows.append([(f"Открыть №{i}","ae:open:"+emp_key(query)),(f"Отключить №{i}","ae:drop:"+emp_key(query))])
+    rows.extend([[("🔎 Новый поиск","ae:new")],B.nav_row("emp")])
+    B.edit(chat,mid,"\n\n".join(lines),B.kb(rows))
+
+
+def emp_show(con, uid, chat_id, mid, q, *, notice="", page=0):
+    found = [(r,d) for r,d in emp_find(con,q) if r["user_id"]!=uid]
+    pages=max(1,(len(found)+EMP_LIST_MAX-1)//EMP_LIST_MAX)
+    page=max(0,min(page,pages-1))
+    st_set(con,f"ae:{uid}",dict(q,done=True,page=page))
+    shown=found[page*EMP_LIST_MAX:(page+1)*EMP_LIST_MAX]
+    lines=[f"📋 <b>{html.escape(emp_q_title(q))}</b>",
+           f"За {EMP_DAYS} дней найдено {len(found)} · Страница {page+1} из {pages}", ""]
+    lines.extend(emp_line(r,d)+"\n" for r,d in shown)
+    if not shown:
+        lines.append("Пока нет подходящих анкет. Подпишитесь, чтобы узнать о новых.")
+    rows=[]
+    for r,_ in shown:
+        aid=r["id"]
+        rows.append([(f"Анкета №{aid}",f"ae:view:{aid}"),(f"📩 Связаться №{aid}",f"ae:c:{aid}")])
+    nav=[(label,f"ae:page:{i}") for label,i in (("⬅️ Предыдущая",page-1),("Следующая ➡️",page+1)) if 0<=i<pages]
+    if nav:
+        rows.append(nav)
+    same=emp_sub_state(con,uid,q)=="same"
+    rows.append([("🔕 Отключить этот запрос","ae:off") if same else ("🔔 Присылать новые анкеты","ae:on")])
+    rows.append([("⚙️ Фильтры","ae:filters"),("🔔 Мои подписки","ae:subs")])
+    rows.append([("🔎 Изменить запрос","ae:new")])
+    rows.append(B.nav_row("ae:p:"+q["prof"]))
     if notice:
         lines.append(notice)
-    rows.append(B.nav_row("ae:p:" + q["prof"]))
-    B.edit(chat_id, mid, "\n".join(lines), B.kb(rows))
-    B.event(con, uid, "emp_list", json.dumps(q, ensure_ascii=False))
+    B.edit(chat_id,mid,"\n".join(lines),B.kb(rows))
+    B.event(con,uid,"emp_list",json.dumps(q,ensure_ascii=False))
 
 
 def emp_start(con, uid, chat_id):
@@ -1167,6 +1245,56 @@ def emp_callback(con, uid, chat_id, mid, data):
     parts = data.split(":", 2)
     step = parts[1] if len(parts) > 1 else ""
     val = parts[2] if len(parts) > 2 else ""
+    if step in ("subs","drop","open"):
+        saved=emp_saved(con,uid)
+        selected=next((x for x in saved if emp_key(x)==val),None)
+        if selected and step=="drop":
+            emp_store(con,uid,[x for x in saved if x!=selected])
+        if selected and step=="open":
+            return emp_show(con,uid,chat_id,mid,selected)
+        return emp_manage(con,uid,chat_id,mid)
+    if step=="all":
+        return emp_show(con,uid,chat_id,mid,{"prof":"any","place":"any"})
+    if step=="view" and val.isdigit():
+        row=emp_profile(con,int(val))
+        back="ae:page:"+str(st.get("page",0)) if st.get("done") else "ae:start"
+        rows=[B.nav_row(back)]
+        if row:
+            rows.insert(0,[("📩 Связаться",f"ae:c:{val}")])
+            if row["chat_id"]==CHAT and row["message_id"] and CHAT.startswith("@"):
+                rows.insert(0,[("Открыть в чате",f"https://t.me/{CHAT[1:]}/{row['message_id']}")])
+        return B.edit(chat_id,mid,emp_full(row) if row else "Анкета больше недоступна.",B.kb(rows))
+    if st.get("done"):
+        q=emp_query(st)
+        page=st.get("page",0)
+        if step=="page" and val.isdigit():
+            return emp_show(con,uid,chat_id,mid,q,page=int(val))
+        if step=="filters":
+            rows=[[(label,"ae:filter:"+k)] for k,(label,_) in emp_filters().items()]
+            rows += [[("Сбросить фильтры","ae:reset")], B.nav_row(f"ae:page:{page}")]
+            return B.edit(chat_id,mid,"⚙️ "+html.escape(emp_q_title(q)),B.kb(rows))
+        if step=="reset":
+            return emp_show(con,uid,chat_id,mid,{k:q[k] for k in ("prof","place")})
+        if step=="filter" and val in emp_filters():
+            label,choices=emp_filters()[val]
+            rows=[[(v,f"ae:{val}:{k}")] for k,v in choices.items()]
+            return B.edit(chat_id,mid,label,B.kb(rows+[B.nav_row("ae:filters")]))
+        if step in emp_filters() and val in emp_filters()[step][1]:
+            q[step]=val
+            return emp_show(con,uid,chat_id,mid,emp_query(q))
+        if step in ("on","off"):
+            saved=emp_saved(con,uid)
+            if step=="on" and q not in saved:
+                saved.append(q)
+            if step=="off":
+                saved=[x for x in saved if x!=q]
+            emp_store(con,uid,saved)
+            B.event(con,uid,"emp_sub_"+step)
+            notice=("🔔 Подписка включена. Ночью копим анкеты для утренней сводки." if step=="on"
+                    else "Подписка на этот запрос отключена.")
+            return emp_show(con,uid,chat_id,mid,q,page=page,notice=notice)
+    if step=="off":
+        return emp_manage(con,uid,chat_id,mid)
     if step == "start" or step == "new":
         st_set(con, f"ae:{uid}", {})
         B.edit(chat_id, mid, "📋 <b>Анкеты кандидатов</b>\n\nКого ищете?", emp_kb_prof())
@@ -1182,27 +1310,9 @@ def emp_callback(con, uid, chat_id, mid, data):
         else:
             st["place"] = val
             st["done"] = True
-            emp_show(con, uid, chat_id, mid, {"prof": st["prof"], "place": val})
+            return emp_show(con, uid, chat_id, mid, {"prof": st["prof"], "place": val})
     elif step == "c" and val.isdigit():
         req_start(con, uid, chat_id, int(val))
-    elif step == "on" and st.get("done"):
-        q = {"prof": st["prof"], "place": st["place"]}
-        con.execute("INSERT INTO emp_subs(user_id, query, active, created, day, sent_today) VALUES(?,?,1,?,'',0) "
-                    "ON CONFLICT(user_id) DO UPDATE SET query=excluded.query, active=1",
-                    (uid, json.dumps(q, ensure_ascii=False), int(time.time())))
-        con.commit()
-        B.event(con, uid, "emp_sub_on", json.dumps(q, ensure_ascii=False))
-        emp_show(con, uid, chat_id, mid, q,
-                 notice=f"Не больше {EMP_DAILY_MAX} в день. Ночью не беспокою, утром пришлю сводку.")
-    elif step == "off":
-        con.execute("UPDATE emp_subs SET active=0 WHERE user_id=?", (uid,))
-        con.execute("DELETE FROM emp_queue WHERE user_id=?", (uid,))
-        con.commit()
-        B.event(con, uid, "emp_sub_off")
-        if st.get("done"):
-            emp_show(con, uid, chat_id, mid, {"prof": st["prof"], "place": st["place"]})
-        else:
-            B.edit(chat_id, mid, "🔕 Уведомления об анкетах выключены.", B.kb([[("📋 Анкеты кандидатов", "ae:start")]]))
     else:
         B.edit(chat_id, mid, "Давайте начнём заново 🙂", B.kb([[("📋 Анкеты кандидатов", "ae:start")]]))
         return
@@ -1228,7 +1338,7 @@ def emp_city(con, msg):
 
 def emp_card_kb(aid):
     return B.kb([[("📩 Связаться", f"ae:c:{aid}")],
-                 [("⚙️ Изменить запрос", "ae:new"), ("🔕 Выключить", "ae:off")], [("🏠 В меню","bottom:menu")]])
+                 [("⚙️ Изменить запрос", "ae:new"), ("🔔 Подписки", "ae:subs")], [("🏠 В меню","bottom:menu")]])
 
 
 def emp_deliver(con, sub, row, d, force=False):
@@ -1245,7 +1355,7 @@ def emp_deliver(con, sub, row, d, force=False):
         con.execute("INSERT OR IGNORE INTO emp_queue VALUES(?,?,?)", (sub["user_id"], row["id"], int(time.time())))
         con.commit()
         return "queued"
-    q = json.loads(sub["query"])
+    q = next((x for x in emp_queries(json.loads(sub["query"])) if emp_matches(d,x)), {})
     text = f"🆕 <b>Новая анкета</b> · {profile_date(row)}\n<i>{html.escape(emp_q_title(q))}</i>\n\n" + public_text(d)
     ids=B.DL.claim(con,"emp",uid,[aid])
     if not ids:
@@ -1322,7 +1432,7 @@ def emp_digest(con, uid, force=False):
     if remaining:
         lines.append(f"<i>Ещё {len(remaining)} — в следующей сводке.</i>")
     btns = [(f"📩 Связаться №{r['id']}", f"ae:c:{r['id']}") for r in shown]
-    kbrows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [[("⚙️ Изменить запрос", "ae:new"), ("🔕 Выключить", "ae:off")]]
+    kbrows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [[("⚙️ Изменить запрос", "ae:new"), ("🔔 Подписки", "ae:subs")]]
     text,markup="\n".join(lines),B.kb(kbrows)
     ids=B.DL.claim(con,"emp",uid,[r["id"] for r in shown])
     if not ids: return 0

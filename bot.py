@@ -1145,10 +1145,13 @@ def on_callback(con, cq):
         edit(chat_id, mid, welcome(con, uid), home_kb(con, uid))
     elif data == "emp":
         event(con, uid, "employer")
-        rows = [[("📋 Анкеты кандидатов", "ae:start")]] if AN.emp_allowed(uid) else []
-        edit(chat_id, menu_mid, T.EMPLOYER.format(contact=T.CONTACT, oferta=T.OFERTA_URL),
-             kb(rows + [[("✍️ Написать", f"https://t.me/{T.CONTACT.lstrip('@')}")],
-                        nav_row(parent_screen(con, uid, mid, "employer"))]))
+        rows = [[("📢 Разместить вакансию", "https://t.me/delaidelojob?direct")]]
+        if AN.emp_allowed(uid):
+            rows += [[("🔎 Найти сотрудника", "ae:start")],
+                     [("🔔 Мои подписки", "ae:subs")],
+                     [("📋 Все анкеты", "ae:all")]]
+        rows.append(nav_row(parent_screen(con, uid, mid, "employer")))
+        edit(chat_id, menu_mid, T.EMPLOYER, kb(rows))
     elif data == "nav:jobs" and chat_id == uid and podbor_allowed(uid):
         st = pb_get(con, uid)
         if st.get("_previous") and not st.get("done"):

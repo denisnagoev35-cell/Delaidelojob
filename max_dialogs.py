@@ -392,7 +392,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
                 track_cards(c,u,ref[0],ref[1],profiles,buttons)
         if not s.get("gate") and len(trail)>1 and trail[-1] not in ("remove","delete","publish","subscribed","off","input:name","input:phone") and not trail[-1].startswith("view="):
             # Persist choices, never contact details or executable confirmations.
-            keep=("flow","trail","ad_entry","prof","place","reg","exp","schedule","salary","consent","unit","hours","rate","shifts")
+            keep=("experience","budget","flow","trail","ad_entry","prof","place","reg","exp","schedule","salary","consent","unit","hours","rate","shifts")
             data={k:s[k] for k in keep if k in s}
             data["pilot_mode"]=get(c,"mode")
             c.execute("INSERT OR REPLACE INTO mx_draft VALUES(?,?,?,?)",(u,s["flow"],ts,json.dumps(data)))
@@ -411,7 +411,14 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
         s.setdefault("trail",[]).append("subscribed")
         return screen("🔔 Уведомления включены. Настроить их можно в разделе «Уведомления».")
 
-    if action and action not in ("home","salary","form","jobs","employer","alerts"):
+    if re.fullmatch(r"candidate:[0-9]{1,15}",action or ""):
+        aid=action.split(":")[1]
+        if not c.execute("SELECT 1 FROM mx_cards m, json_each(m.ids) x WHERE m.uid=? AND x.value=? "
+                         "AND m.created>? LIMIT 1",(u,int(aid),ts-7*86400)).fetchone():
+            return send(u,"Подборка устарела. Откройте свежие анкеты из меню.",[HOME])
+        s={"flow":"employer","trail":["employer"]}
+        action="ecard="+aid
+    elif action and action not in ("home","salary","form","jobs","employer","alerts"):
         nonce,_,key = action.partition(":")
         if nonce!=s.get("nonce") or key not in s.get("allowed",[]):
             return
@@ -529,7 +536,10 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
                       f'С чего начнём?\n\n🔒 <a href="{b.T.PRIVACY_URL}">Какие данные мы собираем и зачем</a>',opts,menu=False)
     if action=="alerts":
         labels = {"jobs":"Вакансии","weekly":"Обзор недели","employer":"Новые анкеты"}
-        opts = [("Отключить · "+labels[k],"off="+k) for k, in c.execute("SELECT kind FROM mx_alerts WHERE uid=?",(u,))]
+        opts = [("🔔 Подписки на анкеты","esubs") if k=="employer" else ("Отключить · "+labels[k],"off="+k)
+                for k, in c.execute("SELECT kind FROM mx_alerts WHERE uid=?",(u,))]
+        if any(a=="esubs" for _,a in opts):
+            opts.append(("Отключить все уведомления об анкетах","off=employer"))
         return screen("Активные подписки" if opts else "Подписок нет. Их можно включить после подбора или расчёта.",opts)
     if action.startswith("off="):
         c.execute("DELETE FROM mx_alerts WHERE uid=? AND kind=?",(u,action[4:]))
@@ -555,8 +565,15 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
         if action=="employer":
             if b.AN.EMP_MODE!="on" and get(c,"mode")!="pilot":
                 return screen("Поиск пока недоступен.")
-            return screen("Подбор сотрудников",[("Найти кандидатов","find"),("Разместить вакансию",api.PLACEMENT_URL)])
+            return screen(b.T.EMPLOYER,[("📢 Разместить вакансию",api.PLACEMENT_URL),
+                                        ("🔎 Найти сотрудника","find"),("🔔 Мои подписки","esubs"),
+                                        ("📋 Все анкеты","eall")])
         return professions()
+    if action=="esubs":
+        s["flow"]="employer"
+    if s.get("flow")=="employer":
+        import employer_max
+        return employer_max.handle(b,c,u,s,action,text,ts,screen,candidates,event,live,replay)
     if action=="remove":
         return screen("Снять анкету и удалить данные анкеты?",[("Да, удалить","delete")])
     if action=="delete":
@@ -586,13 +603,7 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
     if action.startswith(("reg=","place=")):
         k,v=action.split("=")
         s[k]=v
-        if flow=="employer":
-            event("Работодатель")
-            rows=b.AN.emp_find(c,s)
-            return screen(candidates(b,rows),[("🔔 Новые анкеты","subemp")],profiles=rows)
         return choose("Сколько у тебя опыта?","exp",b.T.EXPERIENCE)
-    if action=="subemp":
-        return save_alert("employer",["prof","place"],ts)
     if action.startswith("exp="):
         s["exp"]=action[4:]
         if flow=="salary":
@@ -777,7 +788,7 @@ def jobs(b,c,s,after=0,buttons=None):
 
 
 def candidates(b,rows):
-    lines=["Анкеты · контакт через Telegram" if rows else "Подходящих анкет пока нет."]
+    lines=["Анкеты · ссылки для связи через Telegram" if rows else "Подходящих анкет пока нет."]
     for r,d in rows[:4]:
         lines.append(b.AN.emp_line(r,d)+f'\n<a href="https://t.me/{b.BOT_USERNAME}?start=c_{r["id"]}">Связаться</a>')
     return "\n\n".join(lines)
@@ -807,8 +818,16 @@ def refresh_cards(b,c):
             r=c.execute("SELECT id,data,created FROM anketa WHERE id=? AND active=1 AND created>=?",(aid,cutoff)).fetchone()
             if r:
                 rows.append((r,json.loads(r["data"])))
-        text=candidates(b,rows) if rows else "В этой подборке больше нет активных анкет."
-        payload=message_body(text,json.loads(buttons))
+        opts=json.loads(buttons)
+        valid={str(r["id"]) for r,_ in rows}
+        detail=any(":econtact=" in a for _,a in opts)
+        opts=[(label,a) for label,a in opts if not (":econtact=" in a or ":ecard=" in a)
+              or a.split("=")[-1] in valid]
+        opts=[(label,a) for label,a in opts if not a.startswith("candidate:") or a[10:] in valid]
+        if detail and not rows:
+            opts=[(label,a) for label,a in opts if not a.startswith("https://t.me/")]
+        text=(b.AN.emp_full(rows[0][0]) if detail else candidates(b,rows)) if rows else "В этой подборке больше нет активных анкет."
+        payload=message_body(text,opts)
         payload["notify"]=False
         try:
             result=api.request(api.API+"/messages?message_id="+quote(mid,safe=""),
@@ -856,7 +875,24 @@ def alerts(b,c,*,probe=None):
         elif kind=="jobs":
             text=jobs(b,c,q,cursor)
         else:
-            rows=[pair for pair in b.AN.emp_find(c,q) if pair[0]["created"]>cursor and pair[0]["user_id"]!=-uid]
+            # Keep unshown IDs across ticks, rechecking active status and filters.
+            pending=set(q.get("pending",[]))
+            last=q.get("last_id")
+            high=c.execute("SELECT COALESCE(MAX(id),0) FROM anketa WHERE active=1").fetchone()[0]
+            eligible=[]
+            for row,d in reversed(b.AN.emp_find(c,q)):
+                if row["user_id"]==-uid:
+                    continue
+                fresh=row["id"]>last if last is not None else row["created"]>cursor
+                if fresh and q.get("starts"):
+                    fresh=any(row["id"]>q["starts"].get(b.AN.emp_key(x),0) and b.AN.emp_matches(d,x)
+                              for x in b.AN.emp_queries(q))
+                if row["id"] in pending or fresh:
+                    eligible.append((row,d))
+            eligible.sort(key=lambda pair:pair[0]["id"])
+            rows=eligible[:4]
+            q["pending"]=[row["id"] for row,_ in eligible[4:]]
+            q["last_id"]=max(last or 0,high)
             if rows:
                 text=candidates(b,rows)
         if text and not probe and get(c,"mode")=="live":
@@ -867,14 +903,21 @@ def alerts(b,c,*,probe=None):
             if not status:
                 text=""
         # Claim before network I/O; never blindly repeat a notification on timeout.
-        c.execute("UPDATE mx_alerts SET cursor=? WHERE uid=? AND kind=?",(ts,uid,kind))
+        if kind=="employer":
+            updated=json.dumps(q)
+            claim=c.execute("UPDATE mx_alerts SET query=?,cursor=? WHERE uid=? AND kind=? AND cursor=? AND query=?",
+                            (updated,ts,uid,kind,cursor,raw))
+        else:
+            claim=c.execute("UPDATE mx_alerts SET cursor=? WHERE uid=? AND kind=? AND cursor=?",(ts,uid,kind,cursor))
         c.commit()
+        if not claim.rowcount:
+            continue
         if text:
             if probe:
                 # The isolated database has no real channel or applicant IDs.
                 text=re.sub(r"<a [^>]+>Связаться</a>", "", text)
                 text=re.sub(r"<a [^>]+>(.*?) · Telegram</a>", r"\1", text)
-                text=text.replace("Анкеты · контакт через Telegram","Новая анкета")
+                text=text.replace("Анкеты · ссылки для связи через Telegram","Новая анкета")
                 buttons=[("Отправить тестовую анкету в Telegram","check:"+probe["token"])] if kind=="employer" else []
                 response=send(uid,"🧪 Тест · "+text.strip(),buttons)
                 if "cleanup" in probe:
@@ -882,12 +925,21 @@ def alerts(b,c,*,probe=None):
                 sent.add(kind)
                 continue
             try:
-                response=send(uid,text,[HOME])
+                buttons=([(f"Анкета №{r['id']} в MAX",f"candidate:{r['id']}") for r,_ in rows]
+                         if kind=="employer" else [])+[HOME]
+                response=send(uid,text,buttons)
                 if kind=="employer":
                     mid=response.get("message",{}).get("body",{}).get("mid")
                     if isinstance(mid,str) and mid:
-                        track_cards(c,uid,mid,ts,rows,[HOME])
+                        track_cards(c,uid,mid,ts,rows,buttons)
                         c.commit()
+            except urllib.error.HTTPError as error:
+                if kind=="employer" and error.code==429:
+                    q["pending"]=[row["id"] for row,_ in rows]+q["pending"]
+                    with c:
+                        c.execute("UPDATE mx_alerts SET query=? WHERE uid=? AND kind=? AND query=? AND cursor=?",
+                                  (json.dumps(q),uid,kind,updated,ts))
+                log.warning("MAX alert failed: %s HTTP %s",kind,error.code)
             except Exception:
                 log.warning("MAX alert failed: %s",kind)
     return sent
@@ -952,7 +1004,7 @@ def process(b,c,args):
         row=c.execute("SELECT dialog FROM mx_people WHERE uid=?",(uid,)).fetchone()
         current=json.loads(row[0]) if row else {}
         nonce,_,key=action.partition(":")
-        stale=action!="home" and (nonce!=current.get("nonce") or key not in current.get("allowed",[]))
+        stale=action!="home" and not re.fullmatch(r"candidate:[0-9]{1,15}",action) and (nonce!=current.get("nonce") or key not in current.get("allowed",[]))
         try:
             answer={"notification":"Кнопка устарела. Открой /menu."} if stale else {}
             call("/answers?callback_id="+quote(cid,safe=""),answer)

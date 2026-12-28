@@ -1315,6 +1315,8 @@ def covers(con, prof=None):
 
 def _cover_label(con, d):
     c = d.get("cover")
+    if c == "manual":
+        return "📤 Готовая обложка"
     if c == "src":
         return "фото из исходника"
     if c == "gen":
@@ -1330,6 +1332,8 @@ def _cover_file(con, d):
     if d.get("kind") == "button":
         return d.get("original_photo")
     c = d.get("cover")
+    if c == "manual":
+        return d.get("manual_fid")
     if c == "src":
         return d.get("photo")
     if c == "gen":
@@ -1422,6 +1426,7 @@ def cover_kb(con, d):
         mark = "✅ " if d.get("cover") == r["id"] else ("⭐ " if r["id"] == sug else "")
         rows.append((mark + r["name"], f"po:cset:{r['id']}"))
     out = [rows[i:i + 2] for i in range(0, len(rows), 2)]
+    out.insert(0, [(("✅ " if d.get("cover") == "manual" else "") + "📤 Загрузить готовую", "po:upload")])
     out.append([(("✅ " if d.get("cover") == "gen" else "") + "🎨 Сгенерировать из фото", "po:gen")])
     out.append([(("✅ " if not d.get("cover") else "") + "🚫 Без обложки", "po:cset:none")])
     out.append([("↩️ К превью", "po:back")])
@@ -3099,11 +3104,82 @@ def _markup(chat, mid, markup):
             log.warning("posting markup: %s", e)
 
 
+# Ready-made artwork bypasses cover_gen. A new action cancels the photo prompt.
+_cover_uploads = {}
+
+
+def _request_cover(con, uid, chat, mid, qid):
+    if qid:
+        row = con.execute("SELECT * FROM post_queue WHERE id=? AND status='wait'", (qid,)).fetchone()
+        if not row or _queued_draft(row).get("kind") == "button":
+            B.send(chat, "Открой актуальную карточку в очереди.")
+            return
+        target = (row["text"], row["file_id"], row["at"])
+        back = f"po:qone:{qid}"
+    else:
+        d = _get(con, uid)
+        if not d.get("text") or d.get("kind") == "button" or d.get("preview_mid") != mid or d.get("wait"):
+            B.send(chat, "Открой последнее превью вакансии.")
+            return
+        target = (d["text"], _cover_file(con, d), mid)
+        back = "po:back"
+    if plain_len(target[0]) > CAPTION_MAX:
+        B.send(chat, f"Сначала сократи текст до {CAPTION_MAX} знаков.")
+        return
+    _button_edits.pop(uid, None)
+    _qedit_set(con, uid, None)
+    _cover_uploads[uid] = (chat, mid, qid, target, time.monotonic() + 900)
+    _markup(chat, mid, B.kb([[("↩️ Назад", back)]]))
+    B.send(chat, "Пришли одну готовую обложку как фото без подписи. Поставлю её без изменений. "
+                 "На загрузку есть 15 минут.")
+
+
+def _receive_cover(con, msg):
+    uid, chat = msg["from"]["id"], msg["chat"]["id"]
+    origin, mid, qid, target, until = _cover_uploads[uid]
+    if origin != chat:
+        return
+    if time.monotonic() > until:
+        _cover_uploads.pop(uid, None)
+        B.send(chat, "Время загрузки истекло. Выбери обложку заново.")
+        return
+    if not msg.get("photo") or msg.get("caption") or msg.get("media_group_id"):
+        B.send(chat, "Нужно одно фото без подписи. Для отмены нажми «Назад».")
+        return
+    _cover_uploads.pop(uid, None)
+    fid = msg["photo"][-1]["file_id"]
+    if qid:
+        cur = con.execute("UPDATE post_queue SET file_id=? WHERE id=? AND status='wait' "
+                          "AND text=? AND file_id IS ? AND at=?", (fid, qid, *target))
+        con.commit()
+        if not cur.rowcount:
+            B.send(chat, "Пост изменился или уже вышел. Обложку не заменил.")
+            return
+        _markup(chat, mid, None)
+        queue_one(con, chat, qid)
+    else:
+        d = _get(con, uid)
+        if d.get("wait") or d.get("kind") == "button" or (d.get("text"), _cover_file(con, d), d.get("preview_mid")) != target:
+            B.send(chat, "Черновик изменился. Открой последнее превью.")
+            return
+        d.update(cover="manual", manual_fid=fid)
+        _set(con, uid, d)
+        _markup(chat, mid, None)
+        preview(con, uid, chat)
+
+
 def callback(con, uid, chat, mid, data):
     if not allowed(uid):
         return
     parts = data.split(":")
     act = parts[1] if len(parts) > 1 else ""
+    _cover_uploads.pop(uid, None)
+    if act == "upload":
+        if len(parts) == 2:
+            _request_cover(con, uid, chat, mid, 0)
+        elif len(parts) == 3 and parts[2].isdecimal():
+            _request_cover(con, uid, chat, mid, int(parts[2]))
+        return
     if act == "sound":
         if len(parts) != 4 or not parts[2].isdecimal() or parts[3] not in ("0", "1"):
             return
@@ -3675,6 +3751,7 @@ def queue_cover_kb(con, qid):
     cur = (r["file_id"] or "") if r else ""
     btns = [(("✅ " if cur == f"cover:{c['id']}" else "") + c["name"], f"po:qcset:{qid}:{c['id']}") for c in covers(con)]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.insert(0, [("📤 Загрузить готовую", f"po:upload:{qid}")])
     rows.append([(("✅ " if not cur else "") + "🚫 Без обложки", f"po:qcset:{qid}:none")])
     rows.append([("↩️ Назад", f"po:qone:{qid}")])
     return B.kb(rows)
@@ -3872,7 +3949,11 @@ def on_message(con, msg):
     text = (msg.get("text") or msg.get("caption") or "").strip()
     cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
     if cmd:
+        _cover_uploads.pop(uid, None)
         _button_edits.pop(uid, None)
+    if uid in _cover_uploads:
+        _receive_cover(con, msg)
+        return True
     if uid in _button_edits:
         _edit_button_message(con, msg)
         return True

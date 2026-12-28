@@ -1096,6 +1096,31 @@ def _linked_footer(text):
     return text[:-len(old)] + vacancy_footer() if text.endswith(old) else text
 
 
+def _offer_context(text, g, lines, limit):
+    """Enrich only the spare caption space. Keep the existing fields intact."""
+    import vacancy_review
+    if len(g.get("positions") or []) != 1:
+        return text
+    schedule = re.search(r"^⏰ (.+)$", text, re.M)
+    income = re.search(r"^💰 С первого месяца можно зарабатывать более [\d ]+ ₽( при графике (.+))$", text, re.M)
+    if schedule and income and vacancy_review._same_shift(income[2], schedule[1]):
+        text = text[:income.start(1)] + text[income.end(1):]
+    about, stage = vacancy_review.context(lines, _s(g.get("venue")), text)
+    for label, detail, anchor in (("🎯", stage, "\n\n📩 "),
+                                  ("🏢", about, "\n\n<blockquote")):
+        if not detail:
+            continue
+        at = text.find(anchor)
+        if at < 0:
+            at = text.find("\n\n📩 ")
+        if at < 0:
+            continue
+        candidate = text[:at] + "\n\n" + label + " " + html.escape(detail) + text[at:]
+        if plain_len(_linked_footer(candidate)) <= limit:
+            text = candidate
+    return text
+
+
 def render_fit(g, tags, conts, limit=1000):
     roles = g.get("positions") or []
     if len(roles) > 1 and any(isinstance(p, dict) and isinstance(p.get("details"), list)
@@ -2743,6 +2768,7 @@ def assemble(d, g):
             d["shared_pay_check"] = ambiguous
             g["_ambiguous"] = ambiguous
         d["text"] = render_fit(g, d["tags"], d["contacts"], CAPTION_MAX - 24)
+        d["text"] = _offer_context(d["text"], g, lines, CAPTION_MAX - 24)
     else:   # без нейросети — очищенный исходник без контактов (они уйдут строкой «Отклик»)
         short = _local_summary(base, d["tags"], d["contacts"]) if d.get("rewrite_error") else None
         if short:

@@ -516,3 +516,56 @@ def restore_places(g, src):
             moscow = True
         g["_places"] = [("Москва, " if moscow else "") + x for x in addresses]
         g["place"] = g["_places"][0]
+
+def _employer(line, venue):
+    """Only take a complete, attributed factual description, never hiring copy."""
+    m = re.match(r"(?:[А-Яа-яЁё]+! )?(?:мы\s*[—–-]\s*)?([^,!.]{1,60}?)(?:\s+[—–-]\s+|,\s+)"
+                 r"(?:(?:легендарная|активно развивающаяся) )?(сеть [^.!\n]+)", line, re.I)
+    if not m:
+        return ""
+    name = m[1].strip(" «»\"").casefold()
+    if name != "мы" and (not name or name != venue.strip(" «»\"").casefold()
+                          and f"«{name}»" not in venue.casefold()):
+        return ""
+    desc = re.split(r", (?:сейчас )?мы (?:в поиске|ищем|приглашаем)\b", m[2], flags=re.I)[0]
+    if not re.fullmatch(r"сеть (?:из \d{1,4} )?(?:современных |московских )?"
+                        r"(?:кофеен|лаунж-баров|баров|ресторанов|кафе|пекарен)"
+                        r"(?: с [а-яё ,–-]+| [а-яё-]+ кухни|, представленная в [а-яё]+ странах)?",
+                        desc, re.I) or len(desc) > 140:
+        return ""
+    if re.search(r"\b(?:ищем|требуется|приглашаем|вакансии|отклик|резюме|пишите)\b", desc, re.I):
+        return ""
+    desc = re.sub(r"\bс собственным\b", "со своим", desc, flags=re.I)
+    return desc[0].upper() + desc[1:]
+
+
+def _selection(line):
+    if re.search(r"(?:^|, )договоримся о собеседовании и стажировочной смене$", line, re.I):
+        return "Собеседование и стажировочная смена"
+    m = re.fullmatch(r"первый этап отбора\s*[—–-]\s*(онлайн[- ]демонстрация должности|"
+                     r"онлайн[- ]собеседование|видеособеседование|собеседование)"
+                     r"(?:\. (.+))?", line, re.I)
+    if not m:
+        return ""
+    result = "Первый этап отбора — " + m[1]
+    if not m[2]:
+        return result
+    # Keep the employer's actual instructions and time limits together.
+    if (len(m[2]) <= 200 and re.fullmatch(r"[а-яёa-z0-9 ,–—-]+", m[2], re.I)
+            and not re.search(r"\d{4}|(?:\d[ -]*){7}|телефон|пишите по", m[2], re.I)):
+        return result + ". " + m[2] + "."
+    return ""
+
+
+def context(lines, venue, rendered):
+    """Avoid adding a second description or repeating application instructions."""
+    visible = html.unescape(re.sub(r"<[^>]*>", "", rendered)).casefold()
+    descriptions = {x for line in lines if (x := _employer(line, venue))}
+    steps = {x for line in lines if (x := _selection(line))}
+    about = descriptions.pop() if len(descriptions) == 1 else ""
+    stage = steps.pop() if len(steps) == 1 else ""
+    if about.casefold() in visible or (about and re.search(r"\bсеть (?:из )?\d+\b", visible)):
+        about = ""
+    if re.search(r"этап отбора|стажировочн\w* смен|видеовизитк|онлайн[- ](?:собеседование|демонстрация)", visible):
+        stage = ""
+    return about, stage

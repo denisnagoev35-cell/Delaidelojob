@@ -830,7 +830,11 @@ def _split_qualifications(details, requirements, source=""):
                       r"опыт работы за \1", x, flags=re.I)
 
     req = [normalize(x) for x in requirements]
-    skills = {x.casefold() for x in req if _QUALIFICATION.match(x)}
+    def skill_key(x):
+        # Ignore only the introductory verb. Duration and scope must match.
+        return re.sub(r"^иметь\s+(?=опыт\b)", "", normalize(x).casefold())
+
+    skills = {skill_key(x) for x in req if _QUALIFICATION.match(skill_key(x))}
     # A model may leave skills only in details. Move them only when the
     # employer explicitly lists them as qualifications, with the same object.
     if len(req) < 6 and any(re.match(r"уверенно готовить |владеть ", x, re.I) for x in details):
@@ -848,7 +852,7 @@ def _split_qualifications(details, requirements, source=""):
             if any(re.search(pattern, clause.strip()) for clause in clauses):
                 req.append(key)
                 skills.add(key)
-    tasks = [x for x in details if normalize(x).casefold() not in skills
+    tasks = [x for x in details if skill_key(x) not in skills
              and x.casefold() != "заниматься любимым делом"]
     return tasks, req
 

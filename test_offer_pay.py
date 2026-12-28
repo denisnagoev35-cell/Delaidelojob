@@ -77,3 +77,11 @@ class PayAndSkills(unittest.TestCase):
                     "Ждём тебя, если ты уверенно готовишь кофе без кофемашины."):
             self.assertEqual(posting._split_qualifications(details, [], src), (details, []))
         self.assertEqual(posting._split_qualifications(details, req, source), (tasks, req))
+
+    def test_experience_duplicate_requires_matching_scope_and_duration(self):
+        req = ["опыт работы за кофейным баром от 5 лет", "опыт управления командой от 3 лет"]
+        tasks = ["Руководить сменой", "Иметь опыт управления командой от 2 лет",
+                 "Иметь опыт управления командой от 3 лет в ресторане"]
+        details = tasks + ["Иметь опыт управления командой от 3 лет"]
+        self.assertEqual(posting._split_qualifications(details, req), (tasks, req))
+        self.assertEqual(posting._split_qualifications(details, []), (details, []))

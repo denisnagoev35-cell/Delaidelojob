@@ -466,6 +466,25 @@ def generic_venue(v):
     return any(x.lower().strip(".,") in VENUE_TYPES for x in w)
 
 
+def _contact_purpose(note, src, conts):
+    """Restore an explicit request for details only for the same single contact."""
+    if len(conts or []) != 1 or "за подробностями" not in (src or "").casefold():
+        return note
+    matches = re.findall(
+        r"^[^\w@]*(за подробностями ((?:на)?пиши(?:те)? ([А-ЯЁ][а-яё-]+)))"
+        r"[ \t:—–-]+(@[a-z0-9_]+)[ \t.!]*$", src, re.I | re.M)
+    if len(matches) != 1:
+        return note
+    phrase, instruction, name, handle = matches[0]
+    if handle.casefold() != conts[0].casefold():
+        return note
+    if not note or note.casefold() in (name.casefold(), instruction.casefold()):
+        return phrase
+    if note.casefold().startswith(instruction.casefold() + ","):
+        return "за подробностями " + note
+    return note
+
+
 def clean_note(n):
     """Хвост «как откликаться» после вырезанного номера/ника: «пиши: (Telegram). НЕ ЗВОНИТЬ!» → «пиши в Telegram,
     не звонить»; «напиши . В сообщении укажи…» → «в сообщении укажи…»."""
@@ -1050,7 +1069,8 @@ def render(g, tags, conts, cut=0, expand=False):
         if expand:
             body = _compact_body(body)
         lines += ["", f"<blockquote expandable>{body}</blockquote>"]
-    note = cut_note(clean_note(_s(g.get("contact_note"), 400)))
+    note = clean_note(_s(g.get("contact_note"), 400))
+    note = cut_note(_contact_purpose(note, g.get("_src", ""), conts))
     if re.search(r"\bMAX\b", str(g.get("contact_note"))) and not re.search(r"\bMAX\b", note):
         note = ("Связь через MAX, " + note).rstrip(", ")
     note = "" if EMPTY_RE.search(note) else note

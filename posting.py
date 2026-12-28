@@ -823,7 +823,7 @@ _QUALIFICATION = re.compile(
     r"опрятный внешний вид|желание работать|уверенно готовить)\b", re.I)
 
 
-def _split_qualifications(details, requirements):
+def _split_qualifications(details, requirements, source=""):
     # Prefer the requirement only when its full wording survived the display limits.
     def normalize(x):
         return re.sub(r"^работ(?:ать|а) за (.+ от \d+ (?:лет|год|года))$",
@@ -831,6 +831,23 @@ def _split_qualifications(details, requirements):
 
     req = [normalize(x) for x in requirements]
     skills = {x.casefold() for x in req if _QUALIFICATION.match(x)}
+    # A model may leave skills only in details. Move them only when the
+    # employer explicitly lists them as qualifications, with the same object.
+    if len(req) < 6 and any(re.match(r"уверенно готовить |владеть ", x, re.I) for x in details):
+        clauses = re.findall(r"(?:жд[её]м (?:тебя|вас), если |требования:\s*)"
+                             r"([^.!?;\n]+)", source.casefold(), re.I)
+        for x in details:
+            key = x.casefold()
+            if key in skills or len(req) >= 6 or len(key) > 70:
+                continue
+            m = re.fullmatch(r"(уверенно готовить|владеть) ([а-яёa-z-]+(?: [а-яёa-z-]+){0,3})", key)
+            if not m:
+                continue
+            verb = r"уверенно готов(?:ишь|ите|ить)" if m[1] == "уверенно готовить" else r"владе(?:ешь|ете|ть)"
+            pattern = rf"(?:^|,\s*| и )(?:ты |вы )?{verb} {re.escape(m[2])}(?=$|,| и )"
+            if any(re.search(pattern, clause.strip()) for clause in clauses):
+                req.append(key)
+                skills.add(key)
     tasks = [x for x in details if normalize(x).casefold() not in skills
              and x.casefold() != "заниматься любимым делом"]
     return tasks, req
@@ -948,7 +965,7 @@ def render(g, tags, conts, cut=0, expand=False):
         req = [x if re.match(r"[A-ZА-ЯЁ]{2}", x) else x[:1].lower() + x[1:]
                for x in _list(_key_first(p.get("requirements"), KEY_REQ_RE), 6, req_limit)]
         if len(pos) == 1 and not cut:
-            det, req = _split_qualifications(det, req)
+            det, req = _split_qualifications(det, req, g.get("_src") or "")
         if above:
             sch = ""   # график уже стоит под адресом
         head = (f"<b>{e(_cut(_s(p.get('title'), 200), 60))}</b>" if len(pos) > 1 else "") + \

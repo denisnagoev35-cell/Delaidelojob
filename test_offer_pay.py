@@ -65,3 +65,15 @@ class PayAndSkills(unittest.TestCase):
         self.assertEqual(det, ["Вести смену", "Поддержание чистоты"])
         self.assertIn("опыт работы за баром от 2 лет", req)
         self.assertIn("знание меню", req)
+
+    def test_requirements_only_in_details(self):
+        details = ["Руководить сменой", "Уверенно готовить кофе", "Владеть латте-артом"]
+        source = "Ждём тебя, если ты уверенно готовишь кофе и владеешь латте-артом."
+        tasks, req = posting._split_qualifications(details, ["опыт от года"], source)
+        self.assertEqual(tasks, details[:1])
+        self.assertEqual(req, ["опыт от года", "уверенно готовить кофе", "владеть латте-артом"])
+        for src in ("Обязанности: уверенно готовить кофе и владеть латте-артом",
+                    "Ждём тебя, если ты не владеешь латте-артом.",
+                    "Ждём тебя, если ты уверенно готовишь кофе без кофемашины."):
+            self.assertEqual(posting._split_qualifications(details, [], src), (details, []))
+        self.assertEqual(posting._split_qualifications(details, req, source), (tasks, req))

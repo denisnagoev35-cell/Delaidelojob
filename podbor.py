@@ -44,6 +44,7 @@ CITIES = [
 
 # Особые формы, где «корень + окончание» даёт ложные совпадения (Клин → клиника).
 _SPECIAL = {
+    "Дмитров": r"\bдмитров(?:е|у|а|ом)?\b",
     "Клин": r"\bклин(?:е|у|а|ом)?\b",
     "Руза": r"\bруз(?:а|е|у|ы|ой)\b",
     "Озёры": r"\bозер(?:ы|ах|ам)\b",
@@ -109,6 +110,10 @@ def find_cities(text):
                 continue
             hits.append((m.start(), name))
             break
+    # A district is a search fallback, never override a named settlement.
+    if not hits and not found and re.search(
+            r"\bклинск(?:ий|ом|ого|ому|им)\s+(?:район(?:е|а|у|ом)?|р-?н(?:е|а)?|городск(?:ой|ом|ого) округ(?:е|а)?)\b", t):
+        return ["Клин"]
     for _, name in sorted(hits):
         if name not in found:
             found.append(name)
@@ -479,6 +484,8 @@ def _location(lines):
         labels=list(dict.fromkeys(label for _,_,label in locations if label))
         return cities, ", ".join(names[:8]) or None, " · ".join(labels) or None
     address = "\n".join(re.sub(r"«[^»]*»", "", line.split("·",1)[1] if "·" in line and "«" in line.split("·",1)[0] else line) for line in lines)
+    # «Депо» next to Белорусская is a venue, not a second station.
+    address = re.sub(r"(\bБелорусская)\s*,\s*Депо(?=\s*$)", r"\1", address, flags=re.I)
     names, inferred, explicit, station_found = SP.scan(address, multiple=True)
     # Explicit city/address wins over a nearby station; station names cannot
     # themselves be mistaken for city mentions by the old loose city matcher.

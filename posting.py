@@ -876,7 +876,7 @@ def _split_qualifications(details, requirements, source=""):
     return tasks, req
 
 
-def render(g, tags, conts, cut=0, expand=False):
+def render(g, tags, conts, cut=0, expand=False, full_place=False):
     """Поля → пост в HTML. cut — сколько пунктов подробностей срезать с конца (чтобы влезть под обложку)."""
     e = html.escape
     pos = [p for p in g.get("positions", []) if isinstance(p, dict) and _s(p.get("title"))][:4]
@@ -913,8 +913,12 @@ def render(g, tags, conts, cut=0, expand=False):
         venue = _cap(venue)
     marked = re.findall(r"(?m)^[ \t]*Ⓜ️?\s*([^,\n]+),", g.get("_src", ""))
     for station in marked:
+        if re.search(r"^(?:г\.|Москва\b)|\bст\.?\s", station.strip(), re.I):
+            continue
         place = re.sub(r"(^|;\s*)" + re.escape(station.strip()) + r"(?=,)",
                        lambda m: m[1] + "м. " + _cap(station.strip().lower()), place, flags=re.I)
+    place = re.sub(r"(^|;\s*)(Москва|г\.\s*[А-ЯЁ][а-яё-]+)\s+ст\.?\s+м\.?\s+", r"\1\2, м. ", place, flags=re.I)
+    place = re.sub(r"(^|;\s*)(г\.\s*[А-ЯЁ][а-яё-]+)\s+ст\.?\s+", r"\1\2, ст. ", place, flags=re.I)
     place = PB.restore_city(place, g.get("_src", ""))
     place = re.sub(r"\bметро\s+", "м. ", place, flags=re.I)
     addresses = [part.strip() for part in place.split(";") if part.strip()]
@@ -932,7 +936,11 @@ def render(g, tags, conts, cut=0, expand=False):
             lines.append(e(g["_place_choice"]) + ":")
         lines.extend("📍 " + e(x) for x in addresses)
     else:
-        where = " · ".join(filter(None, (venue, short_place(place))))
+        if venue and "«" in venue:
+            name = re.search("«[^»]+»", venue)
+            if name:
+                place = re.sub(r",\s*(?:ресторан|кафе|бар|кофейня)?\s*" + re.escape(name[0]) + r"$", "", place, flags=re.I)
+        where = " · ".join(filter(None, (venue, place if full_place else short_place(place))))
         if where:
             lines.append("📍 " + e(where))
     hl = highlights(g, pos)
@@ -1137,6 +1145,90 @@ def _linked_footer(text):
     return text[:-len(old)] + vacancy_footer() if text.endswith(old) else text
 
 
+def _branch_locations(lines, positions):
+    """Match both 'Бар … у метро … / должность' and 'должность в бар … / м. …'."""
+    if len(positions) < 2:
+        return []
+    roles = {_s(p.get("title")).casefold() for p in positions}
+    if len(roles) != len(positions):
+        return []
+    pairs = {}
+    for first, second in zip(lines, lines[1:]):
+        m = re.fullmatch(r"(бар|кафе|ресторан|кофейня) («[^»]{1,60}») у метро (.+?)\s*:?", first, re.I)
+        if m:
+            title = second.partition(":")[0].strip()
+            venue, station = m[1] + " " + m[2], m[3]
+        else:
+            m = re.match(r"(.+? в (?:бар|кафе|ресторан|кофейню)) («[^»]{1,60}») [—–-] ", first, re.I)
+            if not m or not second.startswith("м. "):
+                continue
+            title, venue, station = m[1], m[2], second[3:]
+        entry = PB.SP.DIRECTORY.get(PB.SP.normalize(station))
+        key = title.casefold()
+        if not entry or key not in roles or key in pairs:
+            return []
+        pairs[key] = f"📍 {title} — {venue} · м. {entry[0]}"
+    return list(pairs.values()) if pairs.keys() == roles else []
+
+
+def _restore_routes(text, g, lines, limit):
+    """Use only explicit directions and spare room. Do not mix branches."""
+    locations = re.findall(r"(?m)^📍 .+$", text)
+    if len(locations) != 1:
+        return text
+    old = locations[0]
+    roles = g.get("positions") or []
+    branches = _branch_locations(lines, roles)
+    if len(roles) > 1 and not branches:
+        for title, route in zip(lines, lines[1:]):
+            role = re.fullmatch(r"(?:дополнительно )?требуется (.+)", title, re.I)
+            station = re.fullmatch(r"Метро «([^»]+)»", route, re.I)
+            if not role or not station or PB.SP.normalize(station[1]) not in PB.SP.DIRECTORY:
+                continue
+            names = [_s(p.get("title")) for p in roles if _s(p.get("title")).casefold() == role[1].casefold()]
+            if len(names) != 1 or station[1].casefold() in text.casefold():
+                continue
+            header = "<b>" + html.escape(names[0]) + "</b>\n"
+            if text.count(header) == 1:
+                candidate = text.replace(header, header + "🚇 м. " + html.escape(station[1]) + "\n")
+                if plain_len(_linked_footer(candidate)) <= limit:
+                    text = candidate
+        return text
+    if branches:
+        if re.search(r"\d", old):
+            return text
+        new = "\n".join(html.escape(x) for x in branches)
+    else:
+        if len(roles) != 1 or ";" in old or " на выбор" in old:
+            return text
+        new = old
+        for line in lines:
+            m = re.fullmatch(r"Метро «([^»]+)»", line, re.I)
+            if m and m[1].casefold() not in new.casefold() and PB.SP.normalize(m[1]) in PB.SP.DIRECTORY:
+                new += ", м. " + html.escape(m[1])
+            m = re.search(r"районы Москвы \(\s*([^,]+),\s*([^,]+?)\s*,\s*так\s*же возможно распределение по другим точкам\s*\)", line, re.I)
+            if m and new.endswith(" Москва") and all(PB.SP.normalize(x) in PB.SP.DIRECTORY for x in m.groups()):
+                new += f" (м. {html.escape(m[1])}, м. {html.escape(m[2])}, возможны другие точки)"
+            m = re.search(r"\(МЦД\.? ([А-ЯЁа-яё-]+), (\d+ минут[ыа]? пешком)\)$", line)
+            if m and m[1] in new and "МЦД" not in new and PB.SP.normalize(m[1]) in PB.SP.DIRECTORY:
+                new += f" (МЦД {m[1]}, {m[2]})"
+            m = re.fullmatch(r"(\d+[–-]\d+ мин\. от МЦД ([А-ЯЁа-яё-]+), м\. ([А-ЯЁа-яё-]+) или ([А-ЯЁа-яё-]+))\)?", line)
+            if m and f"м. {m[3]}, " in new and m[4] not in new and all(
+                    PB.SP.normalize(x) in PB.SP.DIRECTORY for x in m.groups()[1:]):
+                new = new.replace(f"м. {m[3]}, ", "", 1) + f" ({m[1].replace(' или ', ' или м. ')})"
+            m = re.fullmatch(r"(.+?) \(выход №\s*(\d+)\)", line, re.I)
+            if m and f"м. {m[1]}," in new and "выход" not in new.lower():
+                new = new.replace(f"м. {m[1]},", f"м. {m[1]} (выход № {m[2]}),")
+            m = re.search(r"в (\d+)(?:-ти)? минутах пешком от м\. ([А-ЯЁа-яё-]+), (\d+)-й выход[а]?\)", line)
+            if m and new.endswith("м. " + m[2]) and "выход" not in new.lower():
+                new += f" ({m[1]} мин пешком, выход № {m[3]})"
+        for station, minutes in re.findall(r"(?m)^[ \t]*🚇\s*([А-Яа-яЁё -]+?)\s+(\d+) мин[. \t]*$", g.get("_src", "")):
+            if station.casefold() not in new.casefold() and PB.SP.normalize(station) in PB.SP.DIRECTORY:
+                new += f", м. {station} ({minutes} мин)"
+    candidate = text.replace(old, new, 1)
+    return candidate if plain_len(_linked_footer(candidate)) <= limit else text
+
+
 def _offer_context(text, g, lines, limit):
     """Enrich only the spare caption space. Keep the existing fields intact."""
     import vacancy_review
@@ -1173,6 +1265,10 @@ def render_fit(g, tags, conts, limit=1000):
         concise = re.sub(r"(?m)^• (?:Желание расти|Аккуратность|Командная работа)(?=\n|<|$)\n?", "", expanded)
         if plain_len(_linked_footer(concise)) <= limit and "…" not in concise:
             return _linked_footer(concise)
+    if len(_s(g.get("place"), 400)) > 70:
+        full = render(g, tags, conts, full_place=True)
+        if plain_len(_linked_footer(full)) <= limit:
+            return full
     for cut in range(0, 30):
         h = render(g, tags, conts, cut)
         if plain_len(h) <= limit:
@@ -2814,6 +2910,7 @@ def assemble(d, g):
             d["shared_pay_check"] = ambiguous
             g["_ambiguous"] = ambiguous
         d["text"] = render_fit(g, d["tags"], d["contacts"], CAPTION_MAX - 24)
+        d["text"] = _restore_routes(d["text"], g, lines, CAPTION_MAX - 24)
         d["text"] = _offer_context(d["text"], g, lines, CAPTION_MAX - 24)
     else:   # без нейросети — очищенный исходник без контактов (они уйдут строкой «Отклик»)
         short = _local_summary(base, d["tags"], d["contacts"]) if d.get("rewrite_error") else None

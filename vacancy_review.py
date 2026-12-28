@@ -254,6 +254,17 @@ def _offer_sections(g, role, lines):
     g["place"]=re.sub(pattern,", ".join(labels),place,count=1,flags=re.I)
 
 
+_SHIFT = (r"(\d{1,2})\s*/\s*(\d{1,2})(?:\s*[,·]\s*|\s+)"
+          r"(?:по\s+)?(\d{1,2})\s*(?:час(?:а|ов)?|ч\.?)")
+
+
+def _same_shift(source, schedule):
+    # Compare both rotation and hours. Extra conditions must not be discarded.
+    original = re.fullmatch(_SHIFT, source, re.I)
+    rendered = re.fullmatch(_SHIFT, str(schedule or "").strip(), re.I)
+    return bool(original and rendered and original.groups() == rendered.groups())
+
+
 def _protect_pay(g, roles, lines):
     # A shift breakdown belongs only to its own hiring section.
     headings = [(i, m[1].strip()) for i, line in enumerate(lines)
@@ -296,8 +307,8 @@ def _protect_pay(g, roles, lines):
             role.setdefault("_verified", []).append("💰 " + line)
         m = re.search(r"(?:^|[.!?] )(?:уже )?с первого месяца (?:ты можешь|вы можете|можно) "
                       rf"зарабатывать (более {_AMOUNT}\s*{_CURRENCY}) при графике "
-                      r"(\d/\d по \d{1,2} час(?:а|ов)?)$", line, re.I)
-        if m and m[2] == role.get("schedule"):
+                      rf"({_SHIFT})$", line, re.I)
+        if m and _same_shift(m[2], role.get("schedule")):
             income = _format_money(m[1])
             if income.split(" ", 1)[1] not in _format_money(str(role.get("pay") or "")):
                 g.setdefault("_usual", f"С первого месяца можно зарабатывать {income} при графике {m[2]}")

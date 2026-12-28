@@ -22,6 +22,19 @@ class PayAndSkills(unittest.TestCase):
         review.recover(other, lines)
         self.assertNotIn("_usual", other)
 
+    def test_income_with_reformatted_schedule(self):
+        src = ["Уже с первого месяца ты можешь зарабатывать более 100 000 ₽ при графике 5/2 по 8 часов"]
+        for schedule in ("5/2, 8 часов", "5/2 · 8 ч", "5 / 2, по 8 ч.", "5/2 по 8 часов",
+                         "5/2, 9 часов", "2/2 по 8 часов", "5/2", "5/2, 8 часов или 12 часов", None):
+            with self.subTest(schedule=schedule):
+                role = dict(title="Бариста", pay="600 ₽ за час", schedule=schedule)
+                g = dict(positions=[role])
+                review.recover(g, src)
+                if schedule in ("5/2, 8 часов", "5/2 · 8 ч", "5 / 2, по 8 ч.", "5/2 по 8 часов"):
+                    self.assertIn("можно зарабатывать более 100 000 ₽ при графике 5/2 по 8 часов", g["_usual"])
+                else:
+                    self.assertNotIn("_usual", g)
+
     def test_negotiated(self):
         role = dict(title="Повар", pay=None)
         line = "Ставка обсуждается индивидуально и зависит от опыта"

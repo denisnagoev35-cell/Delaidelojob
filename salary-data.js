@@ -4,7 +4,6 @@
 
   const updatedLabel = document.querySelector("[data-salary-updated]");
   const day = 86400;
-  const unavailable = "Пока недостаточно данных для оценки";
   const formatDate = new Intl.DateTimeFormat("ru-RU", {
     day: "numeric", month: "long", year: "numeric", timeZone: "Europe/Moscow",
   });
@@ -70,44 +69,18 @@
       if (!Number.isFinite(age) || age < -3600 || age > 7 * day ||
           !Number.isInteger(data.days) || data.days <= 0 || !data.profs) return;
 
-      const reference = data.overall?.[role];
-      if (reference && updatedLabel) {
-        if (!data.profs[role] && !data.examples?.[role]) {
-          const heading = updatedLabel.closest("section")?.querySelector("h2");
-          if (heading) heading.textContent = "Ставки по профессии";
-        }
-        const value = reference.examples?.join(" · ") || (reference.sum + " " + reference.unit);
-        add(updatedLabel.parentElement.parentElement, "p",
-          (reference.examples ? "Примеры по профессии" : "Диапазон по профессии") +
-          " без разбивки по опыту за " + reference.days + " дней — " + value + ".");
+      if (!data.rates_updated) {
+        if (age <= 36 * 3600) showJobs(data);
+        return;
       }
       for (const cell of cells) {
         const [profession, experience] = cell.dataset.salary.split(":");
         const entry = data.profs[profession]?.[experience];
-        if (typeof entry?.sum !== "string" || typeof entry.unit !== "string") {
-          const sample = data.examples?.[profession]?.[experience];
-          const general = data.overall?.[profession];
-          if (sample?.examples?.length) {
-            cell.textContent = "Отдельные ставки · " + sample.examples.join(" · ") + " за " + sample.days + " дн.";
-          } else if (role && reference) {
-            cell.closest("li").hidden = true;
-            cell.closest("li").style.display = "none";
-          } else if (general) {
-            cell.textContent = "Все уровни опыта · " + (general.examples ?
-              "примеры: " + general.examples.join(" · ") : general.sum + " " + general.unit) +
-              " · за " + general.days + " дн.";
-          } else {
-            cell.textContent = unavailable;
-          }
-          continue;
-        }
-        cell.textContent = `${entry.sum} ${entry.unit}` +
-          (role && Number.isInteger(entry.n) ? " · ставок: " + entry.n : "") +
-          (entry.days ? " · за " + entry.days + " дн." : "");
+        if (entry?.sum && entry.unit) cell.textContent = entry.sum + " " + entry.unit;
       }
       if (updatedLabel) {
-        const date = formatDate.format(new Date(data.updated * 1000));
-        updatedLabel.textContent = `Обновлено ${date}`;
+        const date = formatDate.format(new Date(data.rates_updated * 1000));
+        updatedLabel.textContent = `Ставки на ${date}`;
         const count = data.counts?.[role];
         if (role && Number.isInteger(count)) {
           updatedLabel.textContent += " Вакансий с указанной ставкой за последние 30 дней по всем уровням опыта без повторов: " + count + ".";

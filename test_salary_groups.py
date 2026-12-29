@@ -62,14 +62,11 @@ class SalaryGroups(unittest.TestCase):
                                                sal_max=pay,unit="shift"),"rules")
         out = zp.export_data(self.db)
         cells = out["profs"]["cook"]
-        self.assertEqual(cells["none"]["days"],30)
-        self.assertEqual(cells["lt1"]["days"],60)
-        self.assertEqual(cells["lt1"]["n"],5)
-        self.assertNotIn("gt3",cells)
-        self.assertIn("4 350",zp.pick(self.db,"cook","msk","lt1")[0])
-        self.assertIn("60 дней",zp.pick(self.db,"cook","msk","lt1")[1])
-        self.assertIn("без разбивки по опыту",zp.pick(self.db,"cook","msk","gt3")[0])
-        self.assertIn("cook",out["overall"])
+        self.assertEqual(cells["lt1"]["sum"],"5 250–5 500 ₽")
+        self.assertEqual(zp.tier(self.db,"cook","msk","lt1")[2],60)
+        self.assertIn(cells["lt1"]["sum"],zp.pick(self.db,"cook","msk","lt1")[0])
+        self.assertNotIn("examples",out)
+        self.assertNotIn("overall",out)
         self.assertIn("№10",zp.why(self.db,"cook","lt1"))
         self.assertNotIn("№1 —",zp.why(self.db,"cook","lt1"))
 
@@ -81,23 +78,41 @@ class SalaryGroups(unittest.TestCase):
                          [("lt1",5000),("none",2500)])
 
         feed = zp.export_data(self.db)
-        self.assertNotIn("kalyan",feed["profs"])
-        self.assertIn("2 500",feed["examples"]["kalyan"]["none"]["examples"][0])
-        self.assertIn("5 000",feed["examples"]["kalyan"]["lt1"]["examples"][0])
-        value, source = zp.pick(self.db,"kalyan","msk","none")
-        self.assertIn("2 500",value)
-        self.assertNotIn("5 000",value)
-        self.assertNotIn("Мира",str(feed["examples"]))
+        self.assertEqual(feed["profs"]["kalyan"]["none"]["sum"],"2 000–3 250 ₽")
+        self.assertEqual(feed["published"],1)
 
-    def test_inverted_samples_are_not_a_pay_ladder(self):
-        pool = [(group, dict(message_id=i,city="Москва",unit="shift",sal_min=pay,
-                sal_max=pay,date=NOW-DAY,bonus_kind=None)) for group,pay in
-                [("none",5900),("lt1",4900),("1to3",6200)] for i in range(5)]
-        result = zp.grouped_context(pool,"cook","msk",NOW)
-        self.assertIn("5 900", result["none"]["examples"][0])
-        self.assertIn("4 900", result["lt1"]["examples"][0])
-        self.assertEqual(result["1to3"]["n"],5)
-        self.assertIsNone(result["gt3"])
+    def test_conflict_retains_old_or_clips_within_measurement(self):
+        old = {"none":[2000,2500],"lt1":[2500,3500],"1to3":[3500,5000]}
+        for fresh in [{"lt1":(1800,2300,8)}, {"none":(4700,5200,7),"lt1":(1800,2100,9)},
+                      {"lt1":(1900,3100,6)}, {"lt1":(2300,4000,6)}]:
+            result = zp.reconcile(old,fresh)
+            self.assertEqual(result["none"],old["none"])
+            self.assertGreaterEqual(result["lt1"][0],2500)
+            self.assertLessEqual(result["lt1"][1],3500)
+            self.assertEqual(result["1to3"],old["1to3"])
+        self.assertEqual(zp.reconcile(old,{"lt1":(2100,3100,8)})["lt1"],[2500,3100])
+
+    def test_daily_moscow_and_retention(self):
+        def sample(con,prof,now):
+            if prof!="bar": return []
+            return [("none",dict(sal_min=v,sal_max=v,date=now,message_id=i,
+                                unit="shift",city="Москва")) for i,v in enumerate([1900,2100,2300,2500,2700])]
+        with patch.object(zp,"samples",sample):
+            snap = zp.daily(self.db, persist=True)
+        self.assertEqual(snap["all"]["bar"]["none"],[2100,2500])
+        with patch.object(zp,"samples",side_effect=AssertionError):
+            self.assertEqual(snap,zp.daily(self.db))
+        with patch("time.time",return_value=NOW+DAY):
+            later = zp.daily(self.db, persist=True)
+            self.assertEqual(later["all"],snap["all"])
+            self.assertNotEqual(later["day"],snap["day"])
+        for region in ("all","msk","mo"):
+            for prof,levels in later[region].items():
+                last = 0
+                for level,pair in levels.items():
+                    self.assertGreaterEqual(pair[0],last)
+                    self.assertGreater(pair[1],pair[0])
+                    last = pair[1]
 
     def test_staff_single_offer_in_90_days(self):
         ts = NOW - 75*DAY
@@ -106,6 +121,5 @@ class SalaryGroups(unittest.TestCase):
         b.PB.store(self.db,7,ts,body,dict(prof="staff",city="Москва",sal_min=3600,
                                          sal_max=3600,unit="shift"),"rules")
         out = zp.export_data(self.db)
-        self.assertIn("3 600",out["examples"]["staff"]["none"]["examples"][0])
-        self.assertNotIn("staff",out["profs"])
+        self.assertEqual(out["profs"]["staff"]["none"]["sum"],"3 000–4 000 ₽")
         self.assertNotIn("3 600",str(out["jobs"]))

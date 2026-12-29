@@ -1,10 +1,6 @@
-"""Зарплатные вилки калькулятора — по живым вакансиям канала.
-
-Калькулятор: отдельные группы опыта, 30/60/90 дней. Индекс сохраняет прежнюю
-методику за 30 дней. При ZP_MODE=off используются прежние данные из texts.py.
-ZP_MODE: on — всем; test (по умолчанию) — живые цифры видят только админы; off — выключено.
-Админу: /zp — таблица по всем профессиям.
-"""
+"""Daily guide ranges by role and experience, with last compatible rates retained."""
+import json
+from itertools import product
 import os
 import reposts as RP
 import publication_rates as PR
@@ -222,94 +218,105 @@ def tier(con, prof, region, exp):
     return estimate(samples(con, prof, now), prof, region, exp, now)
 
 
-def example_rates(pool, prof, region, exp, now, *, overall=False):
-    """Actual offers only. Never infer a salary range from a small sample."""
-    group = "all" if prof == "staff" else exp
-    matches = sorted((r for level, r in pool if overall or level == group),
-                     key=lambda r: (r["date"], r["message_id"]), reverse=True)
-    for reg in ([region, None] if region else [None]):
-        rates, seen = [], set()
-        for r in matches:
-            cities = B.PB.row_cities(r)
-            if reg == "msk" and B.PB.MOSCOW not in cities:
-                continue
-            if reg == "mo" and not any(c in B.PB.CITIES for c in cities):
-                continue
-            if r["date"] < now - 90 * 86400 or r["message_id"] in seen:
-                continue
-            seen.add(r["message_id"])
-            rate = B.PB.salary_str(r)
-            if rate not in rates:
-                rates.append(rate)
-            if len(rates) == 3:
-                break
-        if rates:
-            return dict(examples=rates, days=90, region=reg)
-    return None
+DAILY_KEY = "salary:daily:v1"
+
+# Initial guide from overlapping historical zp.json bands (delaidelojob-data,
+# a22bf9e, c6baa6d, a318a97, 8fd3f7b). Boundaries are estimates, not raw
+# cohort statistics. For future days retain the last compatible published band.
+SEED = {
+    "kalyan": ("shift", [2000, 3250, 4000, 6000, 7500]),
+    "bar": ("shift", [2000, 3000, 4000, 5000, 6000]),
+    "barista": ("hour", [340, 360, 370, 400, 410]),
+    "waiter": ("shift", [2000, 3500, 4000, 5000, 6000]),
+    "cook": ("shift", [5000, 5250, 5500, 5750, 6000]),
+    "hostess": ("shift", [2500, 3500, 4000, 4500, 5500]),
+    "staff": ("shift", [3000, 4000]),
+}
 
 
-def rate_cell(t):
-    (unit, lo, hi, n), reg, days, _ = t
-    return dict(sum=_cell(lo, hi) + " ₽", unit=UNIT_TXT[unit], n=n, days=days, region=reg)
+def baseline():
+    return {prof: {exp: [lo, hi] for exp,lo,hi in zip(ORDER,edges,edges[1:])}
+            for prof, (unit, edges) in SEED.items()}
 
 
-def offer_context(pool, prof, region, exp, now, *, overall=False):
-    t = estimate(pool, prof, region, exp, now, overall=overall)
-    if t:
-        return rate_cell(t)
-    return example_rates(pool, prof, region, exp, now, overall=overall)
-
-
-def grouped_context(pool, prof, region, now):
-    """Do not present reversed ranges from different samples as career progression."""
-    levels = ["none"] if prof == "staff" else ORDER
-    result, ranges = {}, {}
-    for exp in levels:
-        t = estimate(pool, prof, region, exp, now)
-        if t:
-            ranges[exp] = t[0]
-            result[exp] = rate_cell(t)
-        else:
-            result[exp] = example_rates(pool, prof, region, exp, now)
-    conflicts = set()
-    for i, exp in enumerate(levels):
-        if exp not in ranges:
+def reconcile(old, fresh):
+    """Keep the most supported compatible updates, never shift an old range.
+    A new range can be trimmed inside its measured quartiles. No invented raise.
+    """
+    levels = list(old)
+    best, score = old, (0, 0)
+    for flags in product((False, True), repeat=len(levels)):
+        chosen = {e for e, take in zip(levels,flags) if take}
+        if not chosen or not chosen.issubset(fresh):
             continue
-        unit, lo, hi, _ = ranges[exp]
-        for prev in levels[:i]:
-            if prev in ranges:
-                other, low, high, _ = ranges[prev]
-                if unit == other and (lo < low or hi < high):
-                    conflicts.update((prev, exp))
-    for exp in conflicts:
-        result[exp] = example_rates(pool, prof, region, exp, now)
-    return result
+        bands = {e:list(fresh[e][:2] if e in chosen else old[e]) for e in levels}
+        for left, right in zip(levels, levels[1:]):
+            a,b = bands[left],bands[right]
+            if b[0] >= a[1]:
+                continue
+            if left in chosen and right in chosen:
+                cut = (a[1] + b[0]) // 2
+                a[1], b[0] = cut, cut
+            elif right in chosen:
+                b[0] = a[1]
+            elif left in chosen:
+                a[1] = b[0]
+        if any(lo >= hi for lo,hi in bands.values()):
+            continue
+        if any(bands[e][0] < fresh[e][0] or bands[e][1] > fresh[e][1] for e in chosen):
+            continue
+        weight = (len(chosen), sum(fresh[e][2] for e in chosen))
+        if weight > score:
+            best, score = bands, weight
+    return best
+
+
+def daily(con, *, persist=False):
+    now = int(time.time())
+    day = (now + 10800) // 86400
+    row = con.execute("SELECT value FROM state WHERE key=?", (DAILY_KEY,)).fetchone()
+    old = json.loads(row[0]) if row else {}
+    if old.get("day") == day or (old and not persist):
+        return old
+    snapshot = dict(day=day, stamp=now, all={}, msk={}, mo={})
+    for prof, seed in baseline().items():
+        pool = [(g,r) for g,r in samples(con,prof,now) if r["unit"] == SEED[prof][0]]
+        for area in ("all","msk","mo"):
+            reg = None if area == "all" else area
+            prior = old.get(area, {}).get(prof, snapshot["all"].get(prof,seed))
+            fresh = {}
+            for exp in prior:
+                t = estimate(pool,prof,reg,exp,now)
+                if t and t[1] == reg:
+                    fresh[exp] = t[0][1:]
+            snapshot[area][prof] = reconcile(prior,fresh) if fresh or not reg or prof in old.get(area,{}) else snapshot["all"][prof]
+    if not persist:
+        return snapshot
+    # Do not commit any work belonging to the caller.
+    with_transaction = con.in_transaction
+    con.execute("INSERT OR REPLACE INTO state(key,value) VALUES(?,?)",(DAILY_KEY,json.dumps(snapshot)))
+    if not with_transaction:
+        con.commit()
+    return snapshot
+
+
+def guide_cells(rates):
+    return {prof: {exp: dict(sum=_cell(lo,hi)+" ₽",unit=UNIT_TXT[SEED[prof][0]])
+                   for exp,(lo,hi) in levels.items()} for prof,levels in rates.items()}
 
 
 def pick(con, prof, region, exp):
-    if prof not in EXTRA:
+    if prof not in SEED:
         return None
-    now = int(time.time())
-    pool = samples(con, prof, now)
-    data = grouped_context(pool, prof, region, now).get("none" if prof == "staff" else exp)
-    general = not data
-    if general:
-        data = offer_context(pool, prof, region, exp, now, overall=True)
-    if not data:
-        return "Пока мало данных", "За 90 дней не нашли ставок по профессии."
-    where = {"msk": "Москва", "mo": "Подмосковье"}.get(data["region"], "Москва и МО")
-    source = f"{where} · за {data['days']} дней"
-    if "examples" in data:
-        label = "Примеры по профессии без разбивки по опыту" if general else "Ставки из отдельных вакансий"
-        value = label + " · " + " / ".join(data["examples"])
-    else:
-        value = ("По профессии без разбивки по опыту · " if general else "") + data["sum"] + " " + data["unit"]
-        source += f" · вакансий: {data['n']}"
-    if general:
-        source += ". Условия зависят от опыта, графика и доплат."
-    elif "examples" in data:
-        source += ". Сравни длительность смены и доплаты."
-    return value, source
+    snap = daily(con)
+    area = region if region in ("msk","mo") else "all"
+    level = "none" if prof=="staff" else exp
+    bands = snap[area][prof]
+    where = {"msk":"Москва", "mo":"Подмосковье"}.get(area,"Москва и МО")
+    if bands[level] == snap["all"][prof][level]:
+        where = "Москва и МО"
+    date = time.strftime("%d.%m.%Y",time.gmtime(snap["stamp"]+10800))
+    return f"{_cell(*bands[level])} ₽ {UNIT_TXT[SEED[prof][0]]}", f"Ориентир · {where} · на {date}"
 
 
 def short(res):
@@ -321,6 +328,7 @@ def short(res):
 def table(con):
     lines = ["💰 <b>Зарплаты по вакансиям канала</b> (30 дней, середина ставок)",
              f"Режим: {MODE} · порог: {MIN} вакансий", ""]
+    active = guide_cells(daily(con)["all"])
     for k, p in B.T.PROFESSIONS.items():
         if k not in EXTRA: continue
         parts = []
@@ -328,13 +336,8 @@ def table(con):
             res = calc(rows(con, k, reg))
             n = len(rows(con, k, reg))
             parts.append(f"{title}: {short(res)} ({res[3]})" if res else f"{title}: мало ({n})")
-        tiers = []
-        now = int(time.time())
-        pool = samples(con, k, now)
-        for e in ORDER:
-            t = estimate(pool, k, None, e, now)
-            tiers.append(f"{short(t[0])} ({t[2]} дн.)" if t else "—")
-        parts.append("опыт: " + " / ".join(tiers) + " (без опыта / до года / 1–3 / 3+)")
+        tiers = [v["sum"] for v in active[k].values()]
+        parts.append("На сайте: " + " / ".join(tiers))
         lines.append(f"<b>{p['name']}</b>")
         lines.append("   " + " · ".join(parts))
     return "\n".join(lines)
@@ -399,11 +402,13 @@ def index_facts(rows_, prev=None):
 def why(con, prof, exp="1to3", region=None):
     """Какие вакансии попали в ступень: № поста, ставка, единица, «новичок?» — для проверки цифр (/zp_why)."""
     t = tier(con, prof, region, exp)
+    guide = pick(con,prof,region,exp) if prof in SEED and exp in ORDER else None
+    intro = f"В калькуляторе: {guide[0]} · {guide[1]}\n" if guide else ""
     if not t:
-        return "Данных нет."
+        return intro + "Нет новой выборки. Сохранён предыдущий ориентир."
     res, reg, days, rs = t
     vals = sorted(((_value(r), r) for r in rs if _value(r) and r["unit"] == res[0]), key=lambda x: x[0])
-    head = (f"{prof} · {exp} · {days} дн. · {reg or 'Москва и МО'}: "
+    head = intro + (f"Исходная выборка: {prof} · {exp} · {days} дн. · {reg or 'Москва и МО'}: "
             f"{money(res[1])}–{money(res[2])} ({UNIT_TXT[res[0]]}), {res[3]} вакансий")
     return head + "\n" + "\n".join(f"№{r['message_id']} — {money(int(v))} ₽" + (" · новичок" if is_entry(r) else "")
                                     for v, r in vals[:40])
@@ -452,18 +457,14 @@ def comparison(records, cutoff):
     return result
 
 
+def published_count(con, now):
+    return sum(first >= now - DAYS*86400 for first,_,_ in RP.history(con,now+1))
+
+
 def export_data(con):
-    out, examples, overall = {}, {}, {}
     now = int(time.time())
-    for prof in EXTRA:
-        pool = samples(con, prof, now)
-        reference = offer_context(pool, prof, None, None, now, overall=True)
-        if reference:
-            overall[prof] = reference
-        for exp, data in grouped_context(pool, prof, None, now).items():
-            if data:
-                section = examples if "examples" in data else out
-                section.setdefault(prof, {})[exp] = data
+    snap = daily(con, persist=True)
+    out = guide_cells(snap["all"])
     ids = {prof: {r["message_id"] for r in rows(con, prof)} for prof in EXTRA}
     n_all = len(set().union(*ids.values()))
     trends = {}
@@ -472,7 +473,7 @@ def export_data(con):
         if trend:
             trends[prof] = trend
     return {"updated": now, "days": DAYS, "vacancies": n_all, "profs": out,
-            "examples": examples, "overall": overall,
+            "rates_updated": snap["stamp"], "published": published_count(con, now),
             "experience_version": 2, "minimum": MIN, "jobs": public_jobs(con, now), "trends": trends,
             "counts": {prof: len(posts) for prof, posts in ids.items()}}
 
@@ -547,7 +548,12 @@ def gh_tick(con):
     r = con.execute("SELECT value FROM state WHERE key='zp_gh'").fetchone()
     if r and time.time() - float(r[0]) < GH_EVERY:
         return
-    # отметку ставим до отправки: при ошибке повторим через сутки, а не каждые 25 с
+    # При ошибке повторяем через 15 минут.
     con.execute("INSERT OR REPLACE INTO state(key, value) VALUES('zp_gh', ?)", (str(time.time()),))
     con.commit()
-    gh_push(export_data(con))
+    try:
+        gh_push(export_data(con))
+    except Exception:
+        con.execute("UPDATE state SET value=? WHERE key='zp_gh'",(str(time.time()-GH_EVERY+900),))
+        con.commit()
+        raise

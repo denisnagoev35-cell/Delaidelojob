@@ -247,6 +247,42 @@ EXPORT_PATH = os.environ.get("ZP_EXPORT", "/opt/ddbot/data/pub/zp.json")
 EXPORT_EVERY = 6 * 3600
 
 
+def public_jobs(con, now):
+    """Only public post IDs, known cities, roles and formatted pay. No free text."""
+    allowed = set(B.PB.CITIES) | {B.PB.MOSCOW}
+    seen, jobs = set(), []
+    for _, post, _ in RP.history(con, now + 1):
+        key = RP.key(post)
+        if key in seen:
+            continue
+        seen.add(key)
+        mid = post["message_id"]
+        if post["closed"] != 0 or mid <= 0 or post["date"] < now - 14 * 86400:
+            continue
+        for r in PR.fixed_rates([post], None):
+            cities = sorted(allowed.intersection(B.PB.row_cities(r)))
+            if cities and r["prof"] in EXTRA:
+                jobs.append(dict(id=mid, date=post["date"], prof=r["prof"],
+                                 cities=cities, pay=B.PB.salary_str(r)))
+    return sorted(jobs, key=lambda j: (j["date"], j["id"]), reverse=True)
+
+
+def comparison(records, cutoff):
+    """Compare medians only when the leading unit matches in both periods."""
+    periods = [[], []]
+    for r in records:
+        periods[int(r["date"] < cutoff)].append(r)
+    samples = [calc(period) for period in periods]
+    if not all(samples) or samples[0][0] != samples[1][0]:
+        return None
+    unit = samples[0][0]
+    result = {"unit": UNIT_TXT[unit]}
+    for name, period in zip(("current", "previous"), periods):
+        values = [_value(r) for r in period if r["unit"] == unit and _value(r)]
+        result[name] = dict(median=round(_q(values, .5)), n=len(values))
+    return result
+
+
 def export_data(con):
     out = {}
     for prof in EXTRA:
@@ -260,8 +296,17 @@ def export_data(con):
                           "unit": (UNIT_TXT[unit] + EXTRA.get(prof, "")).strip(), "n": n}
         if cells:
             out[prof] = cells
-    n_all = len({r["message_id"] for prof in out for r in rows(con, prof)})
-    return {"updated": int(time.time()), "days": DAYS, "vacancies": n_all, "profs": out}
+    ids = {prof: {r["message_id"] for r in rows(con, prof)} for prof in out}
+    n_all = len(set().union(*ids.values()))
+    now = int(time.time())
+    trends = {}
+    for prof in out:
+        trend = comparison(rows(con, prof, days=2 * DAYS), now - DAYS * 86400)
+        if trend:
+            trends[prof] = trend
+    return {"updated": now, "days": DAYS, "vacancies": n_all, "profs": out,
+            "jobs": public_jobs(con, now), "trends": trends,
+            "counts": {prof: len(posts) for prof, posts in ids.items()}}
 
 
 def export(con, path=None):

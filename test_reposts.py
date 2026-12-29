@@ -43,6 +43,27 @@ class Reposts(unittest.TestCase):
         b.PB.store(self.db,mid,ts,body,fields,"rules")
         return rp.stored(self.db,mid)
 
+    def test_site_feed(self):
+        self.post(1, age=16*DAY)
+        self.post(2)
+        self.post(3, age=100)
+        feed = b.ZP.export_data(self.db)
+        self.assertEqual(feed["jobs"], [dict(id=3,date=NOW-100,prof="cook",
+                                             cities=["Москва"],pay="от 5 000 ₽/смена")])
+        self.db.execute("UPDATE posts SET closed=1 WHERE message_id=3")
+        self.assertEqual(b.ZP.public_jobs(self.db,NOW), [])
+
+    def test_site_trend(self):
+        a = dict(unit="shift", sal_min=5000, sal_max=None, date=10)
+        before = dict(a, date=9, sal_min=4000)
+        compare = b.ZP.comparison
+        n = b.ZP.MIN
+        self.assertIsNone(compare([a]*n + [before]*(n-1),10))
+        self.assertIsNone(compare([a]*n + [dict(before,unit="month")]*n,10))
+        result = compare([a]*n + [before]*n,10)
+        self.assertEqual(result["current"]["median"],5000)
+        self.assertEqual(result["previous"]["median"],4000)
+
     def test_vacancy_footer(self):
         p = b.PO
         src = "Ищем повара\nСтавка 5000 ₽ за смену\nГрафик 2/2\nм. Тульская\nОтклик @cafe_one"

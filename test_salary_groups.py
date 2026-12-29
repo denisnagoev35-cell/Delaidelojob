@@ -68,7 +68,8 @@ class SalaryGroups(unittest.TestCase):
         self.assertNotIn("gt3",cells)
         self.assertIn("4 350",zp.pick(self.db,"cook","msk","lt1")[0])
         self.assertIn("60 дней",zp.pick(self.db,"cook","msk","lt1")[1])
-        self.assertIn("мало данных",zp.pick(self.db,"cook","msk","gt3")[0])
+        self.assertIn("без разбивки по опыту",zp.pick(self.db,"cook","msk","gt3")[0])
+        self.assertIn("cook",out["overall"])
         self.assertIn("№10",zp.why(self.db,"cook","lt1"))
         self.assertNotIn("№1 —",zp.why(self.db,"cook","lt1"))
 
@@ -78,3 +79,33 @@ class SalaryGroups(unittest.TestCase):
         b.PB.store(self.db,5,NOW,body,dict(prof="kalyan",city="Москва",sal_min=2500,unit="shift"),"rules")
         self.assertEqual([(group,r["sal_min"]) for group,r in zp.samples(self.db,"kalyan",NOW)],
                          [("lt1",5000),("none",2500)])
+
+        feed = zp.export_data(self.db)
+        self.assertNotIn("kalyan",feed["profs"])
+        self.assertIn("2 500",feed["examples"]["kalyan"]["none"]["examples"][0])
+        self.assertIn("5 000",feed["examples"]["kalyan"]["lt1"]["examples"][0])
+        value, source = zp.pick(self.db,"kalyan","msk","none")
+        self.assertIn("2 500",value)
+        self.assertNotIn("5 000",value)
+        self.assertNotIn("Мира",str(feed["examples"]))
+
+    def test_inverted_samples_are_not_a_pay_ladder(self):
+        pool = [(group, dict(message_id=i,city="Москва",unit="shift",sal_min=pay,
+                sal_max=pay,date=NOW-DAY,bonus_kind=None)) for group,pay in
+                [("none",5900),("lt1",4900),("1to3",6200)] for i in range(5)]
+        result = zp.grouped_context(pool,"cook","msk",NOW)
+        self.assertIn("5 900", result["none"]["examples"][0])
+        self.assertIn("4 900", result["lt1"]["examples"][0])
+        self.assertEqual(result["1to3"]["n"],5)
+        self.assertIsNone(result["gt3"])
+
+    def test_staff_single_offer_in_90_days(self):
+        ts = NOW - 75*DAY
+        body = "🧽 Мойщик посуды — 3 600 ₽ за смену\n📍 Москва"
+        b.save_post(self.db,dict(message_id=7,date=ts,text=body))
+        b.PB.store(self.db,7,ts,body,dict(prof="staff",city="Москва",sal_min=3600,
+                                         sal_max=3600,unit="shift"),"rules")
+        out = zp.export_data(self.db)
+        self.assertIn("3 600",out["examples"]["staff"]["none"]["examples"][0])
+        self.assertNotIn("staff",out["profs"])
+        self.assertNotIn("3 600",str(out["jobs"]))

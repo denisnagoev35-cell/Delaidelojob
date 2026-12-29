@@ -82,7 +82,7 @@ class Journey(unittest.TestCase):
     def test_ad_to_form(self):
         self.update("bot_started",user={"user_id":7},payload="salary_ya_direct")
         self.steps("prof=kalyan","reg=msk","exp=lt1")
-        self.assertIn("Пока мало данных",self.text)
+        self.assertIn("без разбивки по опыту",self.text)
         self.steps("same","!5000","schedule=any","view=1")
         self.assertIn("Кальянщик",self.text)
         self.steps("schedule=any","subjobs","home")
@@ -119,7 +119,7 @@ class Journey(unittest.TestCase):
             self.steps("reg=msk")
             self.assertEqual(set(self.buttons),{"exp="+key for key in b.T.EXPERIENCE}|{"back"})
             self.steps("back","reg=msk","exp=lt1")
-            self.assertIn("Пока мало данных",self.text)
+            self.assertIn("без разбивки по опыту",self.text)
             self.assertTrue({"compare","same","home"} <= set(self.buttons))
             self.steps("home","salary")
             self.assertTrue({"resume","home"} <= set(self.buttons))
@@ -153,7 +153,7 @@ class Journey(unittest.TestCase):
             self.steps(key)
             self.assertEqual(set(self.buttons),{"home","result","retry"})
             self.steps("result")
-            self.assertIn("Пока мало данных",self.text)
+            self.assertIn("без разбивки по опыту",self.text)
         self.steps("compare")
         self.membership.return_value=None
         self.steps("retry")

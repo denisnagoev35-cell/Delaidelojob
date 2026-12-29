@@ -188,12 +188,12 @@ def samples(con, prof, now):
     return [(experience_group(r), r) for r in PR.fixed_rates(posts, prof, salary_groups=True) if _value(r)]
 
 
-def estimate(pool, prof, region, exp, now):
+def estimate(pool, prof, region, exp, now, *, overall=False):
     group = "all" if prof == "staff" else exp
     for reg in ([region, None] if region else [None]):
         by_unit = {}
         for level, r in pool:
-            if level != group:
+            if not overall and level != group:
                 continue
             cities = B.PB.row_cities(r)
             if reg == "msk" and B.PB.MOSCOW not in cities:
@@ -222,15 +222,94 @@ def tier(con, prof, region, exp):
     return estimate(samples(con, prof, now), prof, region, exp, now)
 
 
+def example_rates(pool, prof, region, exp, now, *, overall=False):
+    """Actual offers only. Never infer a salary range from a small sample."""
+    group = "all" if prof == "staff" else exp
+    matches = sorted((r for level, r in pool if overall or level == group),
+                     key=lambda r: (r["date"], r["message_id"]), reverse=True)
+    for reg in ([region, None] if region else [None]):
+        rates, seen = [], set()
+        for r in matches:
+            cities = B.PB.row_cities(r)
+            if reg == "msk" and B.PB.MOSCOW not in cities:
+                continue
+            if reg == "mo" and not any(c in B.PB.CITIES for c in cities):
+                continue
+            if r["date"] < now - 90 * 86400 or r["message_id"] in seen:
+                continue
+            seen.add(r["message_id"])
+            rate = B.PB.salary_str(r)
+            if rate not in rates:
+                rates.append(rate)
+            if len(rates) == 3:
+                break
+        if rates:
+            return dict(examples=rates, days=90, region=reg)
+    return None
+
+
+def rate_cell(t):
+    (unit, lo, hi, n), reg, days, _ = t
+    return dict(sum=_cell(lo, hi) + " ₽", unit=UNIT_TXT[unit], n=n, days=days, region=reg)
+
+
+def offer_context(pool, prof, region, exp, now, *, overall=False):
+    t = estimate(pool, prof, region, exp, now, overall=overall)
+    if t:
+        return rate_cell(t)
+    return example_rates(pool, prof, region, exp, now, overall=overall)
+
+
+def grouped_context(pool, prof, region, now):
+    """Do not present reversed ranges from different samples as career progression."""
+    levels = ["none"] if prof == "staff" else ORDER
+    result, ranges = {}, {}
+    for exp in levels:
+        t = estimate(pool, prof, region, exp, now)
+        if t:
+            ranges[exp] = t[0]
+            result[exp] = rate_cell(t)
+        else:
+            result[exp] = example_rates(pool, prof, region, exp, now)
+    conflicts = set()
+    for i, exp in enumerate(levels):
+        if exp not in ranges:
+            continue
+        unit, lo, hi, _ = ranges[exp]
+        for prev in levels[:i]:
+            if prev in ranges:
+                other, low, high, _ = ranges[prev]
+                if unit == other and (lo < low or hi < high):
+                    conflicts.update((prev, exp))
+    for exp in conflicts:
+        result[exp] = example_rates(pool, prof, region, exp, now)
+    return result
+
+
 def pick(con, prof, region, exp):
     if prof not in EXTRA:
         return None
-    t = tier(con, prof, region, exp)
-    if not t:
-        return "Пока мало данных", f"За 90 дней в Москве и МО меньше {MIN} сопоставимых вакансий для этой группы."
-    (unit, lo, hi, n), reg, days, _ = t
-    where = {"msk": "Москва", "mo": "Подмосковье"}.get(reg, "Москва и МО")
-    return f"{_cell(lo, hi)} ₽ {UNIT_TXT[unit]}", f"{where} · за {days} дней · вакансий: {n}"
+    now = int(time.time())
+    pool = samples(con, prof, now)
+    data = grouped_context(pool, prof, region, now).get("none" if prof == "staff" else exp)
+    general = not data
+    if general:
+        data = offer_context(pool, prof, region, exp, now, overall=True)
+    if not data:
+        return "Пока мало данных", "За 90 дней не нашли ставок по профессии."
+    where = {"msk": "Москва", "mo": "Подмосковье"}.get(data["region"], "Москва и МО")
+    source = f"{where} · за {data['days']} дней"
+    if "examples" in data:
+        label = "Примеры по профессии без разбивки по опыту" if general else "Ставки из отдельных вакансий"
+        value = label + " · " + " / ".join(data["examples"])
+    else:
+        value = ("По профессии без разбивки по опыту · " if general else "") + data["sum"] + " " + data["unit"]
+        source += f" · вакансий: {data['n']}"
+    if general:
+        source += ". Условия зависят от опыта, графика и доплат."
+    elif "examples" in data:
+        source += ". Сравни длительность смены и доплаты."
+    return value, source
 
 
 def short(res):
@@ -374,20 +453,17 @@ def comparison(records, cutoff):
 
 
 def export_data(con):
-    out = {}
+    out, examples, overall = {}, {}, {}
     now = int(time.time())
     for prof in EXTRA:
-        cells = {}
         pool = samples(con, prof, now)
-        for exp in (["none"] if prof == "staff" else ORDER):
-            t = estimate(pool, prof, None, exp, now)
-            if not t:
-                continue
-            unit, lo, hi, n = t[0]
-            cells[exp] = {"sum": (f"{money(lo)}–{money(hi)} ₽" if lo != hi else f"≈ {money(lo)} ₽"),
-                          "unit": UNIT_TXT[unit], "n": n, "days": t[2]}
-        if cells:
-            out[prof] = cells
+        reference = offer_context(pool, prof, None, None, now, overall=True)
+        if reference:
+            overall[prof] = reference
+        for exp, data in grouped_context(pool, prof, None, now).items():
+            if data:
+                section = examples if "examples" in data else out
+                section.setdefault(prof, {})[exp] = data
     ids = {prof: {r["message_id"] for r in rows(con, prof)} for prof in EXTRA}
     n_all = len(set().union(*ids.values()))
     trends = {}
@@ -396,6 +472,7 @@ def export_data(con):
         if trend:
             trends[prof] = trend
     return {"updated": now, "days": DAYS, "vacancies": n_all, "profs": out,
+            "examples": examples, "overall": overall,
             "experience_version": 2, "minimum": MIN, "jobs": public_jobs(con, now), "trends": trends,
             "counts": {prof: len(posts) for prof, posts in ids.items()}}
 

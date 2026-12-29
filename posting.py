@@ -173,6 +173,10 @@ def title_tags(titles):
     for t in (titles or "").lower().splitlines():
         if re.search(r"менеджер|управляющ", t):
             continue   # «Управляющий кальянной» — только #менеджер
+        if PB.STAFF_HEAD.match(t) and PB.heading_roles(t) == ["staff"] and not re.search(r"\b(?:повар|шеф|бариста|официант|бармен)\w*", t):
+            if "staff" not in found:
+                found.append("staff")
+            continue
         hits = sorted((m.start(), k) for k, rx in TITLE_WORDS for m in [re.search(rx, t)] if m)
         for _, k in hits:
             if k not in found:
@@ -2498,6 +2502,8 @@ def _one_day(src):
     """Подмена / разовая смена: «подмена», «подработка», «на 05.12», «на 31 декабря» — но не «открытие на 20 декабря»."""
     if re.search(r"подмен|разов\w*\s+(?:смен|выход|работ)|подработ|выход\w*\s+на\s+\d", src, re.I):
         return True
+    if re.search(rf"\bна замену\s+(?:(?:завтра|сегодня)\s+)?\d{{1,2}}(?:\.\d{{2}}|\s+{MONTHS_RE})\b", src, re.I):
+        return True
     for x in re.finditer(rf"\bна\s+\d{{1,2}}(?:\.\d{{2}}|\s+{MONTHS_RE})", src, re.I):
         if not re.search(r"запланирован|открыти|открыва|старт|запуск", src[max(0, x.start() - 40):x.start()], re.I):
             return True
@@ -2507,6 +2513,7 @@ def _one_day(src):
 def shift_dates(src):
     """Даты подмены: «8,9,10 декабря» → «8–10 декабря», «2.12, 3.12» → «2–3.12», «31 декабря … 1 января» →
     «31 декабря – 1 января». Одна дата — как есть."""
+    src = PB.without_hours(src)
     ms = list(re.finditer(rf"(?<![:\d])\b(\d{{1,2}})((?:\s*(?:,|и|-|–|—|по)\s*\d{{1,2}}\b)*)\s+({MONTHS_RE})", src, re.I))
     if ms:
         a = ms[0]
@@ -2520,7 +2527,16 @@ def shift_dates(src):
             last = ([b.group(1)] + re.findall(r"\d{1,2}", b.group(2)))[-1]
             return f"{days[0]} {mon} – {last} {b.group(3).lower()}"
         return first
-    ds = [(x.group(1), x.group(2)) for x in re.finditer(r"\b(\d{1,2})\.(\d{2})(?!\d)(?![.:]\d)", src)]
+    # Keep compact ranges and short years, without reading minutes as days.
+    ds = []
+    for x in re.finditer(r"(?<![\d.:])\b(\d{1,2})(?:\s*[-–—]\s*(\d{1,2}))?\.(\d{2})(?:\.(?:20)?\d{2})?(?!\d)(?![.:]\d)", src):
+        if x[2] and 1 <= int(x[1]) <= int(x[2]) <= 31 and 1 <= int(x[3]) <= 12:
+            ds.extend((str(day).zfill(len(x[1])), x[3]) for day in range(int(x[1]), int(x[2])+1))
+        else:
+            ds.append((x[2] or x[1], x[3]))
+    full = re.findall(r"(?<![\d.])(?:0?[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\.20\d\d\b", src)
+    if len(set(full)) == 1 and len(set(ds)) == 1:
+        return full[0]
     ds = [x for k, x in enumerate(ds) if x not in ds[:k] and 1 <= int(x[0]) <= 31 and 1 <= int(x[1]) <= 12]
     if not ds:
         return ""
@@ -2546,11 +2562,6 @@ def keep_date(g, src):
     if re.search(r"(?i)\b(?:без подмен\w*|подмен\w* не (?:нужн\w*|требу\w*)|не подмена|не разовая смена)\b", src):
         return g
     date = shift_dates(src)
-    # A full calendar date such as 28.12.2026 was skipped by the short-date parser.
-    if not date:
-        full = re.findall(r"(?<![\d.])(?:0?[1-9]|[12]\d|3[01])\.(?:0[1-9]|1[0-2])\.20\d\d\b", src)
-        if len(set(full)) == 1:
-            date = full[0]
     if not date and not re.search(
             r"(?im)^[^\w\n]*(?:(?:нужна|требуется|на) +)?(?:подмена|подмену|разовая смена|разовый выход)"
             r"(?:[ .!]*$| +(?:с +)?\d{1,2}:\d{2})", src):

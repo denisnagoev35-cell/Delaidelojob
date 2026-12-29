@@ -144,6 +144,11 @@ MOSCOW_RE = re.compile(r"\bмоскв|\bмск\b|\b(?:цао|сао|свао|в�
 
 # ---------- профессия ----------
 
+# Match the job itself before venue words ("уборщица кухни", "мойщик кальянов").
+STAFF_ROLE = (r"посуд[оа]мо\w*|уборщ\w*|хозперсонал|мойщ\w*|клинер\w*|техничк\w*|"
+              r"горничн\w*|хозяюшк\w*|(?:сотрудни[кц]\w*|работни[кц]\w*|специалист\w*)\s+клининг\w*")
+STAFF_HEAD = re.compile(r"^[^\w#]*(?:" + STAFF_ROLE + r")\b", re.I)
+
 PROF_WORDS = [
     ("kalyan", r"кальян|#км\b"),
     ("barista", r"бариста|кофейн"),
@@ -155,7 +160,9 @@ PROF_WORDS = [
 ]
 
 
-EXTRA_TAGS = {"#км": "kalyan", "#пкм": "kalyan", "#кальянный": "kalyan", "#админ": "hostess",
+EXTRA_TAGS = {"#горничная": "staff", "#уборщица": "staff", "#клининг": "staff",
+              "#мойщица": "staff", "#посудомойщица": "staff", "#хозяюшка": "staff",
+              "#км": "kalyan", "#пкм": "kalyan", "#кальянный": "kalyan", "#админ": "hostess",
               "#администратор": "hostess", "#хостесс": "hostess"}
 
 
@@ -185,6 +192,8 @@ def find_prof(text, tags, prof_tags):
     if any(t in tags for t in ("#админ", "#администратор", "#хостесс")):
         return "hostess"
     low = _norm(text)
+    if "staff" in prof_tags and STAFF_HEAD.match(low):
+        return "staff"
     for key, rx in PROF_WORDS:
         if key in prof_tags and re.search(rx, low):
             return key
@@ -421,7 +430,7 @@ ROLE_HEAD = (
     ("bar", r"бармен\w*"),
     ("kalyan", r"кальянщик\w*|кальянн\w*\s+мастер\w*"),
     ("cook", r"повар\w*|шеф-повар\w*|пицца[йи]ол\w*|сушист\w*"),
-    ("staff", r"посудомо\w*|уборщ\w*|хозперсонал|мойщик\w*"),
+    ("staff", STAFF_ROLE),
 )
 ROLE_HEAD_RE = [(p, re.compile(r"^[^\w#]*(?:" + pattern + r")\b", re.I)) for p,pattern in ROLE_HEAD]
 PAY_DELIM = re.compile(r"\s+[—–-]\s*(?=(?:от\s+|до\s+)?\d)", re.I)
@@ -1366,12 +1375,26 @@ def for_query(r, q):
 
 MONTHS = {"января":1,"февраля":2,"марта":3,"апреля":4,"мая":5,"июня":6,"июля":7,
           "августа":8,"сентября":9,"октября":10,"ноября":11,"декабря":12}
-SHIFT_DATE = re.compile(r"(?<!\d)(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\s+("+"|".join(MONTHS)+r")(?:\s+(20\d{2}))?\b",re.I)
+SHIFT_DATE = re.compile(r"(?<![\d:])(\d{1,2}(?:\s*(?:[,–-]|и|по)\s*\d{1,2})*)\s+("+"|".join(MONTHS)+r")(?:\s+(20\d{2}))?\b",re.I)
 
 
 ONE_OFF = re.compile(r"\b(?:разов\w*|одноразов\w*)\s+(?:смен|выход|работ)|\bподмен[ауы]\b", re.I)
-NUM_DATE = re.compile(r"(?<![\d.])(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\.(0?[1-9]|1[012])(?:\.(20\d\d|\d\d))?(?!\d)")
+NUM_DATE = re.compile(r"(?<![\d.:])(\d{1,2}(?:\s*(?:[,–-]|и|по)\s*\d{1,2})*)\.(0?[1-9]|1[012])(?:\.(20\d\d|\d\d))?(?!\d)")
 MSK = datetime.timezone(datetime.timedelta(hours=3))
+
+
+_CLOCK = r"(?:[01]?\d|2[0-4])[.:][0-5]\d"
+_CLOCK_RANGE = re.compile(rf"(?<![\d.:])({_CLOCK})\s*(?:[-–—]|до)\s*({_CLOCK})(?!\d|[.]\d)", re.I)
+
+
+def without_hours(text):
+    """Strip unambiguous clock pairs; keep possible dates like 01.01–02.01."""
+    def clean(m):
+        for value in m.groups():
+            if ":" in value or not 1 <= int(value.split(".")[1]) <= 12 or int(value.split(".")[0]) == 0:
+                return " "
+        return m.group()
+    return _CLOCK_RANGE.sub(clean, text)
 
 
 def shift_dates(text, stamp):
@@ -1379,18 +1402,19 @@ def shift_dates(text, stamp):
     if not ONE_OFF.search(text):
         return set()
     anchor = datetime.datetime.fromtimestamp(stamp, MSK).date()
-    dates = set()
+    dates, schedule, ranges = set(), set(), []
     for line in text.splitlines():
         if not (ONE_OFF.search(line) or "⏰" in line or "⭐" in line or "📅" in line):
             continue
         line = re.sub(r"[—‑−]", "–", line)
-        # 10.00–12.00 and 10.00–12.30 are hours, not January/December.
-        line = re.sub(r"(?<![\d.])(?:[01]?\d|2[0-3])[.:]00\s*[-–]\s*(?:[01]?\d|2[0-3])[.:](?:00|30)(?!\d)", "", line)
+        line = without_hours(line)
         for pattern in (SHIFT_DATE, NUM_DATE):
             for m in pattern.finditer(line):
                 month = MONTHS[m[2].lower()] if pattern is SHIFT_DATE else int(m[2])
                 years = [2000+int(m[3])%100] if m[3] else range(anchor.year-1,anchor.year+2)
-                for d in re.findall(r"\d+",m[1]):
+                previous = None
+                for token in re.finditer(r"\d+", m[1]):
+                    d = token.group()
                     options = []
                     for y in years:
                         try:
@@ -1398,7 +1422,20 @@ def shift_dates(text, stamp):
                         except ValueError:
                             continue
                     if options:
-                        dates.add(min(options,key=lambda x:abs((x-anchor).days)))
+                        day = min(options,key=lambda x:abs((x-anchor).days))
+                        dates.add(day)
+                        if "⏰" in line:
+                            schedule.add(day)
+                        if previous and re.fullmatch(r"\s*(?:[-–]|по)\s*", m[1][previous[0]:token.start()]):
+                            ranges.append((previous[1], day, "⭐" in line))
+                        previous = token.end(), day
+                    else:
+                        previous = None
+    for start, end, headline in ranges:
+        # A condensed headline may span non-consecutive dates listed in the schedule.
+        if headline and start in schedule and end in schedule:
+            continue
+        dates.update(start + datetime.timedelta(days=i) for i in range(1, (end-start).days))
     return dates
 
 

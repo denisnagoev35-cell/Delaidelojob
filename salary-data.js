@@ -36,7 +36,7 @@
       if (!ids.size) {
         add(panel, "h2", "Свежие вакансии");
         add(panel, "p", "Обновлено " + formatDate.format(data.updated * 1000) +
-            ". Открой объявление, чтобы проверить условия и связаться с работодателем.");
+            " Открой объявление, чтобы проверить условия и связаться с работодателем.");
       }
       const line = add(panel, "p");
       const link = add(line, "a", titles[job.prof] + " · " + cities.join(", ") + " · " + job.pay);
@@ -74,18 +74,19 @@
         const [profession, experience] = cell.dataset.salary.split(":");
         const entry = data.profs[profession]?.[experience];
         if (typeof entry?.sum !== "string" || typeof entry.unit !== "string") {
-          cell.textContent = unavailable;
+          cell.textContent = data.experience_version === 2 ? "Мало данных за 90 дней" : unavailable;
           continue;
         }
         cell.textContent = `${entry.sum} ${entry.unit}` +
-          (role && Number.isInteger(entry.n) ? " · ставок: " + entry.n : "");
+          (role && Number.isInteger(entry.n) ? " · ставок: " + entry.n : "") +
+          (entry.days ? " · за " + entry.days + " дн." : "");
       }
       if (updatedLabel) {
         const date = formatDate.format(new Date(data.updated * 1000));
-        updatedLabel.textContent = `Период выборки: ${data.days} дн. Обновлено ${date}.`;
+        updatedLabel.textContent = `Обновлено ${date}`;
         const count = data.counts?.[role];
         if (role && Number.isInteger(count)) {
-          updatedLabel.textContent += " Вакансий по профессии с указанной ставкой без повторов: " + count + ".";
+          updatedLabel.textContent += " Вакансий с указанной ставкой за последние 30 дней по всем уровням опыта без повторов: " + count + ".";
         }
       }
       if (age <= 36 * 3600) showJobs(data);

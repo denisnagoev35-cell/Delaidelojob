@@ -369,7 +369,8 @@ def dialog(b,c,u,action="",text="",source="direct",*,lower=False,automatic=False
             if saved and saved.get("pilot_mode")==get(c,"mode") and opts:
                 opts.insert(0,("↩️ Продолжить с прошлого шага","resume"))
         trail=s.get("trail",[])
-        if menu and len(trail)>1 and not action.startswith("view="):
+        ad_result = s.get("ad_entry") and s.get("flow")=="salary" and action.startswith("exp=")
+        if menu and not (in_ad_quiz or ad_result) and len(trail)>1 and not action.startswith("view="):
             opts.append(("⬅️ Назад","back"))
         if menu and not in_ad_quiz:
             opts.append(HOME)

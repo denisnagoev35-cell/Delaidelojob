@@ -35,7 +35,6 @@ h1 em{color:var(--y);font-style:italic;display:block}
 .result p{margin:0}
 .r-name{font-weight:800;font-size:16px}
 .r-sum{font-style:italic;font-weight:900;color:var(--y);font-size:clamp(30px,9vw,40px);line-height:1.1;margin:6px 0 2px!important}
-.r-sum.sample{font-size:clamp(21px,5vw,26px);white-space:pre-line;line-height:1.35}
 .r-sum small{display:block;font-style:normal;font-weight:700;font-size:14px;color:#E6E6E6;margin-top:4px}
 .r-src{font-size:12.5px;color:#8A8A8A;margin-bottom:10px!important}
 .r-note{font-size:14.5px;line-height:1.5;color:#DADADA}
@@ -141,7 +140,7 @@ function ddGoal(g){
     <a class="btn btn-sec" id="ch-btn" href="https://t.me/+akMUlEWleh45ZWEy" onclick="ddGoal('channel_click')">Смотреть все вакансии в канале →</a>
   </div>
 
-  </div></div><footer><nav aria-label="Зарплаты по профессиям" style="font-size:15px;line-height:2;color:#bbb;margin-bottom:16px">Сравни ставки по опыту в Москве и области<br><a href="/zarplata/barista/">Бариста</a> · <a href="/zarplata/barmen/">Бармен</a> · <a href="/zarplata/oficiant/">Официант</a> · <a href="/zarplata/kalyanshchik/">Кальянщик</a> · <a href="/zarplata/povar/">Повар</a> · <a href="/zarplata/hostes/">Хостес</a></nav><span id="f-src">Ставки из вакансий @delaidelojob за 30, 60 или 90 дней. Чаевые и проценты уточняй отдельно.</span> Точная оплата указана в каждой вакансии.<br><a href="/privacy.html">Политика конфиденциальности</a> · ИНН 712701088690</footer>
+  </div></div><footer><nav aria-label="Зарплаты по профессиям" style="font-size:15px;line-height:2;color:#bbb;margin-bottom:16px">Сравни ставки по опыту в Москве и области<br><a href="/zarplata/barista/">Бариста</a> · <a href="/zarplata/barmen/">Бармен</a> · <a href="/zarplata/oficiant/">Официант</a> · <a href="/zarplata/kalyanshchik/">Кальянщик</a> · <a href="/zarplata/povar/">Повар</a> · <a href="/zarplata/hostes/">Хостес</a></nav><span id="f-src">Ставки — ориентир по вакансиям канала. Чаевые и проценты уточняй отдельно.</span><br><a href="/privacy.html">Политика конфиденциальности</a> · ИНН 712701088690</footer>
 </main>
 <script>
 var P=[
@@ -154,7 +153,123 @@ var P=[
   ["staff","🧽","Хозперсонал"]
 ];
 var E=[["none","Без опыта"],["lt1","До года"],["1to3","1–3 года"],["gt3","3+ лет"]];
-var salaryFeed=null, loading=!!window.fetch;
+var baseRates={
+  "kalyan": {
+    "none": {
+      "sum": "2 000–3 250 ₽",
+      "unit": "за смену"
+    },
+    "lt1": {
+      "sum": "3 250–4 000 ₽",
+      "unit": "за смену"
+    },
+    "1to3": {
+      "sum": "4 000–6 000 ₽",
+      "unit": "за смену"
+    },
+    "gt3": {
+      "sum": "6 000–7 500 ₽",
+      "unit": "за смену"
+    }
+  },
+  "bar": {
+    "none": {
+      "sum": "2 000–3 000 ₽",
+      "unit": "за смену"
+    },
+    "lt1": {
+      "sum": "3 000–4 000 ₽",
+      "unit": "за смену"
+    },
+    "1to3": {
+      "sum": "4 000–5 000 ₽",
+      "unit": "за смену"
+    },
+    "gt3": {
+      "sum": "5 000–6 000 ₽",
+      "unit": "за смену"
+    }
+  },
+  "barista": {
+    "none": {
+      "sum": "340–360 ₽",
+      "unit": "в час"
+    },
+    "lt1": {
+      "sum": "360–370 ₽",
+      "unit": "в час"
+    },
+    "1to3": {
+      "sum": "370–400 ₽",
+      "unit": "в час"
+    },
+    "gt3": {
+      "sum": "400–410 ₽",
+      "unit": "в час"
+    }
+  },
+  "waiter": {
+    "none": {
+      "sum": "2 000–3 500 ₽",
+      "unit": "за смену"
+    },
+    "lt1": {
+      "sum": "3 500–4 000 ₽",
+      "unit": "за смену"
+    },
+    "1to3": {
+      "sum": "4 000–5 000 ₽",
+      "unit": "за смену"
+    },
+    "gt3": {
+      "sum": "5 000–6 000 ₽",
+      "unit": "за смену"
+    }
+  },
+  "cook": {
+    "none": {
+      "sum": "5 000–5 250 ₽",
+      "unit": "за смену"
+    },
+    "lt1": {
+      "sum": "5 250–5 500 ₽",
+      "unit": "за смену"
+    },
+    "1to3": {
+      "sum": "5 500–5 750 ₽",
+      "unit": "за смену"
+    },
+    "gt3": {
+      "sum": "5 750–6 000 ₽",
+      "unit": "за смену"
+    }
+  },
+  "hostess": {
+    "none": {
+      "sum": "2 500–3 500 ₽",
+      "unit": "за смену"
+    },
+    "lt1": {
+      "sum": "3 500–4 000 ₽",
+      "unit": "за смену"
+    },
+    "1to3": {
+      "sum": "4 000–4 500 ₽",
+      "unit": "за смену"
+    },
+    "gt3": {
+      "sum": "4 500–5 500 ₽",
+      "unit": "за смену"
+    }
+  },
+  "staff": {
+    "none": {
+      "sum": "3 000–4 000 ₽",
+      "unit": "за смену"
+    }
+  }
+};
+var salaryFeed={profs:baseRates};
 var cur={p:null,e:"none"}, sent={};
 var BOT_BASE="https://t.me/delaidelo24bot?start=salary_calc";
 function botHref(){var a=document.getElementById("bot-btn");if(a)a.href=BOT_BASE+(cur.p?"-"+cur.p+"-"+cur.e:"");}
@@ -182,7 +297,6 @@ function render(){
   var sum=document.getElementById("r-sum"), src=document.getElementById("r-src");
   var locked=LOCK[cur.e]&&p[0]!=="staff", note=document.getElementById("r-note");
   note.className="r-note";
-  sum.classList.remove("sample");
   if(locked){
     sum.innerHTML='<span class="blur" aria-hidden="true">0 000–0 000 ₽</span>';
     src.textContent="Опыт "+EXPN[cur.e]+" · расчёт в боте";
@@ -192,51 +306,17 @@ function render(){
     return;
   }
   document.getElementById("bot-label").textContent="Узнать зарплату и получить вакансии";
-  if(!salaryFeed){
-    sum.textContent=loading?"Считаем…":"Нет свежих данных";
-    src.textContent="";
-    note.textContent=loading?"":"Ставки можно проверить в боте.";
-    return;
-  }
-  if(!entry || ![30,60,90].includes(entry.days) || !Number.isInteger(entry.n) ||
-      entry.n<salaryFeed.minimum || typeof entry.sum!=="string" || typeof entry.unit!=="string"){
-    var specific=salaryFeed.examples?.[cur.p]?.[cur.e];
-    var data=specific || salaryFeed.overall?.[cur.p];
-    var examples=data?.examples;
-    if(!data && Array.isArray(salaryFeed.jobs) && Date.now()/1000-salaryFeed.updated<36*3600){
-      examples=salaryFeed.jobs.filter(function(job){return job.prof===cur.p;})
-        .map(function(job){return job.pay;}).slice(0,3);
-    }
-    sum.classList.add("sample");
-    var heading=document.getElementById("r-name");
-    heading.textContent+=" · "+(specific?"Примеры для твоего опыта":"Все уровни опыта");
-    if(Array.isArray(examples) && examples.length){
-      sum.textContent=examples.slice(0,3).join("\n");
-      src.textContent=(specific?"Отдельные ставки для твоего опыта":"Примеры по профессии без разбивки по опыту")+
-        " · Москва и МО · за "+(data?.days || 14)+" дней";
-      note.textContent="Это отдельные предложения. Сравни длительность смены, фиксированную ставку и доплаты.";
-    }else if(data && data.sum && data.unit && data.n>=salaryFeed.minimum){
-      sum.textContent=data.sum+" "+data.unit;
-      src.textContent="По профессии без разбивки по опыту · Москва и МО · за "+data.days+" дней · вакансий: "+data.n;
-      note.textContent="Вакансии с твоим опытом можно подобрать в боте. Укажи район, ставку и график.";
-    }else{
-      heading.textContent=p[1]+" "+p[2];
-      sum.textContent="Проверить вакансии";
-      src.textContent="За 90 дней ставок по профессии не нашлось.";
-      note.textContent="В боте можно включить уведомления о новых предложениях.";
-    }
-    document.getElementById("bot-label").textContent="Подобрать вакансии в боте";
-    return;
-  }
   sum.innerHTML='<span id="r-num"></span> <small></small>';
   var value=document.getElementById("r-num");
   value.textContent=entry.sum;
   sum.querySelector("small").textContent=entry.unit;
   if(first)countUp(value,entry.sum);
-  src.textContent="Москва и МО · за "+entry.days+" дней · вакансий: "+entry.n;
-  note.textContent=noexp?"Ставки без разделения по опыту.":cur.e==="none"?
+  var count=salaryFeed.counts?.[cur.p];
+  src.textContent="Москва и МО · "+(Number.isInteger(count) && count>0 && freshFeed() ?
+    "за 30 дней · вакансий по профессии: "+count : "ориентир по вакансиям");
+  note.textContent=noexp?"Сравни продолжительность смены и график.":cur.e==="none"?
     "Учитываем помощников, стажёров и вакансии, куда берут без опыта.":
-    "Учитываем младшие позиции и вакансии с требованием опыта меньше года. Помощников и стажёров считаем отдельно.";
+    "Для тех, кто уже работает самостоятельно и набирается опыта.";
 }
 // Сумма «набегает» за полсекунды при выборе профессии.
 function countUp(el,txt){
@@ -254,21 +334,45 @@ pb.addEventListener("click",function(ev){if(!ev.target.closest("button[data-id]"
   if(r.getBoundingClientRect().bottom>window.innerHeight)r.scrollIntoView({behavior:"smooth",block:"center"});
   r.classList.remove("pop");void r.offsetWidth;r.classList.add("pop");},30);});
 render();
-// Для каждой группы используем только её собственные ставки и период.
+// Adopt only complete ladders, including when restoring the last known feed offline.
+function freshFeed(){
+  return Date.now()/1000-salaryFeed.updated <= 7*86400;
+}
+function useGuide(data){
+  if(!data?.profs || !Number.isInteger(data.rates_updated) || !Number.isInteger(data.updated) ||
+      data.updated>Date.now()/1000+3600 || data.rates_updated>data.updated+60 ||
+      data.updated<(salaryFeed.updated || 0))return false;
+  for(const [role,levels] of Object.entries(baseRates)){
+    let last=0;
+    for(const [level,base] of Object.entries(levels)){
+      const cell=data.profs[role]?.[level];
+      if(cell?.unit!==base.unit || typeof cell.sum!=="string")return false;
+      const match=/^([\d ]+)–([\d ]+) ₽$/.exec(cell.sum);
+      if(!match)return false;
+      const lo=Number(match[1].replace(/ /g,"")), hi=Number(match[2].replace(/ /g,""));
+      if(!(lo>0 && lo>=last && hi>lo))return false;
+      last=hi;
+    }
+  }
+  salaryFeed=data;
+  const date=new Date(data.rates_updated*1000).toLocaleDateString("ru-RU",{timeZone:"Europe/Moscow"});
+  const count=freshFeed() && Number.isInteger(data.published) && data.published>0 ?
+    " · За 30 дней опубликовано вакансий: "+data.published : "";
+  document.getElementById("live-t").textContent="Ставки на "+date+count;
+  document.getElementById("live").hidden=false;
+  render();
+  return true;
+}
 (function(){
+  const key="job.daily.guide.v1";
+  try{useGuide(JSON.parse(localStorage.getItem(key)));}catch(e){}
   if(!window.fetch)return;
-  var ctl=window.AbortController?new AbortController():null;
-  var timer=setTimeout(function(){if(ctl)ctl.abort();loading=false;render();},5000);
-  fetch("https://denisnagoev35-cell.github.io/delaidelojob-data/zp.json",{cache:"no-store",signal:ctl?ctl.signal:undefined})
-    .then(function(r){return r.ok?r.json():null;})
-    .then(function(j){
-      if(!j || j.experience_version!==2 || !j.profs || !Number.isInteger(j.minimum) ||
-         !Number.isInteger(j.updated) || Date.now()/1000-j.updated>7*86400 || j.updated>Date.now()/1000+3600)return;
-      salaryFeed=j;
-      var date=new Date(j.updated*1000).toLocaleDateString("ru-RU",{timeZone:"Europe/Moscow"});
-      document.getElementById("live-t").textContent="Ставки обновлены "+date;
-      document.getElementById("live").hidden=false;
-    }).catch(function(){}).finally(function(){clearTimeout(timer);loading=false;render();});
+  fetch("https://denisnagoev35-cell.github.io/delaidelojob-data/zp.json",{cache:"no-store"})
+    .then(r=>r.ok?r.json():null).then(data=>{
+      if(!useGuide(data))return;
+      const {profs,counts,published,updated,rates_updated}=data;
+      localStorage.setItem(key,JSON.stringify({profs,counts,published,updated,rates_updated}));
+    }).catch(()=>{});
 })();
 </script>
 <script>

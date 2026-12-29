@@ -35,6 +35,7 @@ h1 em{color:var(--y);font-style:italic;display:block}
 .result p{margin:0}
 .r-name{font-weight:800;font-size:16px}
 .r-sum{font-style:italic;font-weight:900;color:var(--y);font-size:clamp(30px,9vw,40px);line-height:1.1;margin:6px 0 2px!important}
+.r-sum.sample{font-size:clamp(21px,5vw,26px);white-space:pre-line;line-height:1.35}
 .r-sum small{display:block;font-style:normal;font-weight:700;font-size:14px;color:#E6E6E6;margin-top:4px}
 .r-src{font-size:12.5px;color:#8A8A8A;margin-bottom:10px!important}
 .r-note{font-size:14.5px;line-height:1.5;color:#DADADA}
@@ -181,6 +182,7 @@ function render(){
   var sum=document.getElementById("r-sum"), src=document.getElementById("r-src");
   var locked=LOCK[cur.e]&&p[0]!=="staff", note=document.getElementById("r-note");
   note.className="r-note";
+  sum.classList.remove("sample");
   if(locked){
     sum.innerHTML='<span class="blur" aria-hidden="true">0 000–0 000 ₽</span>';
     src.textContent="Опыт "+EXPN[cur.e]+" · расчёт в боте";
@@ -198,9 +200,31 @@ function render(){
   }
   if(!entry || ![30,60,90].includes(entry.days) || !Number.isInteger(entry.n) ||
       entry.n<salaryFeed.minimum || typeof entry.sum!=="string" || typeof entry.unit!=="string"){
-    sum.textContent="Пока мало данных";
-    src.textContent="Москва и МО · за 90 дней";
-    note.textContent="Для этой группы пока не хватает сопоставимых вакансий. В боте можно посмотреть конкретные предложения.";
+    var specific=salaryFeed.examples?.[cur.p]?.[cur.e];
+    var data=specific || salaryFeed.overall?.[cur.p];
+    var examples=data?.examples;
+    if(!data && Array.isArray(salaryFeed.jobs) && Date.now()/1000-salaryFeed.updated<36*3600){
+      examples=salaryFeed.jobs.filter(function(job){return job.prof===cur.p;})
+        .map(function(job){return job.pay;}).slice(0,3);
+    }
+    sum.classList.add("sample");
+    var heading=document.getElementById("r-name");
+    heading.textContent+=" · "+(specific?"Примеры для твоего опыта":"Все уровни опыта");
+    if(Array.isArray(examples) && examples.length){
+      sum.textContent=examples.slice(0,3).join("\n");
+      src.textContent=(specific?"Отдельные ставки для твоего опыта":"Примеры по профессии без разбивки по опыту")+
+        " · Москва и МО · за "+(data?.days || 14)+" дней";
+      note.textContent="Это отдельные предложения. Сравни длительность смены, фиксированную ставку и доплаты.";
+    }else if(data && data.sum && data.unit && data.n>=salaryFeed.minimum){
+      sum.textContent=data.sum+" "+data.unit;
+      src.textContent="По профессии без разбивки по опыту · Москва и МО · за "+data.days+" дней · вакансий: "+data.n;
+      note.textContent="Вакансии с твоим опытом можно подобрать в боте. Укажи район, ставку и график.";
+    }else{
+      heading.textContent=p[1]+" "+p[2];
+      sum.textContent="Проверить вакансии";
+      src.textContent="За 90 дней ставок по профессии не нашлось.";
+      note.textContent="В боте можно включить уведомления о новых предложениях.";
+    }
     document.getElementById("bot-label").textContent="Подобрать вакансии в боте";
     return;
   }

@@ -70,11 +70,35 @@
       if (!Number.isFinite(age) || age < -3600 || age > 7 * day ||
           !Number.isInteger(data.days) || data.days <= 0 || !data.profs) return;
 
+      const reference = data.overall?.[role];
+      if (reference && updatedLabel) {
+        if (!data.profs[role] && !data.examples?.[role]) {
+          const heading = updatedLabel.closest("section")?.querySelector("h2");
+          if (heading) heading.textContent = "Ставки по профессии";
+        }
+        const value = reference.examples?.join(" · ") || (reference.sum + " " + reference.unit);
+        add(updatedLabel.parentElement.parentElement, "p",
+          (reference.examples ? "Примеры по профессии" : "Диапазон по профессии") +
+          " без разбивки по опыту за " + reference.days + " дней — " + value + ".");
+      }
       for (const cell of cells) {
         const [profession, experience] = cell.dataset.salary.split(":");
         const entry = data.profs[profession]?.[experience];
         if (typeof entry?.sum !== "string" || typeof entry.unit !== "string") {
-          cell.textContent = data.experience_version === 2 ? "Мало данных за 90 дней" : unavailable;
+          const sample = data.examples?.[profession]?.[experience];
+          const general = data.overall?.[profession];
+          if (sample?.examples?.length) {
+            cell.textContent = "Отдельные ставки · " + sample.examples.join(" · ") + " за " + sample.days + " дн.";
+          } else if (role && reference) {
+            cell.closest("li").hidden = true;
+            cell.closest("li").style.display = "none";
+          } else if (general) {
+            cell.textContent = "Все уровни опыта · " + (general.examples ?
+              "примеры: " + general.examples.join(" · ") : general.sum + " " + general.unit) +
+              " · за " + general.days + " дн.";
+          } else {
+            cell.textContent = unavailable;
+          }
           continue;
         }
         cell.textContent = `${entry.sum} ${entry.unit}` +

@@ -587,8 +587,20 @@ def detailed_pay(head, text):
     return amount,conflict
 
 
+def salary_heading_roles(line):
+    """Recognize seniority prefixes only for the experience calculator."""
+    label = re.sub(r"^[^\w#]*(?:помощник|стаж[её]р|ученик|старший|старшая|младший|младшая|хелпер)[ -]+", "", line, flags=re.I)
+    if re.match(r"^[^\w#]*(?:(?:пкм|км)\b|хелпер\s*\(помощник км\))", label, re.I):
+        return ["kalyan"]
+    if re.match(r"^[^\w#]*барб[эе]к\b", label, re.I):
+        return ["bar"]
+    if re.match(r"^[^\w#]*су[ -]шеф\b", label, re.I):
+        return ["cook"]
+    return heading_roles(label)
+
+
 @lru_cache(maxsize=512)
-def structured_offers(text):
+def structured_offers(text, *, salary_groups=False):
     """Recognize contiguous role headers, shared addresses and explicitly labeled role details."""
     lines = (text or "").splitlines()
     heads = []
@@ -596,7 +608,7 @@ def structured_offers(text):
         sep = PAY_DELIM.search(line)
         if not sep:
             continue
-        roles = heading_roles(line)
+        roles = salary_heading_roles(line) if salary_groups else heading_roles(line)
         # An unsupported job heading can delimit a shared group, but must never
         # create a vacancy in an unrelated supported profession.
         if not roles and not re.match(r"^[^\w#]*[А-ЯЁ][а-яё\w -]{2,45}\s+[—–-]",line):

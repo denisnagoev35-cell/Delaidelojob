@@ -18,10 +18,10 @@ def shift_label(text, stamp, now):
     return "разовая смена " + ", ".join(d.strftime("%d.%m") for d in future) if future else None
 
 
-def rates(row, prof=None):
+def rates(row, prof=None, *, salary_groups=False):
     """Never assign a pooled amount to several roles or change the cached parser output."""
     text = row["text"] or ""
-    offers = PB.structured_offers(text)
+    offers = PB.structured_offers(text, salary_groups=True) if salary_groups else PB.structured_offers(text)
     stored = PB.row_profs(row)
     if prof and prof not in stored and not any(o["prof"] == prof for o in offers):
         return
@@ -46,7 +46,7 @@ def rates(row, prof=None):
         if o:
             if o["salary_conflict"] and not override:
                 continue
-            v.update({k:o[k] for k in ("title","noexp","bonus_kind","offer_text","shift_hours")})
+            v.update({k:o[k] for k in ("title","noexp","min_exp_months","bonus_kind","offer_text","shift_hours")})
             if not override:
                 v.update({k:o[k] for k in ("sal_min","sal_max","unit")})
             if not manual.keys() & {"city","metro"}:
@@ -82,10 +82,10 @@ def rates(row, prof=None):
         yield PB.apply_confirmed(row, v)
 
 
-def fixed_rates(source, prof):
+def fixed_rates(source, prof, *, salary_groups=False):
     for post in source:
         if ONE_OFF.search(post["text"] or ""):
             continue
-        for r in rates(post,prof):
+        for r in rates(post,prof,salary_groups=salary_groups):
             if not (r["total_pay"] or r["average_only"] or len(r["hour_variants"])>1):
                 yield r

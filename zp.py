@@ -1,8 +1,7 @@
 """Зарплатные вилки калькулятора — по живым вакансиям канала.
 
-Берём вакансии профессии за 30 дней (без повторов), в одной единице (смена / час / месяц — где больше
-вакансий), и показываем среднюю половину ставок: от 25-го до 75-го процентиля. Мало данных (< ZP_MIN)
-или ZP_MODE=off — показываем прежнюю вилку из texts.py.
+Калькулятор: отдельные группы опыта, 30/60/90 дней. Индекс сохраняет прежнюю
+методику за 30 дней. При ZP_MODE=off используются прежние данные из texts.py.
 ZP_MODE: on — всем; test (по умолчанию) — живые цифры видят только админы; off — выключено.
 Админу: /zp — таблица по всем профессиям.
 """
@@ -102,7 +101,7 @@ def fmt(prof, res):
     return f"{s} {UNIT_TXT[unit]}{EXTRA.get(prof, '')}"
 
 
-def _tier(con, prof, region, exp):
+def _index_sample(con, prof, region, exp):
     """→ (res, region, level) для одной ступени опыта, без поправок."""
     q = QUANT.get(exp, (0.25, 0.75))
     if exp == "none":     # вакансии начального уровня (помощник, стажёр, без опыта), иначе нижняя часть всех
@@ -117,28 +116,121 @@ def _tier(con, prof, region, exp):
     return None
 
 
-def tier(con, prof, region, exp):
+def _index_tier(con, prof, region, exp):
     """Ступень опыта с поправкой: не ниже предыдущей ступени (опытный не получает меньше новичка)."""
-    t = _tier(con, prof, region, exp)
+    t = _index_sample(con, prof, region, exp)
     if not t or exp not in ORDER: return t
     (unit, lo, hi, n), reg, level = t
     i = ORDER.index(exp)
     if i > 0:
-        prev = tier(con, prof, region, ORDER[i - 1])
+        prev = _index_tier(con, prof, region, ORDER[i - 1])
         if prev and prev[0][0] == unit:
             lo, hi = max(lo, prev[0][1]), max(hi, prev[0][2])
     return (unit, lo, hi, n), reg, level
 
 
+WINDOWS = (30, 60, 90)
+HELPER = re.compile(r"\b(?:помощник\w*|стаж[её]р\w*|ученик\w*|пкм|барб[эе]к\w*|хелпер\w*|раннер\w*)\b", re.I)
+LEAD = re.compile(r"\b(?:старш(?:ий|ая|его|ей)|шеф[ -]повар\w*|су[ -]шеф\w*|бар[ -]менеджер\w*|шеф[ -]бариста)\b", re.I)
+JUNIOR = re.compile(r"\b(?:младш(?:ий|ая|его|ей)|джуниор|junior)\b", re.I)
+NOTES = {
+    "none": "Уточни, сколько платят во время обучения и когда пересматривают ставку.",
+    "lt1": "Спроси, когда можно выйти в самостоятельную смену и как изменится оплата.",
+    "1to3": "Сравни фиксированную ставку и продолжительность смены. Отдельно уточни доплаты.",
+    "gt3": "Уточни, входит ли в ставку руководство сменой и обучение новичков.",
+}
+
+
+def experience_group(r):
+    """Classify the role's own terms. Missing experience is not zero."""
+    if r["prof"] == "staff":
+        return "all"
+    text = r.get("offer_text", r.get("text") or "")
+    title = r.get("title") or ""
+    if "offer_text" not in r:
+        title += " " + next((line for line in text.splitlines() if line.strip() and
+                             not line.lstrip().startswith("#")), "")
+    noexp, months = r.get("noexp"), r.get("min_exp_months")
+    if months is None and not noexp:
+        flag, months = B.PB.parse_experience(title + "\n" + text)
+        if flag is not None:
+            noexp = flag
+    if HELPER.search(title):
+        return "none"
+    if LEAD.search(title):
+        return "gt3"
+    if noexp or months == 0:
+        return "none"
+    if months is None:
+        duration = re.search(r"\bопыт(?:а|ом)?(?: работы)?\s*[:—–-]?\s*(\d+)\s*(мес\w*|год\w*|лет)\b(?!\s+(?:желател|приветств|будет плюсом))", text, re.I)
+        if duration:
+            months = int(duration[1]) * (1 if duration[2].lower().startswith("мес") else 12)
+    if months is not None:
+        return "lt1" if months < 12 else ("1to3" if months < 36 else "gt3")
+    if noexp is None and re.search(r"готовы обучить|обучим на месте|готовы обучать новичков", text, re.I):
+        return "none"
+    if JUNIOR.search(title) or re.search(r"опыт[а-я]* (?:работы )?до (?:1 )?года\b", text, re.I):
+        return "lt1"
+    return None
+
+
+def samples(con, prof, now):
+    # RP.history groups reposts in 30-day blocks. Deduplicate across blocks too.
+    seen = set()
+    posts = []
+    for first, post, _ in RP.history(con, now + 1):
+        if first < now - WINDOWS[-1] * 86400:
+            continue
+        key = RP.key(post)
+        if key not in seen:
+            seen.add(key)
+            posts.append(dict(post, date=first))
+    return [(experience_group(r), r) for r in PR.fixed_rates(posts, prof, salary_groups=True) if _value(r)]
+
+
+def estimate(pool, prof, region, exp, now):
+    group = "all" if prof == "staff" else exp
+    for reg in ([region, None] if region else [None]):
+        by_unit = {}
+        for level, r in pool:
+            if level != group:
+                continue
+            cities = B.PB.row_cities(r)
+            if reg == "msk" and B.PB.MOSCOW not in cities:
+                continue
+            if reg == "mo" and not any(c in B.PB.CITIES for c in cities):
+                continue
+            by_unit.setdefault(r["unit"], []).append(r)
+        for days in WINDOWS:
+            options = []
+            for unit, records in by_unit.items():
+                eligible = [r for r in records if r["date"] >= now - days * 86400]
+                # One observation per publication per role, level and unit.
+                unique = {r["message_id"]: r for r in eligible}
+                if len(unique) >= MIN:
+                    options.append((unit, list(unique.values())))
+            if options:
+                unit, chosen = max(options, key=lambda pair: len(pair[1]))
+                values = [_value(r) for r in chosen]
+                lo, hi = (round(_q(values, q)) for q in (.25, .75))
+                return (unit, lo, hi, len(values)), reg, days, chosen
+    return None
+
+
+def tier(con, prof, region, exp):
+    now = int(time.time())
+    return estimate(samples(con, prof, now), prof, region, exp, now)
+
+
 def pick(con, prof, region, exp):
-    """Живая вилка: регион и опыт, если данных хватает, иначе шире. → (текст, подпись) или None."""
-    if prof not in EXTRA: return None
+    if prof not in EXTRA:
+        return None
     t = tier(con, prof, region, exp)
-    if not t: return None
-    res, reg, level = t
-    where = {"msk": " в Москве", "mo": " в Подмосковье"}.get(reg, "")
-    what = " для начинающих" if level == "entry" else ""
-    return fmt(prof, res), f"по {res[3]} вакансиям канала{what}{where} за {DAYS} дней"
+    if not t:
+        return "Пока мало данных", f"За 90 дней в Москве и МО меньше {MIN} сопоставимых вакансий для этой группы."
+    (unit, lo, hi, n), reg, days, _ = t
+    where = {"msk": "Москва", "mo": "Подмосковье"}.get(reg, "Москва и МО")
+    return f"{_cell(lo, hi)} ₽ {UNIT_TXT[unit]}", f"{where} · за {days} дней · вакансий: {n}"
 
 
 def short(res):
@@ -158,14 +250,13 @@ def table(con):
             n = len(rows(con, k, reg))
             parts.append(f"{title}: {short(res)} ({res[3]})" if res else f"{title}: мало ({n})")
         tiers = []
-        for e in ("lt1", "1to3", "gt3"):
-            t = tier(con, k, None, e)
-            tiers.append(short(t[0]).split(" ₽")[0] if t else "—")
-        parts.append("опыт: " + " / ".join(tiers) + " (до года / 1–3 / 3+)")
-        res0 = calc(rows(con, k, level="entry"))
-        n0 = len(rows(con, k, level="entry"))
-        parts.append(f"начинающие: {short(res0)} ({res0[3]})" if res0 else f"начинающие: мало ({n0})")
-        lines.append(f"<b>{p['name']}</b> — сейчас в боте: {p['range']}")
+        now = int(time.time())
+        pool = samples(con, k, now)
+        for e in ORDER:
+            t = estimate(pool, k, None, e, now)
+            tiers.append(f"{short(t[0])} ({t[2]} дн.)" if t else "—")
+        parts.append("опыт: " + " / ".join(tiers) + " (без опыта / до года / 1–3 / 3+)")
+        lines.append(f"<b>{p['name']}</b>")
         lines.append("   " + " · ".join(parts))
     return "\n".join(lines)
 
@@ -186,7 +277,7 @@ def index_data(con, region=None):
     """Строки индекса: профессия, единица, вилки до года / 1–3 / 3+; профессии без данных — пропускаем."""
     out, ids = [], set()
     for k, name, dat, gen in INDEX_PROFS:
-        ts = [tier(con, k, region, e) for e in ("lt1", "1to3", "gt3")]
+        ts = [_index_tier(con, k, region, e) for e in ("lt1", "1to3", "gt3")]
         if not all(ts):
             continue
         units = {t[0][0] for t in ts}
@@ -228,13 +319,12 @@ def index_facts(rows_, prev=None):
 
 def why(con, prof, exp="1to3", region=None):
     """Какие вакансии попали в ступень: № поста, ставка, единица, «новичок?» — для проверки цифр (/zp_why)."""
-    t = _tier(con, prof, region, exp)
+    t = tier(con, prof, region, exp)
     if not t:
         return "Данных нет."
-    res, reg, level = t
-    rs = rows(con, prof, reg, level=level)
+    res, reg, days, rs = t
     vals = sorted(((_value(r), r) for r in rs if _value(r) and r["unit"] == res[0]), key=lambda x: x[0])
-    head = (f"{prof} · {exp} · {'все' if not level else level} · {reg or 'Москва и МО'}: "
+    head = (f"{prof} · {exp} · {days} дн. · {reg or 'Москва и МО'}: "
             f"{money(res[1])}–{money(res[2])} ({UNIT_TXT[res[0]]}), {res[3]} вакансий")
     return head + "\n" + "\n".join(f"№{r['message_id']} — {money(int(v))} ₽" + (" · новичок" if is_entry(r) else "")
                                     for v, r in vals[:40])
@@ -285,27 +375,28 @@ def comparison(records, cutoff):
 
 def export_data(con):
     out = {}
+    now = int(time.time())
     for prof in EXTRA:
         cells = {}
-        for exp in ORDER:
-            t = tier(con, prof, None, exp)
+        pool = samples(con, prof, now)
+        for exp in (["none"] if prof == "staff" else ORDER):
+            t = estimate(pool, prof, None, exp, now)
             if not t:
                 continue
             unit, lo, hi, n = t[0]
             cells[exp] = {"sum": (f"{money(lo)}–{money(hi)} ₽" if lo != hi else f"≈ {money(lo)} ₽"),
-                          "unit": (UNIT_TXT[unit] + EXTRA.get(prof, "")).strip(), "n": n}
+                          "unit": UNIT_TXT[unit], "n": n, "days": t[2]}
         if cells:
             out[prof] = cells
-    ids = {prof: {r["message_id"] for r in rows(con, prof)} for prof in out}
+    ids = {prof: {r["message_id"] for r in rows(con, prof)} for prof in EXTRA}
     n_all = len(set().union(*ids.values()))
-    now = int(time.time())
     trends = {}
-    for prof in out:
+    for prof in EXTRA:
         trend = comparison(rows(con, prof, days=2 * DAYS), now - DAYS * 86400)
         if trend:
             trends[prof] = trend
     return {"updated": now, "days": DAYS, "vacancies": n_all, "profs": out,
-            "jobs": public_jobs(con, now), "trends": trends,
+            "experience_version": 2, "minimum": MIN, "jobs": public_jobs(con, now), "trends": trends,
             "counts": {prof: len(posts) for prof, posts in ids.items()}}
 
 

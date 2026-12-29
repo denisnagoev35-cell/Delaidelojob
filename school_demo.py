@@ -165,6 +165,8 @@ def render(bot,con,s,action):
         live=bot.ZP.pick(con,prof,reg,exp)
         rate,source=live or (p.get("range_by_exp",{}).get(exp) or p["range"],p["source"])
         note=p["exp"].get(exp) or bot.T.EXP_NOTE[exp]
+        if live and prof != "staff":
+            note=bot.ZP.NOTES[exp]
         return show(summary+"\n\n💰 <b>"+html.escape(rate)+"</b>\n<i>"+html.escape(source)+"</i>\n\n"+note,
                     [btn("🔓 Открыть полный разбор","full"),btn("📊 Мне недоплачивают?","compare"),back])
     if action=="full":

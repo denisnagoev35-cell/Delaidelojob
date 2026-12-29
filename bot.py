@@ -734,6 +734,9 @@ def result_text(prof_key, region_key, exp_key, con=None, uid=None):
             live = None
         if live:
             rng, source = live
+            if prof_key != "staff":
+                note = ZP.NOTES[exp_key]
+                source = f"{T.EXPERIENCE[exp_key]} · {source}"
     text = T.RESULT.format(emoji=p["emoji"], name=p["name"], region=T.REGIONS[region_key],
                            range=html.escape(rng), source=html.escape(source), exp_note=note)
     if RC.button(sys.modules[__name__], uid, prof_key, region_key, exp_key):

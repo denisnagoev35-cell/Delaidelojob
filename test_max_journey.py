@@ -72,10 +72,17 @@ class Journey(unittest.TestCase):
                 self.assertEqual(state.get("flow"),flow)
                 self.assertIn("prof=kalyan" if flow in ("salary","jobs") else "consent" if flow=="form" else "find" if flow=="employer" else "salary",self.buttons)
 
+    def test_salary_period(self):
+        with patch.object(b.ZP,"pick",return_value=("3 000–4 000 ₽ за смену","Москва · за 60 дней · вакансий: 6")):
+            self.update("bot_started",user={"user_id":7},payload="salary_ya_direct")
+            self.steps("prof=kalyan","reg=msk","exp=lt1")
+            self.assertIn("3 000–4 000 ₽",self.text)
+            self.assertIn("60 дней",self.text)
+
     def test_ad_to_form(self):
         self.update("bot_started",user={"user_id":7},payload="salary_ya_direct")
         self.steps("prof=kalyan","reg=msk","exp=lt1")
-        self.assertIn("₽",self.text)
+        self.assertIn("Пока мало данных",self.text)
         self.steps("same","!5000","schedule=any","view=1")
         self.assertIn("Кальянщик",self.text)
         self.steps("schedule=any","subjobs","home")
@@ -112,7 +119,7 @@ class Journey(unittest.TestCase):
             self.steps("reg=msk")
             self.assertEqual(set(self.buttons),{"exp="+key for key in b.T.EXPERIENCE}|{"back"})
             self.steps("back","reg=msk","exp=lt1")
-            self.assertIn("₽",self.text)
+            self.assertIn("Пока мало данных",self.text)
             self.assertTrue({"compare","same","home"} <= set(self.buttons))
             self.steps("home","salary")
             self.assertTrue({"resume","home"} <= set(self.buttons))
@@ -146,7 +153,7 @@ class Journey(unittest.TestCase):
             self.steps(key)
             self.assertEqual(set(self.buttons),{"home","result","retry"})
             self.steps("result")
-            self.assertIn("₽",self.text)
+            self.assertIn("Пока мало данных",self.text)
         self.steps("compare")
         self.membership.return_value=None
         self.steps("retry")

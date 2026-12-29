@@ -56,7 +56,7 @@ class Dialogs(unittest.TestCase):
         m.process(b,self.c,[7,"bot_started","salary_ads1","",None,""])
         for key in ["prof=cook","reg=msk","exp=lt1"]:
             self.click(key)
-        self.assertIn("₽",self.screen()["text"])
+        self.assertIn("Пока мало данных",self.screen()["text"])
         self.assertIn("salary_ads1"," ".join(m.summary(self.c)))
         self.assertFalse(self.c.execute("SELECT 1 FROM users WHERE id=7").fetchone())
         self.click("week")

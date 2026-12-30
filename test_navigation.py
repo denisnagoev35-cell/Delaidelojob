@@ -4,6 +4,33 @@ import bot as b
 
 
 class NavigationTests(unittest.TestCase):
+
+    def test_geo_landing(self):
+        with patch.object(b,"edit") as edit, patch.object(b,"podbor_allowed",return_value=True), patch.object(b,"member",return_value=True):
+            for key,place in b.SITE_PLACES.items():
+                b.pb_set(self.db,1,{})
+                b.on_start(self.db,{"from":{"id":1},"chat":{"id":1},"text":"/start "+key+"-podbor"})
+                self.assertIn("город уже выбран",edit.call_args.args[2])
+                b.pb_callback(self.db,1,1,51,"pb:p:bar")
+                st=b.pb_get(self.db,1)
+                self.assertEqual((st["place"],st["step"]),(place,"e"))
+                self.assertIn("pb:b:w",str(edit.call_args))
+                b.pb_callback(self.db,1,1,51,"pb:b:w")
+                self.assertIn("pb:w:msk",str(edit.call_args))
+                b.pb_callback(self.db,1,1,51,"pb:w:any")
+                self.assertEqual(b.pb_get(self.db,1)["place"],"any")
+
+    def test_geo_preserves_previous(self):
+        old=dict(done=True,prof="bar",place="msk",exp="none",salary=0,schedule="any")
+        b.pb_set(self.db,1,old)
+        with patch.object(b,"edit"),patch.object(b,"podbor_allowed",return_value=True),patch.object(b,"member",return_value=True):
+            for _ in range(2):
+                b.on_start(self.db,{"from":{"id":1},"chat":{"id":1},"text":"/start site_geo_klin-podbor"})
+                self.assertEqual(b.pb_get(self.db,1)["_previous"],old)
+            with patch.object(b,"pb_open"):
+                b.on_start(self.db,{"from":{"id":1},"chat":{"id":1},"text":"/start site_geo_unknown-podbor"})
+                self.assertEqual(b.pb_get(self.db,1),old)
+
     def test_courier_direct_and_old_salary_cards(self):
         with patch.object(b,"_answer"), patch.object(b,"member") as member, \
                 patch.object(b,"edit") as edit, patch.object(b,"send") as send:

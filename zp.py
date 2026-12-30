@@ -431,7 +431,7 @@ def public_jobs(con, now):
             continue
         seen.add(key)
         mid = post["message_id"]
-        if post["closed"] != 0 or mid <= 0 or post["date"] < now - 14 * 86400:
+        if post["closed"] != 0 or mid <= 0 or post["date"] <= now - 14 * 86400:
             continue
         for r in PR.fixed_rates([post], None):
             cities = sorted(allowed.intersection(B.PB.row_cities(r)))
@@ -506,7 +506,7 @@ def export_tick(con):
 
 # ---------- публикация на GitHub Pages (репозиторий данных, отдельный от сайта и бота) ----------
 # GH_ZP_REPO=owner/repo, GH_ZP_TOKEN — fine-grained token только к этому репозиторию (Contents: RW).
-# Раз в сутки кладём zp.json в корень; сайт /zarplata/ читает https://<owner>.github.io/<repo>/zp.json.
+# После публикаций и не реже раза в сутки кладём zp.json в корень; сайт /zarplata/ читает https://<owner>.github.io/<repo>/zp.json.
 GH_REPO = os.environ.get("GH_ZP_REPO", "").strip()
 GH_TOKEN = os.environ.get("GH_ZP_TOKEN", "").strip()
 GH_EVERY = 24 * 3600
@@ -542,18 +542,23 @@ def gh_push(data):
     return True
 
 
+def mark_pushed(con):
+    con.execute("INSERT OR REPLACE INTO state(key,value) VALUES('zp_gh',?)", (str(time.time()),))
+    con.execute("DELETE FROM state WHERE key IN ('zp_pending','zp_retry')")
+    con.commit()
+
+
 def gh_tick(con):
     if MODE != "on" or not (GH_REPO and GH_TOKEN):
         return
-    r = con.execute("SELECT value FROM state WHERE key='zp_gh'").fetchone()
-    if r and time.time() - float(r[0]) < GH_EVERY:
+    state = dict(con.execute("SELECT key,value FROM state WHERE key IN ('zp_gh','zp_pending','zp_retry')"))
+    now = time.time()
+    if now < float(state.get("zp_retry", 0)):
+        return
+    if "zp_pending" not in state and now - float(state.get("zp_gh", 0)) < GH_EVERY:
         return
     # При ошибке повторяем через 15 минут.
-    con.execute("INSERT OR REPLACE INTO state(key, value) VALUES('zp_gh', ?)", (str(time.time()),))
+    con.execute("INSERT OR REPLACE INTO state(key,value) VALUES('zp_retry',?)", (str(now + 900),))
     con.commit()
-    try:
-        gh_push(export_data(con))
-    except Exception:
-        con.execute("UPDATE state SET value=? WHERE key='zp_gh'",(str(time.time()-GH_EVERY+900),))
-        con.commit()
-        raise
+    if gh_push(export_data(con)):
+        mark_pushed(con)

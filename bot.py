@@ -63,6 +63,10 @@ SOURCE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # Бот не спрашивает их заново: остаётся выбрать район, и сразу результат.
 PRESET_RE = re.compile(r"^(.*)-([a-z]+)-(none|lt1|1to3|gt3)$")
 SITE_ENTRY_RE = re.compile(r"^(site_(?:geo|salary)_[a-z0-9_]{1,39})(?:-(podbor|salary))?$")
+SITE_PLACES = {"site_geo_klin": "Клин", "site_geo_vysokovsk": "Высоковск",
+               "site_geo_vidnoe": "Видное", "site_geo_moskva": "msk",
+               **{"site_geo_moskva_" + district: "msk" for district in
+                  "cao nao sao svao szao tao vao yuao yuvao yuzao zao zelao".split()}}
 
 
 # ---------- Telegram API ----------
@@ -334,6 +338,8 @@ def save_post(con, post):
                 "ON CONFLICT(message_id) DO UPDATE SET text=excluded.text, tags=excluded.tags, "
                 "closed=excluded.closed",
                 (post["message_id"], post.get("date", int(time.time())), text, tags, closed))
+    # Both scheduled and incoming channel posts are analysed before the next gh_tick.
+    con.execute("INSERT OR REPLACE INTO state(key,value) VALUES('zp_pending','1')")
     con.commit()
 
 
@@ -834,6 +840,13 @@ def on_start(con, msg):
         if podbor_allowed(uid):
             event(con, uid, "pb_start")
             RM.record_flow(con, uid, "podbor")
+            place = SITE_PLACES.get(site_entry[1])
+            if place and chat == uid:
+                previous = pb_get(con, uid)
+                state = dict(step="p", place=place, site_place=True)
+                if previous:
+                    state["_previous"] = previous
+                pb_set(con, uid, state)
             pb_open(con, uid, chat)
         else:
             send(chat, "Свежие вакансии Москвы и МО доступны в канале.",
@@ -1395,8 +1408,8 @@ def on_admin(con, msg, text):
     if cmd == "/zp_push":   # отправить zp.json на GitHub сейчас (не ждать суток)
         try:
             ok = ZP.gh_push(ZP.export_data(con))
-            con.execute("INSERT OR REPLACE INTO state(key, value) VALUES('zp_gh', ?)", (str(time.time()),))
-            con.commit()
+            if ok:
+                ZP.mark_pushed(con)
             send(chat, "✅ zp.json отправлен на GitHub. Через 1–2 минуты будет на Pages." if ok else
                        "⚠️ Не заданы GH_ZP_REPO / GH_ZP_TOKEN в /etc/ddbot.env.")
         except Exception as e:
@@ -1560,7 +1573,11 @@ PB_SCHED = [("Сменный 2/2, 3/3", "shift"), ("Пятидневка 5/2", "
 PB_SCHED_NAMES = {k: n for n, k in PB_SCHED}
 
 
-def pb_q_prof(chat_id, mid, back=None):
+def pb_q_prof(chat_id, mid, back=None, place=None):
+    if place:
+        city = "Москва" if place == "msk" else place
+        return edit(chat_id, mid, f"📍 <b>{html.escape(city)}</b> · город уже выбран\n\n"
+                    "Кем хочешь работать? Подберу вакансии по опыту, ставке и графику.", pb_prof_kb(back))
     edit(chat_id, mid, "🔎 <b>Подборка вакансий</b>\n\nОтветь на 5 коротких вопросов — покажу вакансии "
          "из канала за неделю, которые тебе подходят.\n\n1/5 · Кем хочешь работать?", pb_prof_kb(back))
 
@@ -1672,6 +1689,8 @@ def pb_continue(con, uid, chat_id, mid):
                               next((step for step, key in PB_STEPS if key not in st), "g"))
     if step == "p":
         back = "nav:jobs" if st.get("_previous") else parent_screen(con, uid, mid, "search")
+        if st.get("site_place"):
+            return pb_q_prof(chat_id, mid, back, st["place"])
         return pb_q_prof(chat_id, mid, back)
     if step == "city":
         return pb_city_prompt(con, uid, chat_id, mid, st)
@@ -1757,6 +1776,11 @@ def pb_after(con, uid, chat_id, mid, st, step):
         pb_set(con, uid, st)
         pb_show(con, uid, chat_id, mid, st)
     else:
+        if step == "p" and st.pop("site_place", False):
+            st["step"] = "e"
+            pb_set(con, uid, st)
+            city = "Москва" if st["place"] == "msk" else st["place"]
+            return pb_q_exp(chat_id, mid, f"📍 {html.escape(city)} · «Назад» для смены города\n\n")
         st["step"] = "s" if step == "w" and st.get("origin") and st.get("exp") else PB_NEXT[step]
         pb_set(con, uid, st)
         pb_question(chat_id, mid, st, st["step"])

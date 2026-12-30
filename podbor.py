@@ -383,7 +383,12 @@ def parse_bonus_kind(text):
     t = text or ""
     kinds = []
     for m in PCT_RE.finditer(t):
-        win = t[max(0, m.start() - 35):m.end() + 25]
+        # Exclude only this benefit, never a neighbouring sales percentage.
+        if re.match(r"(?i)\s*(?:(?:оплат\w*|компенсаци\w*|стоимости|за|от|на)\s+){0,3}(?:патент|такси|проезд|питани|медкнижк)", t[m.end():]):
+            continue
+        if re.search(r"(?i)\b(?:патент\w*|такси|проезд\w*|медкнижк\w*)[ \t]*[:—–-]?[ \t]*\d+(?:[.,]\d+)?[ \t]*$", t[:m.start()]):
+            continue
+        win = t[max(t.rfind("\n", 0, m.start())+1, m.start()-35, 0):m.end()+25].split("\n", 1)[0]
         if NOT_PAY_RE.search(win) or re.search(r"\b100\s*%", t[max(0, m.start() - 5):m.end()]):
             continue
         kinds.append("pct")
@@ -645,18 +650,27 @@ def structured_offers(text, *, salary_groups=False):
             active = None
             continue
         m = re.match(r"^\s*(.{2,70}?)\s*[·:]\s*(.+)",line,re.I)
-        if m and (_head_key(m.group(1)) in known_titles or heading_roles(m.group(1))):
+        # Telegram strips bold formatting. Plain standalone headings still delimit roles.
+        if (len(heads) > 1 and i > heads[-1]["i"] and line.strip()
+                and line.strip()[0].isalpha() and _head_key(line) in known_titles):
+            active = _head_key(line)
+            detail_by_title.setdefault(active, [])
+            first_detail = min(first_detail, i)
+        elif m and (_head_key(m.group(1)) in known_titles or heading_roles(m.group(1))):
             active = _head_key(m.group(1))
             detail_by_title.setdefault(active,[]).append(line)
             first_detail=min(first_detail,i)
         elif active:
-            if line.lstrip().startswith(("📩","📝","💼","#")) or re.match(r"^[^\w]*(?:контакт|отклик|писать|звонить)",line,re.I):
+            if line.lstrip().startswith(("📩","📝","💼","#","✅")) or re.match(r"^[^\w]*(?:контакт|отклик|писать|звонить)",line,re.I):
                 active=None
             elif re.match(r"^\s*[^·]{2,70}\s+·\s*⏰",line):
                 # Unknown separate role details end the previous role block.
                 active=None
             else:
                 detail_by_title[active].append(line)
+    shared_tips = len(heads)>1 and any(
+        line.startswith("✅") and re.search(r"(?:^✅\s*|;\s*)чаевые(?:;|$)", line, re.I)
+        for line in lines[first_detail:])
     out=[]
     for group_i,group in enumerate(groups):
         start=group[-1]["i"]+1
@@ -705,7 +719,17 @@ def structured_offers(text, *, salary_groups=False):
             noexp,months=parse_experience(own_terms)
             if noexp is None:
                 noexp,months=parse_experience(terms)
-            bonus=parse_bonus_kind(h["pay"]+"\n"+terms)
+            # The editor puts shared benefits after the final role. Count tips for
+            # all roles only when the footer explicitly lists them as a shared perk.
+            if shared_tips:
+                terms += "\nЧаевые"
+            # A breakdown of a quoted total must never become a bonus on top.
+            bonus_lines = [line for line in terms.splitlines() if not re.match(
+                r"(?i)^\s*(?:💰|•)?\s*(?:в сумму входят|в доход включены|в ставку входят|включая)\b", line)]
+            if len(heads)>1 and not re.search(r"%|ча(?:й|евые)", h["pay"], re.I):
+                bonus_lines = [line for line in bonus_lines if not re.match(
+                    r"(?i)^\s*💰\s*\d+(?:[.,]\d+)?%\s+от\s+(?:то|оборота)\b.*\+.*KPI", line)]
+            bonus=parse_bonus_kind("\n".join([h["pay"], *bonus_lines]))
             amount,conflict=detailed_pay(h["amount"],terms)
             for prof in h["roles"]:
                 out.append({"prof":prof,"title":clean_title(h["title"]),**amount,
@@ -1378,7 +1402,7 @@ MONTHS = {"января":1,"февраля":2,"марта":3,"апреля":4,"�
 SHIFT_DATE = re.compile(r"(?<![\d:])(\d{1,2}(?:\s*(?:[,–-]|и|по)\s*\d{1,2})*)\s+("+"|".join(MONTHS)+r")(?:\s+(20\d{2}))?\b",re.I)
 
 
-ONE_OFF = re.compile(r"\b(?:разов\w*|одноразов\w*)\s+(?:смен|выход|работ)|\bподмен[ауы]\b", re.I)
+ONE_OFF = re.compile(r"\bподработка\s*·\s*\d{1,2}[.–]|\b(?:разов\w*|одноразов\w*)\s+(?:смен|выход|работ)|\bподмен[ауы]\b", re.I)
 NUM_DATE = re.compile(r"(?<![\d.:])(\d{1,2}(?:\s*(?:[,–-]|и|по)\s*\d{1,2})*)\.(0?[1-9]|1[012])(?:\.(20\d\d|\d\d))?(?!\d)")
 MSK = datetime.timezone(datetime.timedelta(hours=3))
 
@@ -1408,6 +1432,14 @@ def shift_dates(text, stamp):
             continue
         line = re.sub(r"[—‑−]", "–", line)
         line = without_hours(line)
+        period = re.search(r"Подработка · (\d\d\.\d\d\.20\d\d)–(\d\d\.\d\d\.20\d\d)", line)
+        if period:
+            try:
+                a, b = (datetime.datetime.strptime(x, "%d.%m.%Y").date() for x in period.groups())
+                if 0 < (b-a).days <= 90:
+                    dates.update(a + datetime.timedelta(days=i) for i in range((b-a).days+1))
+            except ValueError:
+                pass
         for pattern in (SHIFT_DATE, NUM_DATE):
             for m in pattern.finditer(line):
                 month = MONTHS[m[2].lower()] if pattern is SHIFT_DATE else int(m[2])
@@ -1433,7 +1465,7 @@ def shift_dates(text, stamp):
                         previous = None
     for start, end, headline in ranges:
         # A condensed headline may span non-consecutive dates listed in the schedule.
-        if headline and start in schedule and end in schedule:
+        if headline and start in schedule and end in schedule and "Подработка · " not in text:
             continue
         dates.update(start + datetime.timedelta(days=i) for i in range(1, (end-start).days))
     return dates

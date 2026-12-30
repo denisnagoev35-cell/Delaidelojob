@@ -15,6 +15,8 @@ def shift_label(text, stamp, now):
     today = dt.datetime.fromtimestamp(now, MSK).date()
     dates = PB.shift_dates(text, stamp)
     future = sorted(d for d in dates if d >= today)
+    if future and "Подработка · " in text and len(future)>1:
+        return f"подработка {future[0]:%d.%m}–{future[-1]:%d.%m}"
     return "разовая смена " + ", ".join(d.strftime("%d.%m") for d in future) if future else None
 
 

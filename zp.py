@@ -421,6 +421,25 @@ EXPORT_PATH = os.environ.get("ZP_EXPORT", "/opt/ddbot/data/pub/zp.json")
 EXPORT_EVERY = 6 * 3600
 
 
+# Stable public labels only. Never export raw headings, contacts or descriptions.
+_PUBLIC_LABELS = (
+    ({"hostess"}, r"администратор\s*[-–/]\s*кассир", "admin_cashier"),
+    ({"hostess"}, r"администратор", "admin"),
+    ({"bar", "waiter"}, r"бармен\s*[-–/]\s*официант|официант\s*[-–/]\s*бармен", "bar_waiter"),
+    ({"staff"}, r"горничная", "room_attendant"),
+    ({"cook"}, r"повар (?:на )?горяч(?:его цеха|ий цех)", "hot_cook"),
+    ({"waiter"}, r"раннер", "runner"),
+    ({"barista"}, r"старший бариста", "senior_barista"),
+)
+
+
+def public_label(prof, title):
+    for roles, pattern, label in _PUBLIC_LABELS:
+        if prof in roles and re.fullmatch(pattern, (title or "").strip(), re.I):
+            return label
+    return None
+
+
 def public_jobs(con, now):
     """Only public post IDs, known cities, roles and formatted pay. No free text."""
     allowed = set(B.PB.CITIES) | {B.PB.MOSCOW}
@@ -436,8 +455,12 @@ def public_jobs(con, now):
         for r in PR.fixed_rates([post], None):
             cities = sorted(allowed.intersection(B.PB.row_cities(r)))
             if cities and r["prof"] in EXTRA:
-                jobs.append(dict(id=mid, date=post["date"], prof=r["prof"],
-                                 cities=cities, pay=B.PB.salary_str(r)))
+                job = dict(id=mid, date=post["date"], prof=r["prof"],
+                           cities=cities, pay=B.PB.salary_str(r))
+                label = public_label(r["prof"], r.get("title"))
+                if label:
+                    job["label"] = label
+                jobs.append(job)
     return sorted(jobs, key=lambda j: (j["date"], j["id"]), reverse=True)
 
 

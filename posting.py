@@ -18,6 +18,7 @@ import time
 from urllib.parse import urlencode, urlsplit
 
 import invite as IV
+import vacancy_guard
 import podbor as PB
 import texts as T
 
@@ -247,6 +248,12 @@ GPT_SYSTEM = (
     'пометка — если в тексте это есть" или null}\n'
     "Никогда не пиши «не указано», «нет данных» и т. п. — чего нет в тексте, того просто нет. "
 
+    "Не добавляй типовые обязанности, график, сроки выплат или средний доход от себя. "
+    "Не пиши «нет требований», если их не перечислили. Не повторяй график и оплату в обязанностях. "
+    "У каждого процента сохраняй базу начисления и ограничения конкретной должности. "
+    "Не путай оплату за смену с выплатой после смены, доплату с уже включённой суммой. "
+    "Сохраняй номер в названии заведения, названия площадок, даты начала и конца подработки. "
+    "Метро, до которого есть развоз, не добавляй в адрес работы. "
     "Требования к полу, внешности, национальности и гражданству не пиши вообще. "
     "Пиши числа с пробелом в тысячах (2 000), «₽» вместо «рублей». Без эмодзи, без markdown, без контактов, "
     "ссылок, хэштегов и названий других каналов."
@@ -442,7 +449,10 @@ def add_metro(g, src):
     src = re.sub(r"(\bметро)[ \t]*\n[ \t]*([А-ЯЁ][а-яё-]+)",
                  lambda m: m[1]+" "+m[2] if re.search(r"\b"+re.escape(m[2])+r"\b",place,re.I) else m[0],
                  src or "")
-    m = METRO_SRC_RE.search(src)
+    # A drop-off point is not a workplace. Keep a station mentioned separately.
+    m = next((m for m in METRO_SRC_RE.finditer(src)
+              if not re.search(r"(?i)(?:развоз\w*|такси|трансфер\w*|довоз\w*)[^.;\n]{0,55}\b(?:до|от|к|на)\s*$",
+                               src[max(0, m.start()-80):m.start()])), None)
     if m:
         st = m.group(1).strip(" -")
         suffix = re.match(r"[ \t]+(бульвар|ряд|площадь|проспект|улица|парк|шоссе)\b", src[m.end():], re.I)
@@ -681,6 +691,8 @@ def split_pay(pay, extra=0):
     # куски: по «,» «;» вне скобок, по « + » и по скобкам «(…)»
     parts, last, sep = [], 0, ""
     for m in re.finditer(r"\s*[;,]\s*|\s+(?=\+\s)|\s+(?=\()", pay):
+        if m.start() and re.match(r"\d,\d", pay[m.start()-1:m.start()+2]):
+            continue
         if pay[:m.start()].count("(") > pay[:m.start()].count(")"):
             continue                    # внутри скобок не делим: «(фикс + % от кальянов)» — одно целое
         parts.append((", " if sep.strip() else " ", pay[last:m.start()].strip()))
@@ -954,10 +966,13 @@ def render(g, tags, conts, cut=0, expand=False, full_place=False):
     # Show complete short schedules once. Never mix the hours of different roles.
     above = bool(sch1 and len(sch1) <= 64)
     visible = sch1
-    if above and hl and hl[0].startswith(("Подмена · ", "Разовая смена · ")):
+    if above and hl and hl[0].startswith(("Подмена · ", "Разовая смена · ", "Подработка · ")):
         date = hl[0].split(" · ", 1)[1]
-        visible = re.sub(rf"^{re.escape(date)}(?:\s*[·,:]\s*|$)", "", sch1, flags=re.I)
-    priority = hl and re.match(r"Подмена\b|Разовая смена\b|Можно без опыта\b|Научим с нуля\b", hl[0])
+        span = re.fullmatch(r"(\d{1,2})–(\d{1,2}\.\d{2})", date)
+        if span:
+            visible = re.sub(rf"^{span[1]}\.{span[2][-2:]}\s*[-–]\s*{re.escape(span[2])}\s*·\s*", "", visible)
+        visible = re.sub(rf"^{re.escape(date)}(?:\s*[·,:]\s*|$)", "", visible, flags=re.I)
+    priority = hl and re.match(r"Подработка · |Подмена\b|Разовая смена\b|Можно без опыта\b|Научим с нуля\b", hl[0])
     moved = []
     if above and priority and len(hl) > 1 and not HAS_NOEXP_RE.search(hl[1]):
         moved = hl[1:]
@@ -1116,7 +1131,7 @@ def highlights(g, pos):
     pays = " ".join(_s(p.get("pay"), 400) + " " + _s(p.get("schedule"), 400) for p in pos)
     out = []
     for x in _list(g.get("highlight"), 8, 120):
-        dated = x.startswith(("Подмена · ", "Разовая смена · ")) or x in ("Подмена", "Разовая смена")
+        dated = x.startswith(("Подмена · ", "Разовая смена · ", "Подработка · ")) or x in ("Подмена", "Разовая смена")
         if not dated and (_dup(x, pays) or any(_dup(x, y) for y in out)):
             continue
         if len(" · ".join(out + [x])) > 50:
@@ -2025,6 +2040,7 @@ def checks(d, con=None):
     if d.get("by") == "gpt":
         import vacancy_review
         omissions = vacancy_review.omissions(d.get("src") or "", d.get("text") or "")
+        omissions.extend(vacancy_guard.warnings(d.get("src") or "", d.get("text") or ""))
         if omissions:
             out.append("⚠️ Проверь совпадение с исходником — " + html.escape(", ".join(omissions)))
         cut = cut_words(html.unescape(re.sub(r"<[^>]+>", " ", d.get("text", ""))), d.get("src", ""))
@@ -2561,15 +2577,22 @@ def keep_date(g, src):
         return g
     if re.search(r"(?i)\b(?:без подмен\w*|подмен\w* не (?:нужн\w*|требу\w*)|не подмена|не разовая смена)\b", src):
         return g
-    date = shift_dates(src)
+    period = vacancy_guard.work_period(src)
+    date = period or shift_dates(src)
     if not date and not re.search(
             r"(?im)^[^\w\n]*(?:(?:нужна|требуется|на) +)?(?:подмена|подмену|разовая смена|разовый выход)"
             r"(?:[ .!]*$| +(?:с +)?\d{1,2}:\d{2})", src):
         return g
     label = "Подмена" if re.search(r"\bподмен[ауы]\b", src, re.I) else "Разовая смена"
+    if re.search(r"(?i)#ищу_подмену\b", src) and re.search(r"[–,]", date or ""):
+        label = "Подмена"
+    if period:
+        label = "Подработка"
     if date:
         label += " · " + date
     hl = [x for x in (g.get("highlight") or []) if isinstance(x, str) and (not date or date not in x)]
+    if period:
+        hl = [x for x in hl if not re.match(r"(?i)разовая смена|подработка", x)]
     g["highlight"] = [label] + hl
     return g
 
@@ -2881,10 +2904,11 @@ def assemble(d, g):
         for key in ("_places","_place_choice","_usual","_minimum"):
             g.pop(key, None)
         g = lift_fields(g)
+        vacancy_guard.prepare(g, d["src"])
         g["_src"] = base
         g = keep_nocall(keep_date(fix_highlight(ensure_noexp(g, base), base), d["src"]), base)   # дата — по исходнику с хэштегами (#подработка)
         d["gender_cut"] = drop_gender(g)
-        d["citizen_cut"] = drop_citizen(g)
+        d["citizen_cut"] = list(dict.fromkeys(drop_citizen(g) or []))
         if (len(g["positions"]) == 1 and isinstance(g["positions"][0], dict)
                 and re.search(r"(?im)^\s*#бармен_официант\s*$", d["src"])
                 and re.fullmatch(r"бармен|официант", _s(g["positions"][0].get("title")), re.I)
@@ -2897,6 +2921,7 @@ def assemble(d, g):
         vacancy_terms.apply(g, lines)
         vacancy_review.recover(g, lines)
         vacancy_review.restore_places(g, base)
+        vacancy_guard.refine(g, base, lines)
         g = add_metro(g, base)
         d["no_place"] = not _clean_place(_s(g.get("place")))
     d.pop("local_summary", None)

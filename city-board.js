@@ -4,6 +4,9 @@
   const shifts={486:{place:'Клинский район',when:'31 декабря, <time style="white-space:nowrap">11:00–02:00</time>',start:Date.parse('2026-12-31T11:00:00+03:00')/1000}};
   const limit=5, lifetime=14*86400;
   const names={cook:"Повар",bar:"Бармен",barista:"Бариста",waiter:"Официант",kalyan:"Кальянный мастер",staff:"Хозперсонал",hostess:"Хостес"};
+  const labels = {admin_cashier:"Администратор-кассир",admin:"Администратор",bar_waiter:"Бармен-официант",
+                  room_attendant:"Горничная",hot_cook:"Повар горячего цеха",runner:"Раннер",senior_barista:"Старший бариста"};
+  const labelFor = job => typeof job.label==="string" && Object.hasOwn(labels,job.label) ? labels[job.label] : names[job.prof];
   const date=t=>new Date(t*1000).toLocaleDateString("ru-RU",{timeZone:"Europe/Moscow",day:"numeric",month:"long"});
   const esc=s=>s.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
   function render(config,data,now){
@@ -12,7 +15,7 @@
     const valid=Number.isInteger(data?.updated)&&data.updated<=now+3600&&now-data.updated<=36*3600&&Array.isArray(data.jobs);
     const seen=new Set();
     function select(places){
-      const rows=[];
+      const posts=new Map();
       if(valid) for(const j of data.jobs){
         if(!Number.isSafeInteger(j?.id)||j.id<=0||seen.has(j.id)||typeof j.prof!=="string"||!Object.hasOwn(names,j.prof)||
            !Number.isInteger(j.date)||j.date>data.updated||now-j.date>=lifetime||
@@ -20,22 +23,36 @@
         const city=places.find(p=>j.cities.includes(p));
         const shift=shifts[j.id];
         if(shift && now>=shift.start)continue;
-        if(city){rows.push({...j,city:shift?.place||city,when:shift?.when});seen.add(j.id)}
+        if(!city)continue;
+        if(!posts.has(j.id))posts.set(j.id,{...j,city:shift?.place||city,when:shift?.when,offers:[]});
+        const post=posts.get(j.id);
+        if(post.city!==(shift?.place||city)||post.date!==j.date)continue;
+        const name=labelFor(j);
+        if(!post.offers.some(o=>o.name===name&&o.pay===j.pay))post.offers.push({name,pay:j.pay});
       }
-      return rows.sort((a,b)=>b.date-a.date||b.id-a.id);
+      for(const id of posts.keys())seen.add(id);
+      return [...posts.values()].sort((a,b)=>b.date-a.date||b.id-a.id);
     }
     const local=select([town]), other=select(near.split("|").filter(Boolean));
-    const group=(title,items,max)=>!items.length?"":'<h2>'+title+'</h2><div class="joblist">'+items.slice(0,max).map(j=>
-      '<a data-expires="'+Math.min(j.date+lifetime,shifts[j.id]?.start??Infinity)+'" href="https://t.me/delaidelojob/'+j.id+'"><span><strong>'+names[j.prof]+'</strong><small>'+esc(j.city)+' · '+(j.when||('опубликовано '+date(j.date)))+'</small></span><b>'+esc(j.pay)+'</b><i aria-hidden="true">↗</i></a>').join("")+'</div>';
+    function card(j){
+      const expires=Math.min(j.date+lifetime,shifts[j.id]?.start??Infinity);
+      const place=esc(j.city)+' · '+(j.when||('опубликовано '+date(j.date)));
+      const rows=j.offers.map(o=>'<span class="offer-row"><strong>'+o.name+'</strong><b>'+esc(o.pay)+'</b></span>').join("");
+      return '<a data-expires="'+expires+'" href="https://t.me/delaidelojob/'+j.id+'"><span>'+rows+
+        '<small>'+place+'</small></span><i aria-hidden="true">↗</i></a>';
+    }
+    const group=(title,items,max)=>!items.length?"":'<h2>'+title+'</h2><div class="joblist">'+items.slice(0,max).map(card).join("")+'</div>';
     let html="";
     if(local.length>=5&&!area){
       const counts={};
-      for(const j of local) counts[j.prof]=(counts[j.prof]||0)+1;
+      for(const j of local){
+        for(const name of new Set(j.offers.map(o=>o.name)))counts[name]=(counts[name]||0)+1;
+      }
       const top=Object.keys(counts).sort((a,b)=>counts[b]-counts[a]).slice(0,3);
       const plural=new Intl.PluralRules("ru").select(local.length);
       const noun={one:"публикация",few:"публикации",many:"публикаций"}[plural];
       html+='<p class="city-stats">'+esc(town)+' · на '+date(data.updated)+' в подборке <b>'+local.length+' '+noun+'</b> за последние 14 дней.</p>'+
-        '<ul class="roles-count" aria-label="Частые профессии">'+top.map(k=>'<li>'+names[k]+' <b>'+counts[k]+'</b></li>').join("")+'</ul>';
+        '<ul class="roles-count" aria-label="Частые профессии">'+top.map(k=>'<li>'+k+' <b>'+counts[k]+'</b></li>').join("")+'</ul>';
     }
     const shiftOnly=local.length && local.every(j=>j.when);
     html+=group(shiftOnly?"Разовая смена":area?"Вакансии по всей Москве":"Вакансии · <em>"+esc(town)+"</em>",local,limit);

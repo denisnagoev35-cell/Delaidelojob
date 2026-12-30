@@ -13,6 +13,9 @@
   const role = panel?.dataset.role;
   const titles = {barista:"Бариста", cook:"Повар", waiter:"Официант", bar:"Бармен",
                   hostess:"Хостес", staff:"Хозперсонал", kalyan:"Кальянщик"};
+  const labels = {admin_cashier:"Администратор-кассир",admin:"Администратор",bar_waiter:"Бармен-официант",
+                  room_attendant:"Горничная",hot_cook:"Повар горячего цеха",runner:"Раннер",senior_barista:"Старший бариста"};
+  const labelFor = job => typeof job.label==="string" && Object.hasOwn(labels,job.label) ? labels[job.label] : titles[job.prof];
   function add(parent, tag, text) {
     const node = document.createElement(tag);
     if (text) node.textContent = text;
@@ -23,13 +26,13 @@
   function showJobs(data) {
     if (!panel || !Array.isArray(data.jobs)) return;
     const place = panel.dataset.place;
-    const ids = new Set();
+    const ids = new Map();
     for (const job of data.jobs) {
-      if (!Number.isSafeInteger(job?.id) || job.id <= 0 || ids.has(job.id) ||
+      if (!Number.isSafeInteger(job?.id) || job.id <= 0 || typeof job.prof !== "string" ||
           !Object.hasOwn(titles, job.prof) || (role && role !== job.prof) ||
           !Array.isArray(job.cities) || typeof job.pay !== "string" ||
           !Number.isInteger(job.date) || job.date > data.updated ||
-          Date.now()/1000 - job.date > 14 * day) continue;
+          Date.now()/1000 - job.date >= 14 * day) continue;
       const cities = job.cities.filter(city => typeof city === "string" &&
         (role || (place === "МО" ? city !== "Москва" : place === city)));
       if (!cities.length) continue;
@@ -38,12 +41,17 @@
         add(panel, "p", "Обновлено " + formatDate.format(data.updated * 1000) +
             " Открой объявление, чтобы проверить условия и связаться с работодателем.");
       }
-      const line = add(panel, "p");
-      const link = add(line, "a", titles[job.prof] + " · " + cities.join(", ") + " · " + job.pay);
-      link.href = "https://t.me/delaidelojob/" + job.id;
-      add(line, "small", " · " + formatDate.format(job.date * 1000));
-      ids.add(job.id);
-      if (ids.size === 5) break;
+      if (!ids.has(job.id)) {
+        if (ids.size >= 5) continue;
+        const line = add(panel, "p");
+        const link = add(line, "a");
+        link.href = "https://t.me/delaidelojob/" + job.id;
+        add(line, "small", " · " + formatDate.format(job.date * 1000));
+        ids.set(job.id, {link, rows: new Set()});
+      }
+      const {link, rows} = ids.get(job.id);
+      rows.add(labelFor(job) + " · " + cities.join(", ") + " · " + job.pay);
+      link.textContent = [...rows].join(" / ");
     }
     panel.hidden = !ids.size;
   }

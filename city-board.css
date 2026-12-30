@@ -1,0 +1,33 @@
+.city-board{margin:32px 0 44px}
+.city-board h2{margin:28px 0 16px}
+.joblist{border-top:1px solid var(--rule)}
+.joblist a{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 24px;gap:16px;align-items:center;padding:18px 4px;border-bottom:1px solid var(--rule)}
+.joblist a:hover{background:#191919}
+.joblist strong,.joblist small{display:block}
+.joblist span,.joblist b{min-width:0}
+.joblist strong,.city-board h2{white-space:normal;word-break:normal;overflow-wrap:break-word;text-wrap:balance}
+.joblist small,.job-note,.city-alert p{color:#c9c9c9;font-size:14px}
+.joblist b,.joblist i,.roles-count b{color:var(--y)}
+.joblist i{font:24px Arial}
+.joblist b{text-align:right}
+.city-alert{display:flex;align-items:center;justify-content:space-between;gap:22px;background:#202020;border-radius:20px;padding:clamp(18px,3vw,32px);margin-top:26px}
+.city-alert strong{font-size:clamp(20px,2vw,27px);line-height:1.22;display:block}
+.city-alert p{margin:8px 0 0;max-width:64ch}
+.city-alert .btn{flex:none}
+.roles-count{list-style:none;padding:0;display:flex;gap:8px;flex-wrap:wrap}
+.roles-count li{padding:6px 14px;background:#242424;border-radius:24px;font-size:15px}
+.city-stats b,.roles-count b{color:var(--y)}
+@media(max-width:700px){
+ .city-alert{display:grid;gap:16px}
+ .joblist a{grid-template-columns:minmax(0,1fr) 24px;gap:5px}
+ .joblist b{text-align:left;grid-row:2}
+ .joblist i{grid-row:1/3;grid-column:2}
+ .geo .intro .btn{width:100%}
+}
+
+@media(max-width:760px){
+ .geo .layout{padding-bottom:0}
+ .geo .layout .art{max-width:none}
+ .geo .layout .art img{aspect-ratio:1.92;object-fit:cover;object-position:center 6%}
+ .geo .intro .btn{margin-right:0}
+}

@@ -1,6 +1,7 @@
 (() => {
   const cells = [...document.querySelectorAll("[data-salary]")];
-  if (!cells.length) return;
+  const city = document.querySelector("[data-city-board]");
+  if (!cells.length && !city) return;
 
   const updatedLabel = document.querySelector("[data-salary-updated]");
   const day = 86400;
@@ -59,7 +60,10 @@
       " дней — " + amount(previous) + ". Для диапазона берём середину.");
   }
 
-  fetch("https://denisnagoev35-cell.github.io/delaidelojob-data/zp.json")
+  const source = "https://denisnagoev35-cell.github.io/delaidelojob-data/zp.json";
+  function refresh(){
+    const url = city ? source + "?minute=" + Math.floor(Date.now()/60000) : source;
+    return fetch(url)
     .then(response => {
       if (!response.ok) throw new Error("Salary data unavailable");
       return response.json();
@@ -69,6 +73,7 @@
       if (!Number.isFinite(age) || age < -3600 || age > 7 * day ||
           !Number.isInteger(data.days) || data.days <= 0 || !data.profs) return;
 
+      if (city) document.dispatchEvent(new CustomEvent("job:feed", {detail:data}));
       if (!data.rates_updated) {
         if (age <= 36 * 3600) showJobs(data);
         return;
@@ -90,4 +95,11 @@
       if (updatedLabel) showTrend(data);
     })
     .catch(() => { /* Keep the fallback text if the data source is unavailable. */ });
+  }
+  refresh();
+  if(city){
+    const refreshVisible = () => { if(!document.hidden) refresh(); };
+    setInterval(refreshVisible, 60000);
+    document.addEventListener("visibilitychange", refreshVisible);
+  }
 })();

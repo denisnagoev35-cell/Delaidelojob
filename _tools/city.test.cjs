@@ -73,3 +73,51 @@ test('titles use only recognized profession codes regardless of post formatting'
  }
  for(const prof of [null,'__proto__','cook\n',['bar'],'<img>'])check.doesNotMatch(page([{...job,prof}]),/joblist/);
 });
+
+test('two real positions in one post keep their own pay and share one link',()=>{
+ const base={...job,prof:'bar',label:'bar_waiter',pay:'3 500 ₽/смена + % и чаевые'};
+ const jobs=[base,{...base,prof:'waiter'},{...job,prof:'kalyan',pay:'2 000 ₽/смена + %'}];
+ const html=page(jobs);
+ check.equal(html.match(/delaidelojob\/22"/g).length,1);
+ check.equal(html.match(/Бармен-официант/g).length,1);
+ check.match(html,/Бармен-официант<\/strong><b>3 500 ₽/);
+ check.match(html,/Кальянный мастер<\/strong><b>2 000 ₽/);
+ check.doesNotMatch(html,/Официант<\/strong>/);
+ check.doesNotMatch(page([...jobs,{...base,cities:['Высоковск'],pay:'9 999 ₽'}]),/9 999/);
+});
+test('canonical names override categories without accepting free text',()=>{
+ check.match(page([{...job,prof:'hostess',label:'admin_cashier'}]),/Администратор-кассир/);
+ check.match(page([{...job,prof:'staff',label:'room_attendant'}]),/Горничная/);
+ for(const label of ['__proto__','<img>',null,['admin']]){
+  const html=page([{...job,label}]);
+  check.match(html,/<strong>Повар<\/strong>/);
+  check.doesNotMatch(html,/<img>|Администратор/);
+ }
+});
+test('multi-role publications do not consume multiple places or inflate publication counts',()=>{
+ const jobs=Array.from({length:6},(_,i)=>({...job,id:i+1}));
+ const html=page([...jobs,{...jobs[5],prof:'bar',pay:'4 800 ₽/смена'}]);
+ check.match(html,/6 публикаций/);
+ check.equal(html.match(/t.me\/delaidelojob\//g).length,5);
+ check.match(html,/4 800 ₽/);
+ check.doesNotMatch(html,/delaidelojob\/1"/);
+});
+
+test('legacy city feed shows both salaries in one link and filters aliases on role pages',async()=>{
+ const fs=require('node:fs'),vm=require('node:vm');
+ const js=fs.readFileSync(require.resolve('../salary-data.js'),'utf8');
+ const updated=Math.floor(Date.now()/1000);
+ const base={...job,date:updated-50,label:'bar_waiter',prof:'bar'};
+ const jobs=[base,{...base,prof:'waiter'},{...base,prof:'kalyan',label:undefined,pay:'2 000 ₽/смена'}];
+ for(const role of ['', 'waiter']){
+  const links=[];
+  const panel={dataset:{place:'Клин',role},append(){}};
+  const document={querySelector:s=>s==='[data-jobs]'?panel:null,querySelectorAll:()=>[{}],
+    createElement(tag){const el={append(){}};if(tag==='a')links.push(el);return el}};
+  vm.runInNewContext(js,{document,fetch:async()=>({ok:true,json:async()=>({updated,days:30,profs:{},jobs})})});
+  await new Promise(setImmediate);
+  check.equal(links.length,1);
+  check.equal(links[0].textContent.match(/Бармен-официант/g).length,1);
+  check.equal(links[0].textContent.includes('2 000 ₽'),!role);
+ }
+});

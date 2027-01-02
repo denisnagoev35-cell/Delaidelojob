@@ -305,10 +305,11 @@ def screen(con, ln):
 
 
 def screen_kb(ln, post_id=None, back=None, remind=False):
+    terms = "iv:terms:walletlink" if back == "iv:wallet" else "iv:terms:link"
     return B.kb([[("📤 Выбрать друга", share_url(ln["link"]))],
                  [("🔗 Отправить только ссылку", share_url(ln["link"], None))],
                  *([] if back == "iv:wallet" else [[("💰 Мой заработок", "iv:wallet")]]),
-                 [("ℹ️ Условия и выплаты", "iv:terms:link")],
+                 [("ℹ️ Условия и выплаты", terms)],
                  *([[("Не напоминать о приглашении", "iv:quiet")]] if remind else []),
                  B.nav_row(back)])
 
@@ -390,7 +391,7 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
         markup = B.kb([B.nav_row("iv:wallet")])
     elif view == "wallet":
         t = wallet(con, ln)
-        markup = B.kb([[("📤 Пригласить друзей", "iv:link")],
+        markup = B.kb([[("📤 Пригласить друзей", "iv:link:walletlink")],
                        [("📋 История выплат", "iv:history")],
                        [("ℹ️ Условия и выплаты", "iv:terms:wallet")],
                        B.nav_row(back)])
@@ -400,7 +401,7 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
     else:
         pending = con.execute("SELECT 1 FROM inv_followup WHERE user_id=? AND status='pending' AND due>=?", (uid, _now()-86400)).fetchone()
         t = screen(con, ln)
-        markup = screen_kb(ln, back="iv:wallet" if view == "link" or source == "link" else back,
+        markup = screen_kb(ln, back="iv:wallet" if source == "walletlink" else back,
                            remind=bool(pending))
     if mid:
         B.edit(chat_id, mid, t, markup or B.kb([[("🏠 В меню", "iv:home")]]))
@@ -433,7 +434,7 @@ def callback(con, uid, chat_id, mid, data):
     if src.startswith("post") and src[4:].isdigit():
         if not published_post(con, int(src[4:])) and not post_preview_allowed(uid, chat_id):
             return
-    elif src not in ("ann", "menu", "salary", "jobs", "link", "wallet"):
+    elif src not in ("ann", "menu", "salary", "jobs", "link", "wallet", "walletlink"):
         return
     ln = get_link(con, uid)
     if action == "quiet":

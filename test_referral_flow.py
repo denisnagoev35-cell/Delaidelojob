@@ -239,6 +239,43 @@ class Flow(unittest.TestCase):
         self.press("iv:history")
         self.assertIn("Заявок пока нет",str(self.edit.call_args))
 
+    def link_buttons(self):
+        rows = self.edit.call_args.args[3]["inline_keyboard"]
+        return {b["text"]: b.get("callback_data") for row in rows for b in row}
+
+    def test_link_from_announcement_or_post_has_direct_home(self):
+        self.link()
+        for action in (None, "iv:link", "iv:back:link", "iv:get:menu"):
+            if action:
+                self.press(action)
+            buttons = self.link_buttons()
+            self.assertNotIn("⬅️ Назад", buttons)
+            self.assertEqual(buttons["🏠 В меню"], "home:start")
+            self.assertEqual(buttons["💰 Мой заработок"], "iv:wallet")
+        iv.open_screen(self.db, 1, 1, 89, post_id=123)
+        self.assertNotIn("⬅️ Назад", self.link_buttons())
+
+    def test_link_retains_origin_through_terms(self):
+        for src, target in (("jobs","nav:jobs"), ("salary","salary:start")):
+            bot.parent_screen(self.db, 1, 88, "invite", target)
+            self.press("iv:get:"+src)
+            self.assertEqual(self.link_buttons()["⬅️ Назад"], target)
+            self.press(self.link_buttons()["ℹ️ Условия и выплаты"])
+            self.press(self.link_buttons()["⬅️ Назад"])
+            self.assertEqual(self.link_buttons()["⬅️ Назад"], target)
+
+    def test_wallet_link_terms_round_trip(self):
+        self.link()
+        bot.parent_screen(self.db, 1, 88, "invite", "nav:jobs")
+        self.press("iv:wallet")
+        self.press(self.link_buttons()["📤 Пригласить друзей"])
+        self.assertEqual(self.link_buttons()["⬅️ Назад"], "iv:wallet")
+        self.press(self.link_buttons()["ℹ️ Условия и выплаты"])
+        self.press(self.link_buttons()["⬅️ Назад"])
+        self.assertEqual(self.link_buttons()["⬅️ Назад"], "iv:wallet")
+        self.press(self.link_buttons()["⬅️ Назад"])
+        self.assertEqual(self.link_buttons()["⬅️ Назад"], "nav:jobs")
+
     def test_terms_back_and_support(self):
         self.press("iv:terms:salary")
         self.assertIn("https://t.me/de1aide1o",str(self.edit.call_args))

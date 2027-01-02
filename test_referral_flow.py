@@ -114,6 +114,86 @@ class Flow(unittest.TestCase):
         self.press("iv:get:ann")
         return iv.get_link(self.db,1)
 
+    def followup(self, elapsed=48*3600):
+        with patch.object(iv, "_now", return_value=self.t+elapsed):
+            iv.followup_tick(self.db)
+
+    def test_first_invite_and_daytime_reminder_once(self):
+        ln = self.link()
+        self.assertIn("за каждого друга", self.edit.call_args.args[2])
+        self.assertIn("Начнём с одного", self.edit.call_args.args[2])
+        self.assertIn("iv:quiet", str(self.edit.call_args))
+        self.followup(48*3600-1)
+        self.clock.return_value.tm_hour = 20
+        self.followup()
+        self.send.assert_not_called()
+        self.clock.return_value.tm_hour = 12
+        self.followup(64*3600)
+        self.press("iv:get:menu")
+        self.followup(65*3600)
+        self.send.assert_called_once()
+        self.assertIn("за каждого друга", self.send.call_args.args[1])
+        self.assertIn(iv.share_url(ln["link"]), str(self.send.call_args.args[2]))
+        self.assertNotIn("iv:quiet", str(self.edit.call_args))
+
+    def test_followup_opt_out_keeps_link(self):
+        ln = self.link()
+        self.press("iv:quiet")
+        self.press("iv:get:menu")
+        self.followup()
+        self.send.assert_not_called()
+        self.assertEqual(iv.get_link(self.db, 1)["id"], ln["id"])
+
+    def test_followup_join_cancels_even_after_friend_leaves(self):
+        ln = self.link()
+        iv.register_join(self.db, ln, 51, True)
+        self.assertIn("Кому ещё", iv.screen(self.db, ln))
+        self.db.execute("UPDATE inv_joins SET status='left'")
+        self.send.reset_mock()
+        self.followup()
+        self.send.assert_not_called()
+
+    def test_followup_no_retry_after_uncertain_delivery(self):
+        self.link()
+        self.send.side_effect = bot.TgUncertain("timeout")
+        self.followup()
+        self.followup()
+        self.send.assert_called_once()
+
+    def test_followup_no_backfill_for_previous_participants(self):
+        iv.create_link(self.db, 1, "old")
+        self.press("iv:get:menu")
+        self.followup()
+        self.send.assert_not_called()
+
+    def test_followup_suppression(self):
+        self.link()
+        self.followup(73*3600)
+        with patch.object(iv, "MODE", "test"):
+            self.followup()
+        with patch.object(iv, "month_closed", return_value=True):
+            self.followup()
+        for state in (False, None):
+            self.member.return_value = state
+            self.followup()
+        self.member.return_value = True
+        bot.set_pending_blocked(self.db, 1, True)
+        self.followup()
+        bot.set_pending_blocked(self.db, 1, False)
+        self.db.execute("INSERT INTO remind(user_id,status) VALUES(1,'optout')")
+        self.followup()
+        self.send.assert_not_called()
+
+    def test_followup_join_during_membership_check(self):
+        ln = self.link()
+        def joined(*args):
+            iv.register_join(self.db, ln, 56, True)
+            return True
+        self.member.side_effect = joined
+        self.followup()
+        self.send.assert_called_once()
+        self.assertIn("Первый друг", self.send.call_args.args[1])
+
     def test_subscription_clock_and_no_backfill(self):
         self.add(2,-10000)
         self.add(3,baseline=True)

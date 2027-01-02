@@ -102,7 +102,7 @@ class InvitePilotTest(unittest.TestCase):
             self.assertIn("Задать вопрос", str(edit.call_args))
             tg.return_value = {"invite_link":"https://t.me/+pilot"}
             invite.callback(self.db, 1, 1, 11, "iv:get:post123")
-            self.assertIn("Отправить друзьям", str(edit.call_args))
+            self.assertIn("Выбрать друга", str(edit.call_args))
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_ann").fetchone()[0], 0)
 
     def test_auto_announcement_excludes_people_who_opened_a_post_offer(self):

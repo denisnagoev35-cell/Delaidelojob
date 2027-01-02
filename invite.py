@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS inv_joins(user_id INTEGER PRIMARY KEY, link_id INTEGE
   status TEXT, checked_at INTEGER, pay_id INTEGER, has_un INTEGER, demo INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS inv_pay(id INTEGER PRIMARY KEY AUTOINCREMENT, link_id INTEGER, owner INTEGER,
   amount INTEGER, n INTEGER, phone TEXT, bank TEXT, status TEXT, created INTEGER, done_at INTEGER);
+CREATE TABLE IF NOT EXISTS inv_followup(user_id INTEGER PRIMARY KEY, link_id INTEGER, due INTEGER, status TEXT);
 CREATE TABLE IF NOT EXISTS inv_ann(user_id INTEGER PRIMARY KEY, status TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS inv_ban(user_id INTEGER PRIMARY KEY, ts INTEGER, pay_id INTEGER, removed INTEGER);
 """
@@ -286,22 +287,30 @@ def counts(con, link_id):
             "counted": r.get("wait", 0) + r.get("ok", 0)}
 
 
+def reward_hint(ln):
+    return (f"💰 <b>По {_rub(ln['price'])} за каждого друга</b>, который впервые подпишется "
+            f"на канал по твоей ссылке и останется на {HOLD_DAYS} дней. "
+            f"До {_rub(ln['price'] * ln['cap'])} по ссылке.")
+
+
 def screen(con, ln):
-    return ("🎉 <b>Ты участвуешь!</b>\n\n"
-            f"За каждого нового друга, который останется на 7 дней, получишь {_rub(ln['price'])}.\n\n"
-            "<b>Кому можно отправить?</b>\n"
-            "• Коллегам с нынешней работы\n• Тем, с кем работал раньше\n"
-            "• Друзьям, которые ищут подработку\n• Одногруппникам и знакомым из общепита\n\n"
-            "Даже тем, кто уже работает, может пригодиться сравнение зарплат.\n\n"
+    title = "Кому ещё пригодится канал?" if counts(con, ln["id"])["joined"] else "Начнём с одного друга?"
+    return (f"🎉 <b>Ты участвуешь!</b> {title}\n\n"
+            "Вспомни, с кем ты выходил на смены. Может, кто-то ищет подработку "
+            "или хочет узнать, сколько платят в других заведениях Москвы и области.\n\n"
+            f"{reward_hint(ln)}\n"
+            "Выплачиваем даже за одного. До выплаты оставайся подписчиком.\n\n"
             f"🔗 <b>Твоя личная ссылка</b>\n<code>{html.escape(ln['link'])}</code>\n\n"
-            "Сообщение уже готово. Выбери чат, проверь текст и отправь его знакомому.")
+            "Сообщение уже готово. Выбери друга, проверь текст и отправь.")
 
 
-def screen_kb(ln, post_id=None, back=None):
-    return B.kb([[("📤 Отправить друзьям", share_url(ln["link"]))],
+def screen_kb(ln, post_id=None, back=None, remind=False):
+    return B.kb([[("📤 Выбрать друга", share_url(ln["link"]))],
                  [("🔗 Отправить только ссылку", share_url(ln["link"], None))],
                  *([] if back == "iv:wallet" else [[("💰 Мой заработок", "iv:wallet")]]),
-                 [("ℹ️ Условия и выплаты", "iv:terms:link")], B.nav_row(back)])
+                 [("ℹ️ Условия и выплаты", "iv:terms:link")],
+                 *([[("Не напоминать о приглашении", "iv:quiet")]] if remind else []),
+                 B.nav_row(back)])
 
 
 def wallet(con, ln):
@@ -389,7 +398,10 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
         t = CLOSED_TEXT if month_closed(con) else f"Лимит ссылки исчерпан. Напиши {CONTACT}."
         markup = B.kb([[("💰 Мой заработок", "iv:wallet")]])
     else:
-        t, markup = screen(con, ln), screen_kb(ln, back="iv:wallet" if view == "link" or source == "link" else back)
+        pending = con.execute("SELECT 1 FROM inv_followup WHERE user_id=? AND status='pending' AND due>=?", (uid, _now()-86400)).fetchone()
+        t = screen(con, ln)
+        markup = screen_kb(ln, back="iv:wallet" if view == "link" or source == "link" else back,
+                           remind=bool(pending))
     if mid:
         B.edit(chat_id, mid, t, markup or B.kb([[("🏠 В меню", "iv:home")]]))
     else:
@@ -424,6 +436,12 @@ def callback(con, uid, chat_id, mid, data):
     elif src not in ("ann", "menu", "salary", "jobs", "link", "wallet"):
         return
     ln = get_link(con, uid)
+    if action == "quiet":
+        con.execute("UPDATE inv_followup SET status='quiet' WHERE user_id=?", (uid,))
+        con.commit()
+        B.event(con, uid, "invite_followup_off")
+        return B.edit(chat_id, mid, "👌 Больше не напомню о приглашении. Твоя ссылка остаётся активной." if ln
+                      else "👌 Больше не напомню о приглашении.", B.kb([[("🏠 В меню", "iv:home")]]))
     if action == "no" and ln:
         return open_screen(con, uid, chat_id, mid, view="wallet")
     if action == "no":
@@ -458,6 +476,12 @@ def callback(con, uid, chat_id, mid, data):
                 B.send(chat_id, "Не получилось создать ссылку, попробуй чуть позже.")
                 return
             B.event(con, uid, "invite_link", src)
+            if MODE == "on" and uid not in B.ADMIN_IDS:
+                con.execute("""INSERT OR IGNORE INTO inv_followup
+                    SELECT ?, ?, ?, 'pending' WHERE NOT EXISTS
+                    (SELECT 1 FROM inv_ann WHERE user_id=? AND status='no')""",
+                    (uid, ln["id"], _now()+48*3600, uid))
+                con.commit()
         open_screen(con, uid, chat_id, mid)
     elif action in ("open", "more", "index_more", "wallet", "link", "history", "back", "anons"):
         if action == "wallet":
@@ -526,6 +550,8 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
         status = "wait"
     con.execute("INSERT INTO inv_joins(user_id, link_id, joined_at, status, has_un, demo, reward) VALUES(?,?,?,?,?,?,?)",
                 (uid, ln["id"], ts or _now(), status, int(has_un), demo, ln["price"]))
+    if not demo and status != "self":
+        con.execute("UPDATE inv_followup SET status='joined' WHERE link_id=? AND status='pending'", (ln["id"],))
     con.commit()
     if status == "wait" and not demo and month_closed(con):
         for a in B.ADMIN_IDS:
@@ -819,7 +845,7 @@ def reset_all(con):
             n += 1
         except B.TgError as e:
             log.warning("revoke %s: %s", ln["link"], e)
-    for t in ("inv_links", "inv_joins", "inv_pay", "inv_ann", "inv_ban"):
+    for t in ("inv_followup", "inv_links", "inv_joins", "inv_pay", "inv_ann", "inv_ban"):
         con.execute(f"DELETE FROM {t}")
     con.execute("DELETE FROM events WHERE type LIKE 'invite_%'")
     # Cancel any remaining deliveries, but never reopen a one-time campaign.
@@ -960,6 +986,46 @@ def ann_due(con, now=None):
         ORDER BY joined, u.id LIMIT ?""", (start, start, now-ANN_DELAY, ANN_PER_TICK*3)).fetchall()
 
 
+def followup_tick(con):
+    """Only new links, one daytime attempt during the day after 48 hours."""
+    if MODE != "on" or not WINDOW_MSK[0] <= B.msk_now().tm_hour < WINDOW_MSK[1]:
+        return
+    now = _now()
+    rows = con.execute("""SELECT f.user_id, l.* FROM inv_followup f JOIN inv_links l ON l.id=f.link_id
+        JOIN membership m ON m.user_id=f.user_id
+        LEFT JOIN remind r ON r.user_id=f.user_id
+        WHERE f.status='pending' AND f.due BETWEEN ? AND ?
+          AND l.active=1 AND l.owner=f.user_id AND m.current=1
+          AND COALESCE(r.status,'') NOT IN ('optout','blocked')
+          AND NOT EXISTS (SELECT 1 FROM inv_ban WHERE user_id=f.user_id)
+          AND NOT EXISTS (SELECT 1 FROM inv_ann WHERE user_id=f.user_id AND status='no')
+          AND NOT EXISTS (SELECT 1 FROM state WHERE key='pending_blocked:'||f.user_id)
+          AND NOT EXISTS (SELECT 1 FROM sub_queue WHERE user_id=f.user_id)
+          AND NOT EXISTS (SELECT 1 FROM inv_joins WHERE link_id=l.id AND demo=0 AND status!='self')
+        ORDER BY f.due LIMIT ?""", (now-86400, now, ANN_PER_TICK)).fetchall()
+    for ln in rows:
+        uid = ln["user_id"]
+        if uid in B.ADMIN_IDS or month_closed(con, now, ln["price"]) or B.member(con, uid, 0) is not True:
+            continue
+        # Reserve before sending, even if Telegram's response gets lost.
+        claimed = con.execute("""UPDATE inv_followup SET status='claimed'
+            WHERE user_id=? AND link_id=? AND status='pending'""", (uid, ln["id"])).rowcount
+        con.commit()
+        if not claimed:
+            continue
+        try:
+            B.send(uid, "👋 <b>Кому из знакомых пригодится канал?</b>\n\n"
+                   "Может, кто-то ищет смены на выходные или хочет сравнить свою ставку с другими. "
+                   "Твоя ссылка и сообщение уже готовы.\n\n" + reward_hint(ln),
+                   B.kb([[("📤 Пригласить друга", share_url(ln["link"]))],
+                         [("ℹ️ Условия и выплаты", "iv:terms:link")],
+                         [("Больше не напоминать", "iv:quiet")]]))
+        except B.TgError:
+            B.event(con, uid, "invite_followup_error")
+        else:
+            B.event(con, uid, "invite_followup_sent")
+
+
 def ann_tick(con):
     if MODE != "on" or month_closed(con):
         return
@@ -1006,6 +1072,7 @@ def tick(con):
             start_payouts(con)
             _st_set(con, "iv:paid_week", week)
     ann_tick(con)
+    followup_tick(con)
     legacy_tick(con)
 
 
@@ -1213,6 +1280,7 @@ def stats_line(con, since=0):
     lines = ["\n🤝 <b>Позови друга</b>",
              f"Анонс — {n('invite_ann')} · участие из анонса — {n('source:ann')} · отказы — {n('invite_ann_no')}",
              f"Нажали «Получить свою ссылку» — {n('invite_attempt')} · условия — {n('invite_terms')} · прежнее «Подробнее» — {n('invite_ann_more')}",
+             f"Напоминание через 48 ч · отправлено — {n('invite_followup_sent')} · отключили — {n('invite_followup_off')}",
              f"Из публикаций — {n('invite_post_seen')} уникальных",
              "Открыли / создали ссылку / привели"]
     for key,label in (("digest","Дайджест"),("index","Индексация"),("post","Другие посты"),("1","Старые посты"),

@@ -496,6 +496,166 @@ class Flow(unittest.TestCase):
         self.assertEqual(iv.register_join(self.db, ln, 4, True), "wait")
         self.assertEqual(iv.register_join(self.db, ln, 5, True), "month")
 
+    def test_progress_exact_levels_no_extra_messages(self):
+        ln = self.link()
+        for n in range(1,31):
+            self.send.reset_mock()
+            uid = 200+n
+            self.assertEqual(iv.register_join(self.db,ln,uid,True),"wait")
+            self.assertEqual(iv.register_join(self.db,ln,uid,True),"dup")
+            if n not in (1,3,5,10,20,30):
+                self.send.assert_not_called()
+                continue
+            self.send.assert_called_once()
+            owner,text,kb = self.send.call_args.args
+            self.assertEqual(owner,1)
+            self.assertIn("К выплате — 0 ₽",text)
+            self.assertIn("На проверке — "+iv._rub(n*100),text)
+            self.assertEqual("iv:link" in str(kb), n<30)
+            self.assertEqual("🎯" in text,n<30)
+            if n==1:
+                self.assertIn("200 ₽",text)
+            if n==3:
+                self.assertIn("3 друга",text)
+                self.assertIn("500 ₽",text)
+                self.assertIn("ещё 2 приглашения",text)
+                self.assertEqual(text.count("проверку"),1)
+        self.press("iv:wallet")
+        self.assertNotIn("📤 Пригласить друзей",self.link_buttons())
+        self.assertNotIn(ln["link"],self.edit.call_args.args[2])
+        self.assertIn("История выплат",self.edit.call_args.args[3]["inline_keyboard"][0][0]["text"])
+
+    def test_progress_no_replay_after_exit_and_delivery_timeout(self):
+        ln = self.link()
+        self.send.side_effect = bot.TgUncertain("timeout")
+        for uid in (51,52,53):
+            iv.register_join(self.db,ln,uid,True)
+        self.assertEqual(self.send.call_count,2)
+        self.send.side_effect = None
+        self.send.reset_mock()
+        self.db.execute("UPDATE inv_joins SET status='left' WHERE user_id=52")
+        iv.start_immediate(self.db)
+        iv.register_join(self.db,ln,54,True)
+        self.send.assert_not_called()
+
+    def test_progress_pre_upgrade_milestone(self):
+        ln = self.link()
+        self.db.executemany("INSERT INTO inv_joins(user_id,link_id,status,reward) VALUES(?,?,'wait',100)",
+                            [(uid,ln["id"]) for uid in range(10,15)])
+        iv._st_set(self.db,"iv:levels_ready",None)
+        iv.start_immediate(self.db)
+        self.db.execute("UPDATE inv_joins SET status='left' WHERE user_id=10")
+        iv.register_join(self.db,ln,15,True)
+        self.send.assert_not_called()
+
+    def test_progress_mixed_rates_and_batched_check(self):
+        ln = self.link()
+        for uid in (10,11):
+            iv.register_join(self.db,ln,uid,True)
+        self.db.execute("UPDATE inv_joins SET reward=50 WHERE user_id=10")
+        self.send.reset_mock()
+        with patch.object(iv,"_in_channel",return_value=True):
+            iv.check_due(self.db,self.t+604800)
+            iv.check_due(self.db,self.t+604800)
+        self.send.assert_called_once()
+        self.assertIn("Начислено 150 ₽",self.send.call_args.args[1])
+        self.assertIn("К выплате — 150 ₽",self.send.call_args.args[1])
+        iv.register_join(self.db,ln,12,True)
+        text = self.send.call_args.args[1]
+        self.assertIn("получится 250 ₽",text)
+        self.assertIn("450 ₽ за 5 друзей",text)
+
+    def test_progress_goal_after_first_and_second_payment(self):
+        ln = self.pending_payment()
+        with patch.object(iv,"_in_channel",return_value=True):
+            self.send.reset_mock()
+            self.press("iv:paid:1",99)
+            self.press("iv:paid:1",99)
+            self.send.assert_called_once()
+            text = self.send.call_args.args[1]
+            self.assertIn("первой выплатой",text)
+            self.assertIn("Выплачено — 100 ₽",text)
+            self.assertIn("К выплате — 0 ₽",text)
+            iv.register_join(self.db,ln,34,True)
+            iv.check_due(self.db,self.t+604800)
+            iv.register_join(self.db,ln,35,True)
+            text = self.send.call_args.args[1]
+            for value in ("Выплачено — 100 ₽","К выплате — 100 ₽","На проверке — 100 ₽","получится 300 ₽","500 ₽ за 5"):
+                self.assertIn(value,text)
+            iv.start_payouts(self.db)
+            iv.on_message(self.db,{"from":{"id":1},"chat":{"id":1},"text":"+7 000 000-00-00 Банк"})
+            self.press("iv:paid:2",99)
+            self.assertNotIn("первой выплатой",self.send.call_args.args[1])
+            self.assertIn("Выплачено — 200 ₽",self.send.call_args.args[1])
+
+    def test_progress_custom_cap_and_closed_month(self):
+        ln = self.link()
+        self.db.execute("UPDATE inv_links SET cap=4 WHERE owner=1")
+        ln = iv.get_link(self.db,1)
+        for uid in (10,11,12):
+            iv.register_join(self.db,ln,uid,True)
+        self.assertIn("400 ₽ за 4 друзей",self.send.call_args.args[1])
+        iv.register_join(self.db,ln,13,True)
+        self.assertIn("Все места",self.send.call_args.args[1])
+        self.assertNotIn("iv:link",str(self.send.call_args.args[2]))
+        self.db.execute("UPDATE inv_links SET cap=40 WHERE owner=1")
+        with patch.object(iv,"month_closed",return_value=True), patch.object(iv,"_in_channel",return_value=True):
+            iv.check_due(self.db,self.t+604800)
+            self.assertNotIn("iv:link",str(self.send.call_args.args[2]))
+            self.assertIn("Набор на этот месяц закрыт",self.send.call_args.args[1])
+            self.press("iv:wallet")
+            self.assertNotIn("📤 Пригласить друзей",self.link_buttons())
+
+    def test_progress_reissued_link_no_second_first(self):
+        ln = self.pending_payment()
+        with patch.object(iv,"_in_channel",return_value=True):
+            self.press("iv:paid:1",99)
+            self.press(self.removal(ln))
+            self.tg.return_value={"invite_link":"https://t.me/+second"}
+            new=self.link()
+            self.send.reset_mock()
+            iv.register_join(self.db,new,55,True)
+            self.send.assert_not_called()
+            iv.check_due(self.db,self.t+604800)
+            iv.start_payouts(self.db)
+            iv.on_message(self.db,{"from":{"id":1},"chat":{"id":1},"text":"+7 000 000-00-00 Банк"})
+            self.press("iv:paid:2",99)
+            self.assertNotIn("первой выплатой",self.send.call_args.args[1])
+            self.assertIn("Выплата отправлена",self.send.call_args.args[1])
+
+    def test_progress_personal_cap_blocks_invites_after_payment(self):
+        ln=self.pending_payment()
+        self.db.execute("UPDATE inv_links SET cap=1 WHERE id=?", (ln["id"],))
+        with patch.object(iv,"_in_channel",return_value=True):
+            self.press("iv:paid:1",99)
+        self.assertIn("первой выплатой",self.send.call_args.args[1])
+        self.assertNotIn("iv:link",str(self.send.call_args.args[2]))
+        self.assertNotIn("нового друга",self.send.call_args.args[1])
+
+    def test_progress_no_real_levels_for_demo_or_manual_links(self):
+        ln=self.link()
+        iv.register_join(self.db,ln,-500,True,demo=1)
+        self.tg.return_value={"invite_link":"https://t.me/+manual"}
+        manual=iv.create_link(self.db,None,"manual")
+        iv.register_join(self.db,manual,55,True)
+        self.send.assert_not_called()
+        self.assertIsNone(iv._st_get(self.db,"iv:level:1:1"))
+
+    def test_progress_monday_moscow(self):
+        # Sunday 21:01 UTC = Monday 00:01 Moscow, January 4, 2027.
+        now = iv.calendar.timegm((2027,1,3,21,1,0))
+        self.assertEqual(iv.next_collection(self.db,now),"04.01")
+        iv._st_set(self.db,"iv:paid_week","2027-01")
+        self.assertEqual(iv.next_collection(self.db,now),"11.01")
+
+    def test_progress_no_assurance_existing_application(self):
+        ln = self.pending_payment()
+        iv.register_join(self.db,ln,34,True)
+        with patch.object(iv,"_in_channel",return_value=True):
+            iv.check_due(self.db,self.t+604800)
+        self.assertIn("не входит",self.send.call_args.args[1])
+        self.assertNotIn("Следующий сбор",self.send.call_args.args[1])
+
     def test_one_invite_verified_once_and_paid(self):
         ln=self.link()
         self.assertEqual(iv.register_join(self.db,ln,2,True),"wait")

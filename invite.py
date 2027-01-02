@@ -329,13 +329,68 @@ def screen_kb(ln, post_id=None, back=None, remind=False):
                  B.nav_row(back)])
 
 
-def wallet(con, ln):
-    c = counts(con, ln["id"])
-    now = time.gmtime(_now() + 10800)
-    days = (-now.tm_wday) % 7
-    if days == 0 and _st_get(con, "iv:paid_week") == time.strftime("%Y-%W", now):
+def next_collection(con, now=None):
+    local = time.gmtime((_now() if now is None else now) + 10800)
+    days = (PAY_WEEKDAY - local.tm_wday) % 7
+    if days == 0 and _st_get(con, "iv:paid_week") == time.strftime("%Y-%W", local):
         days = 7
-    date = time.strftime("%d.%m", time.gmtime(calendar.timegm(now) + days*86400))
+    return time.strftime("%d.%m", time.gmtime(calendar.timegm(local) + days*86400))
+
+
+LEVELS = (1, 3, 5, 10, 20, 30)
+
+
+def seed_levels(con):
+    """Remember pre-upgrade progress silently, including a first friend who left."""
+    if _st_get(con, "iv:levels_ready"):
+        return
+    with con:
+        for owner, cap, current, total in con.execute("""
+                SELECT l.owner,l.cap,SUM(j.status IN ('wait','ok')),COUNT(*)
+                FROM inv_links l JOIN inv_joins j ON j.link_id=l.id
+                WHERE l.owner IS NOT NULL AND j.demo=0 AND j.status IN ('wait','ok','left','cancelled','rejected')
+                GROUP BY l.id"""):
+            for n in set(LEVELS + (cap,)):
+                if n and (n <= current or (n == 1 and total)):
+                    con.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?,?)",
+                                (f"iv:level:{owner}:{n}", str(_now())))
+        con.execute("INSERT OR IGNORE INTO state(key,value) VALUES('iv:levels_ready','1')")
+
+
+def invite_limit(con, ln, c):
+    if c["counted"] >= ln["cap"]:
+        return f"Все места по ссылке заняты. Если нужен больший лимит, напиши {CONTACT}."
+    if month_closed(con, price=ln["price"]):
+        return "Набор на этот месяц закрыт. Новые приглашения пока не засчитываются."
+    return ""
+
+
+def goal_text(ln, c, *, in_wallet=False):
+    n = c["counted"]
+    if not n or n >= ln["cap"]:
+        return ""
+    # Keep historical rates and include previous transfers exactly once.
+    total = c["paid"] + c["due"] + c["waiting"]
+    target = next((k for k in LEVELS if n < k <= ln["cap"]), ln["cap"])
+    if n == 1:
+        if not c["waiting"]:
+            return f"🎯 Ещё один друг пройдёт проверку — и за двоих получится {_rub(total + ln['price'])}."
+        return f"🎯 За двоих после проверки — {_rub(total + ln['price'])}. Кому ещё пригодится канал?"
+    amount = total + (target-n) * ln["price"]
+    friends = B.plural(target, "друга", "друзей", "друзей")
+    remaining = target - n
+    more = B.plural(remaining, "приглашение", "приглашения", "приглашений")
+    note = " Начислим за тех, кто пройдёт проверку." if in_wallet else ""
+    return (f"🎯 Следующая цель — {_rub(amount)} за {target} {friends}.\n"
+            f"До цели — ещё {remaining} {more}.{note}")
+
+
+def wallet(con, ln, c=None):
+    c = c or counts(con, ln["id"])
+    date = next_collection(con)
+    limit = invite_limit(con, ln, c)
+    footer = limit or ((goal_text(ln, c, in_wallet=True) + "\n\n" if c["counted"] else "") +
+                       f"🔗 <code>{html.escape(ln['link'])}</code>")
     return ("💰 <b>Мой заработок</b>\n\n"
             f"👥 Вступили — {c['joined']}\n✅ Прошли проверку — {c['ok']}\n"
             f"⏳ На проверке — {c['wait']}\n🚪 Вышли раньше срока — {c['left']}\n"
@@ -345,7 +400,7 @@ def wallet(con, ln):
             f"На проверке — {_rub(c['waiting'])}\n\n"
             f"Следующий сбор заявок на выплату — {date}.\n"
             f"Мест занято — {c['counted']} из {ln['cap']}.\n"
-            f"🔗 <code>{html.escape(ln['link'])}</code>")
+            f"{footer}")
 
 
 def post_announcement_kb(post_id):
@@ -414,14 +469,16 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
         t = "📋 <b>Последние заявки на выплату</b>\n" + ("\n".join(lines) or "Заявок пока нет.")
         markup = B.kb([B.nav_row("iv:wallet")])
     elif view == "wallet":
-        t = wallet(con, ln)
-        markup = B.kb([[("📤 Пригласить друзей", "iv:link:walletlink")],
+        c = counts(con, ln["id"])
+        t = wallet(con, ln, c)
+        invite_rows = [] if invite_limit(con, ln, c) else [[("📤 Пригласить друзей", "iv:link:walletlink")]]
+        markup = B.kb(invite_rows + [
                        [("📋 История выплат", "iv:history")],
                        [("ℹ️ Условия и выплаты", "iv:terms:wallet")],
                        [("🗑 Удалить ссылку", f"iv:remove:{ln['id']}")],
                        B.nav_row(back)])
-    elif month_closed(con) or counts(con, ln["id"])["counted"] >= ln["cap"]:
-        t = CLOSED_TEXT if month_closed(con) else f"Лимит ссылки исчерпан. Напиши {CONTACT}."
+    elif (limit := invite_limit(con, ln, counts(con, ln["id"]))):
+        t = limit
         markup = B.kb([[("💰 Мой заработок", "iv:wallet")]])
     else:
         pending = con.execute("SELECT 1 FROM inv_followup WHERE user_id=? AND status='pending' AND due>=?", (uid, _now()-86400)).fetchone()
@@ -667,22 +724,55 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
             _st_set(con, key, 1)
             _notify(ln["owner"], "По твоей ссылке вступил человек, но набор на этот месяц уже закрыт — "
                                  "его не засчитали. С 1-го числа новые вступления снова считаются.")
-    if status == "wait":
-        c = counts(con, ln["id"])
-        n = c["counted"]
-        if n in (1, 5, 10, 20, ln["cap"]):
-            goal = next((v for v in (5, 10, 20, ln["cap"]) if n < v <= ln["cap"]), None)
-            title = "🎉 Первый друг уже с нами!" if n == 1 else f"🔥 По твоей ссылке уже {n}!"
-            hint = (f"До отметки {goal} осталось пригласить ещё {goal-n}."
-                    if goal else f"Лимит ссылки исчерпан. Напиши {CONTACT}.")
-            _notify(ln["owner"], f"{title}\nНа проверке — {_rub(c['waiting'])}.\n{hint}", progress_kb())
-
-
+    if status == "wait" and ln["owner"] and not demo:
+        milestone(con, ln)
     return status
 
 
-def progress_kb():
-    return B.kb([[("📤 Пригласить ещё", "iv:link")], [("💰 Мой заработок", "iv:wallet")]])
+def send_progress(con, ln, title, c, note="", show_goal=False, paid=False):
+    limit = invite_limit(con, ln, c)
+    parts = [title]
+    if note:
+        parts.append(note)
+    balance = [f"💰 К выплате — {_rub(c['due'])}", f"⏳ На проверке — {_rub(c['waiting'])}"]
+    if c["paid"]:
+        balance.append(f"✅ Выплачено — {_rub(c['paid'])}")
+    parts.append("\n".join(balance))
+    rows = []
+    if limit:
+        parts.append(limit)
+    else:
+        if show_goal:
+            parts.append(goal_text(ln, c))
+        if paid:
+            parts.append(f"За каждого нового друга, который впервые подпишется по твоей ссылке "
+                         f"и останется на {HOLD_DAYS} дней, начислим {_rub(ln['price'])}.")
+        rows.append([("📤 Продолжить приглашать" if paid else "📤 Пригласить ещё", "iv:link")])
+    rows.append([("💰 Мой заработок", "iv:wallet")])
+    _notify(ln["owner"], "\n\n".join(parts), B.kb(rows))
+
+
+def milestone(con, ln):
+    c = counts(con, ln["id"])
+    n = c["counted"]
+    if n not in LEVELS and n != ln["cap"]:
+        return
+    # A departure, a replacement link or an ambiguous delivery must not replay a level.
+    key = f"iv:level:{ln['owner']}:{n}"
+    claimed = con.execute("INSERT OR IGNORE INTO state(key,value) VALUES(?,?)", (key, str(_now()))).rowcount
+    con.commit()
+    if not claimed:
+        return
+    if n == 1:
+        title = "🎉 <b>Первый друг уже с нами!</b>"
+        note = f"Если друг останется в канале {HOLD_DAYS} дней, начислим {_rub(c['waiting'])}."
+    else:
+        friends = B.plural(n, "друг", "друга", "друзей")
+        title = f"🔥 <b>По твоей ссылке уже {n} {friends}!</b>"
+        total = c["paid"] + c["due"] + c["waiting"]
+        suffix = " с учётом прошлых выплат" if c["paid"] else ""
+        note = f"Если все пройдут проверку, за эти приглашения получится {_rub(total)}{suffix}."
+    send_progress(con, ln, title, c, note, show_goal=True)
 
 
 def _in_channel(uid):
@@ -710,10 +800,17 @@ def check_due(con, now=None, limit=50):
         changed = con.execute("UPDATE inv_joins SET status=?, checked_at=? WHERE user_id=? AND status='wait'",
                               ("ok" if stay else "left", now, r["user_id"])).rowcount
         con.commit()
-        if changed and stay and not r["demo"]:
-            credits[r["owner"]] = credits.get(r["owner"], 0) + r["reward"]
-    for owner, amount in credits.items():
-        _notify(owner, f"✅ Проверка пройдена! +{_rub(amount)} к выплате. В понедельник запросим реквизиты.", progress_kb())
+        if changed and stay and not r["demo"] and r["owner"]:
+            credits[r["link_id"]] = credits.get(r["link_id"], 0) + r["reward"]
+    for link_id, amount in credits.items():
+        ln = con.execute("SELECT * FROM inv_links WHERE id=? AND active=1", (link_id,)).fetchone()
+        if not ln or banned(con, ln["owner"]):
+            continue
+        note = f"Следующий сбор заявок на выплату — {next_collection(con, now)}."
+        if con.execute("SELECT 1 FROM inv_pay WHERE link_id=? AND status IN ('ask','wait')", (link_id,)).fetchone():
+            note = "Новая сумма не входит в уже открытую заявку. Её можно будет получить после закрытия текущей заявки."
+        send_progress(con, ln, f"✅ <b>Проверка пройдена! Начислено {_rub(amount)}</b>",
+                      counts(con, link_id), note)
 
 
 # ---------- выплаты ----------
@@ -935,7 +1032,19 @@ def admin_pay_cb(con, chat_id, mid, data):
             con.commit()
             return B.edit(chat_id, mid, f"Заявка №{pid} уже закрыта.")
         con.commit()
-        _notify(p["owner"], f"💸 Выплата {_rub(p['amount'])} отправлена! Спасибо за помощь. Твоя ссылка продолжает работать.", progress_kb())
+        ln = get_link(con, p["owner"]) if p["owner"] else None
+        if ln and ln["id"] == p["link_id"]:
+            first = not con.execute("""SELECT 1 FROM inv_pay p JOIN inv_joins j ON j.pay_id=p.id
+                WHERE p.owner=? AND p.status='paid' AND p.id!=? AND j.demo=0 LIMIT 1""",
+                (p["owner"], pid)).fetchone()
+            real = con.execute("SELECT 1 FROM inv_joins WHERE pay_id=? AND demo=0", (pid,)).fetchone()
+            if real:
+                title = "🎉 <b>Поздравляем с первой выплатой!</b>" if first else "💸 <b>Выплата отправлена!</b>"
+                send_progress(con, ln, title, counts(con, ln["id"]),
+                              f"Отправили тебе {_rub(p['amount'])} через СБП. Спасибо, что рекомендуешь нас друзьям ❤️",
+                              paid=True)
+            else:
+                _notify(p["owner"], "🧪 Демо-выплата отмечена.")
         B.edit(chat_id, mid, f"✅ Выплата №{pid} · {_rub(p['amount'])} — отмечена, номер удалён.")
     else:
         con.execute("UPDATE inv_pay SET status='rejected', done_at=?, phone=NULL, bank=NULL WHERE id=?", (_now(), pid))
@@ -1063,6 +1172,8 @@ def legacy_tick(con):
 def start_immediate(con):
     global _con
     _con = con
+    if MODE == "on":
+        seed_levels(con)
     if MODE == "on" and not _st_get(con, "iv:v2"):
         _st_set(con, "iv:v2", _now())
 
@@ -1319,7 +1430,7 @@ def on_admin(con, chat, uid, cmd, args):
         con.commit()
         B.send(chat, f"Потолок {args[1]} для ID {args[0]}." if n else "Ссылки у этого ID нет.")
         if n:
-            _notify(int(args[0]), f"🔥 Лимит поднят до {args[1]} человек — зови дальше!")
+            _notify(int(args[0]), f"Новый лимит приглашений — {args[1]}.")
     elif cmd == "/ref_list":
         rows = con.execute("SELECT * FROM inv_links WHERE active=1 ORDER BY id DESC LIMIT 30").fetchall()
         if not rows:

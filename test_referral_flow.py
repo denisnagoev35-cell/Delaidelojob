@@ -276,6 +276,100 @@ class Flow(unittest.TestCase):
         self.press(self.link_buttons()["⬅️ Назад"])
         self.assertEqual(self.link_buttons()["⬅️ Назад"], "nav:jobs")
 
+    def removal(self, ln):
+        self.press("iv:wallet")
+        self.press(self.link_buttons()["🗑 Удалить ссылку"])
+        self.tg.reset_mock()
+        self.tg.return_value={"is_revoked":True,"invite_link":ln["link"]}
+        return self.link_buttons()["🗑 Да, удалить ссылку"]
+
+    def pending_payment(self, details=True):
+        ln=self.link()
+        iv.register_join(self.db,ln,33,True)
+        with patch.object(iv,"_in_channel",return_value=True):
+            iv.check_due(self.db,self.t+7*86400)
+            self.assertEqual(iv.start_payouts(self.db),1)
+            if details:
+                iv.on_message(self.db,{"from":{"id":1},"chat":{"id":1},"text":"+7 000 000-00-00 Банк"})
+        return ln
+
+    def test_cancel_deletion_and_ignore_replayed_confirmation(self):
+        ln=self.pending_payment()
+        yes=self.removal(ln)
+        self.assertIn("100 ₽",self.edit.call_args.args[2])
+        self.press(self.link_buttons()["⬅️ Отмена"])
+        self.press(yes)
+        self.tg.assert_not_called()
+        self.assertEqual(iv.counts(self.db,ln["id"])["due"],100)
+        self.assertEqual(iv.get_link(self.db,1)["id"],ln["id"])
+
+    def test_delete_voids_submitted_and_pending_but_not_membership(self):
+        self.send.return_value = {"message_id": 777}
+        ln=self.pending_payment()
+        iv.register_join(self.db,ln,34,True)
+        yes=self.removal(ln)
+        self.press(yes,2)
+        self.tg.assert_not_called()
+        self.press(yes)
+        self.press(yes)
+        self.edit.assert_any_call(99,777,"⛔ Заявка №1 отменена участником. Не переводить деньги.")
+        self.tg.assert_called_once_with("revokeChatInviteLink",chat_id=bot.CHANNEL,invite_link=ln["link"])
+        self.assertIsNone(iv.get_link(self.db,1))
+        self.assertEqual(tuple(self.db.execute("SELECT status,phone,bank FROM inv_pay").fetchone()),("cancelled",None,None))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM inv_joins WHERE status='cancelled'").fetchone()[0],2)
+        for action in ("paid","verify","rej","banok"):
+            self.press("iv:"+action+":1",99)
+            self.assertIn("отменена",self.edit.call_args.args[2])
+        self.assertEqual(iv.start_payouts(self.db),0)
+        self.assertFalse(iv.banned(self.db,1))
+        self.tg.return_value={"invite_link":"https://t.me/+second"}
+        new=self.link()
+        self.assertEqual(new["cap"],28)
+        self.assertEqual(iv.counts(self.db,new["id"])["joined"],0)
+        self.assertEqual(iv.register_join(self.db,new,33,True),"dup")
+        self.press(yes)
+        self.assertEqual(iv.get_link(self.db,1)["id"],new["id"])
+
+    def test_delete_while_waiting_for_bank(self):
+        ln=self.pending_payment(False)
+        self.assertTrue(iv.waiting(self.db,1))
+        self.press(self.removal(ln))
+        self.assertFalse(iv.waiting(self.db,1))
+        self.assertEqual(iv.start_payouts(self.db),0)
+        self.assertFalse(iv.on_message(self.db,{"from":{"id":1},"chat":{"id":1},"text":"+7 000 000-00-00 Банк"}))
+
+    def test_delete_preserves_paid_and_cancels_unrequested(self):
+        ln=self.pending_payment()
+        with patch.object(iv,"_in_channel",return_value=True):
+            self.press("iv:paid:1",99)
+            iv.register_join(self.db,ln,34,True)
+            iv.check_due(self.db,self.t+7*86400)
+        self.press(self.removal(ln))
+        c=iv.counts(self.db,ln["id"])
+        self.assertEqual((c["paid"],c["due"]),(100,0))
+        self.assertEqual(iv.start_payouts(self.db),0)
+
+    def test_expired_or_changed_confirmation(self):
+        ln=self.link()
+        yes=self.removal(ln)
+        with patch.object(iv,"_now",return_value=self.t+601):
+            self.press(yes)
+        self.tg.assert_not_called()
+        yes=self.removal(ln)
+        iv.register_join(self.db,ln,33,True)
+        self.press(yes)
+        self.tg.assert_not_called()
+        self.assertEqual(iv.get_link(self.db,1)["id"],ln["id"])
+
+    def test_revoke_error_keeps_payments_and_link(self):
+        ln=self.pending_payment()
+        yes=self.removal(ln)
+        self.tg.side_effect=bot.TgUncertain("timeout")
+        self.press(yes)
+        self.assertEqual(iv.get_link(self.db,1)["id"],ln["id"])
+        self.assertEqual(iv.counts(self.db,ln["id"])["due"],100)
+        self.assertEqual(self.db.execute("SELECT status FROM inv_pay").fetchone()[0],"wait")
+
     def test_terms_back_and_support(self):
         self.press("iv:terms:salary")
         self.assertIn("https://t.me/de1aide1o",str(self.edit.call_args))

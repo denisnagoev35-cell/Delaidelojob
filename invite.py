@@ -18,6 +18,7 @@ import html
 import logging
 import os
 import re
+import secrets
 import time
 import urllib.parse
 
@@ -211,6 +212,7 @@ def terms_text(price=PRICE, cap=CAP):
             "<b>Выплачиваем с первого подтверждённого приглашения.</b>\n"
             f"До {cap} человек по ссылке (до {_rub(cap * price)}). На всех участников — {MONTH_CAP} мест в месяц. "
             "Если места кончились, новые вступления до начала следующего месяца не засчитываются.\n"
+            "Если удалить ссылку до отметки «Выплачено», все невыплаченные суммы и заявки отменятся.\n"
             "Только реальные люди. Спам и накрутка запрещены. Самоприглашения, боты и повторные подписки не учитываются.\n\n"
             "Вложений нет. Мы не просим коды из SMS, данные карты или переводы. "
             "Номер удаляем после выплаты.")
@@ -264,6 +266,8 @@ def get_link(con, owner):
 def create_link(con, owner, label, price=PRICE, cap=CAP):
     """Новая ссылка-приглашение. owner=None — ручная ссылка админа (мастера «Кости»)."""
     name = (f"inv{owner}" if owner else f"ref {label}")[:32]
+    if owner and _st_get(con, f"iv:remaining:{owner}") is not None:
+        name = f"inv{owner}_{secrets.token_hex(5)}"[:32]
     res = B.tg("createChatInviteLink", chat_id=B.CHANNEL, name=name)
     link = res["invite_link"]
     con.execute("INSERT INTO inv_links(owner, label, link, name, price, cap, created) VALUES(?,?,?,?,?,?,?)",
@@ -381,7 +385,14 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
     if post_id:
         source = f"post{post_id}"
     if not ln:
-        t, markup = (CLOSED_TEXT, None) if month_closed(con) else (announcement(), ann_kb(source, back))
+        cap = int(_st_get(con, f"iv:remaining:{uid}") or CAP)
+        if cap <= 0:
+            t, markup = f"Лимит приглашений исчерпан. Напиши {CONTACT}.", B.kb([B.nav_row(back)])
+        elif cap != CAP and not month_closed(con):
+            t, markup = (f"По новой ссылке осталось мест: {cap}. За каждого подтверждённого друга — {_rub(PRICE)}.",
+                         ann_kb(source, back))
+        else:
+            t, markup = (CLOSED_TEXT, None) if month_closed(con) else (announcement(), ann_kb(source, back))
     elif view == "history":
         rows = con.execute("SELECT created, amount, status FROM inv_pay WHERE link_id=? ORDER BY id DESC LIMIT 20",
                            (ln["id"],)).fetchall()
@@ -394,6 +405,7 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
         markup = B.kb([[("📤 Пригласить друзей", "iv:link:walletlink")],
                        [("📋 История выплат", "iv:history")],
                        [("ℹ️ Условия и выплаты", "iv:terms:wallet")],
+                       [("🗑 Удалить ссылку", f"iv:remove:{ln['id']}")],
                        B.nav_row(back)])
     elif month_closed(con) or counts(con, ln["id"])["counted"] >= ln["cap"]:
         t = CLOSED_TEXT if month_closed(con) else f"Лимит ссылки исчерпан. Напиши {CONTACT}."
@@ -409,6 +421,74 @@ def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="
         B.send(chat_id, t, markup)
 
 
+def remove_link(con, uid, mid, action, link_id, token):
+    """Only the owner may revoke the exact link confirmed in this private message."""
+    ln = get_link(con, uid)
+    if not ln or ln["id"] != link_id:
+        return B.edit(uid, mid, "Эта ссылка уже недоступна.", B.kb([B.nav_row()]))
+    key = f"iv:remove:{uid}"
+    c = counts(con, link_id)
+    snapshot = f"{link_id}:{mid}:{c['due']}:{c['waiting']}:{c['counted']}"
+    if action == "remove":
+        token = secrets.token_hex(8)
+        _st_set(con, key, f"{token}:{snapshot}:{_now()}")
+        text = ("⚠️ <b>Удалить личную ссылку?</b>\n\n"
+                "Все отправленные копии перестанут работать. Статистика в твоём кабинете обнулится. "
+                "Использованные места в лимите не восстановятся.\n\n"
+                f"К выплате — <b>{_rub(c['due'])}</b>\nНа проверке — <b>{_rub(c['waiting'])}</b>\n\n"
+                "Эти суммы сгорят, даже если ты уже отправил реквизиты. "
+                "Чтобы получить деньги, дождись перевода и отметки «Выплачено».\n\n"
+                "Уже выплаченные деньги останутся у тебя. Восстановить ссылку нельзя.")
+        return B.edit(uid, mid, text, B.kb([
+            [("⬅️ Отмена", f"iv:keep:{link_id}:{token}")],
+            [("🗑 Да, удалить ссылку", f"iv:confirm:{link_id}:{token}")]]))
+    saved = _st_get(con, key) or ""
+    expected, _, stamp = saved.rpartition(":")
+    if not token or not expected.startswith(token + ":"):
+        return open_screen(con, uid, uid, mid, view="wallet")
+    _st_set(con, key, None)
+    if action == "keep":
+        return open_screen(con, uid, uid, mid, view="wallet")
+    if expected != f"{token}:{snapshot}" or not stamp.isdigit() or _now()-int(stamp) > 600:
+        return B.edit(uid, mid, "Подтверждение устарело или суммы изменились. Ссылка сохранена.",
+                      B.kb([[("💰 Мой заработок", "iv:wallet")]]))
+    try:
+        result = B.tg("revokeChatInviteLink", chat_id=B.CHANNEL, invite_link=ln["link"])
+        revoked = isinstance(result, dict) and result.get("is_revoked") and result.get("invite_link") == ln["link"]
+    except B.TgError:
+        revoked = False
+    if not revoked:
+        return B.edit(uid, mid, f"Telegram не подтвердил отзыв ссылки. Начисления сохранены. Напиши {CONTACT}.",
+                      B.kb([[("💰 Мой заработок", "iv:wallet")]]))
+    with con:
+        con.execute("UPDATE inv_links SET active=0 WHERE id=? AND owner=?", (link_id, uid))
+        pending = con.execute("SELECT id FROM inv_pay WHERE link_id=? AND status IN ('ask','wait')",
+                              (link_id,)).fetchall()
+        con.execute("""UPDATE inv_joins SET status='cancelled' WHERE link_id=? AND status IN ('wait','ok')
+                    AND NOT EXISTS (SELECT 1 FROM inv_pay WHERE id=inv_joins.pay_id AND status='paid')""", (link_id,))
+        con.execute("""UPDATE inv_pay SET status='cancelled',done_at=?,phone=NULL,bank=NULL
+                    WHERE link_id=? AND status IN ('ask','wait')""", (_now(), link_id))
+        con.execute("DELETE FROM state WHERE key=?", (f"iv:wait:{uid}",))
+        con.execute("UPDATE inv_followup SET status='quiet' WHERE user_id=?", (uid,))
+        con.execute("INSERT OR REPLACE INTO state(key,value) VALUES(?,?)",
+                    (f"iv:remaining:{uid}", str(max(0, ln["cap"]-c["counted"]))))
+    for pay in pending:
+        for admin in B.ADMIN_IDS:
+            warning = f"⛔ Заявка №{pay['id']} отменена участником. Не переводить деньги."
+            card_key = f"iv:paycard:{pay['id']}:{admin}"
+            card_mid = _st_get(con, card_key)
+            if card_mid:
+                try:
+                    B.edit(admin, int(card_mid), warning)
+                except B.TgError:
+                    log.warning("Could not update cancelled payout card %s", pay["id"])
+                _st_set(con, card_key, None)
+            _notify(admin, warning)
+    B.event(con, uid, "invite_removed")
+    B.edit(uid, mid, "Ссылка удалена. Статистика обнулена, невыплаченные начисления отменены.",
+           B.kb([B.nav_row()]))
+
+
 def callback(con, uid, chat_id, mid, data):
     if data in ("iv:reset", "iv:reset_no"):
         if uid in B.ADMIN_IDS:
@@ -420,6 +500,9 @@ def callback(con, uid, chat_id, mid, data):
         return
     if uid != chat_id or not enabled() or (MODE == "test" and uid not in B.ADMIN_IDS) or banned(con, uid):
         return
+    removal = re.fullmatch(r"iv:(remove|keep|confirm):([1-9][0-9]{0,18})(?::([0-9a-f]{16}))?", data)
+    if removal:
+        return remove_link(con, uid, mid, removal[1], int(removal[2]), removal[3])
     if data.startswith("iv:index:"):
         num = data.split(":")[-1]
         if post_preview_allowed(uid, chat_id) and num.isdigit():
@@ -456,7 +539,7 @@ def callback(con, uid, chat_id, mid, data):
         rows = [] if ln else [[("💸 Получить свою ссылку", "iv:get:" + src)]]
         rows += [[("💬 Задать вопрос", "https://t.me/" + CONTACT.lstrip("@"))],
                  B.nav_row("iv:back:" + src)]
-        B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(), B.kb(rows))
+        B.edit(chat_id, mid, terms_text(ln["price"], ln["cap"]) if ln else terms_text(cap=int(_st_get(con, f"iv:remaining:{uid}") or CAP)), B.kb(rows))
     elif action == "get":
         if not ln:
             B.event(con, uid, "invite_attempt", src)
@@ -471,7 +554,10 @@ def callback(con, uid, chat_id, mid, data):
                             [("Проверить подписку", "iv:get:" + src)], B.nav_row("iv:back:" + src)]))
                     return
             try:
-                ln = create_link(con, uid, str(uid))
+                remaining = int(_st_get(con, f"iv:remaining:{uid}") or CAP)
+                if remaining <= 0:
+                    return B.edit(chat_id, mid, f"Лимит приглашений исчерпан. Напиши {CONTACT}.", B.kb([B.nav_row()]))
+                ln = create_link(con, uid, str(uid), cap=remaining)
             except B.TgError as exc:
                 log.warning("createChatInviteLink %s: %s", uid, exc)
                 B.send(chat_id, "Не получилось создать ссылку, попробуй чуть позже.")
@@ -527,6 +613,9 @@ def on_chat_member(con, cm):
     ln = None
     if il.get("invite_link"):
         ln = con.execute("SELECT * FROM inv_links WHERE link=? AND active=1", (il["invite_link"],)).fetchone()
+    if not ln and il.get("invite_link") and con.execute(
+            "SELECT 1 FROM inv_links WHERE link=? AND active=0", (il["invite_link"],)).fetchone():
+        return
     if not ln and il.get("name"):
         ln = con.execute("SELECT * FROM inv_links WHERE name=? AND active=1 ORDER BY id DESC LIMIT 1",
                          (il["name"],)).fetchone()
@@ -604,10 +693,10 @@ def check_due(con, now=None, limit=50):
         stay = True if r["demo"] else _in_channel(r["user_id"])
         if stay is None:
             continue
-        con.execute("UPDATE inv_joins SET status=?, checked_at=? WHERE user_id=?",
-                    ("ok" if stay else "left", now, r["user_id"]))
+        changed = con.execute("UPDATE inv_joins SET status=?, checked_at=? WHERE user_id=? AND status='wait'",
+                              ("ok" if stay else "left", now, r["user_id"])).rowcount
         con.commit()
-        if stay and not r["demo"]:
+        if changed and stay and not r["demo"]:
             credits[r["owner"]] = credits.get(r["owner"], 0) + r["reward"]
     for owner, amount in credits.items():
         _notify(owner, f"✅ Проверка пройдена! +{_rub(amount)} к выплате. В понедельник запросим реквизиты.", progress_kb())
@@ -704,7 +793,7 @@ def on_message(con, msg):
 
 def admin_card(con, pid, chat_id=None, mid=None):
     p = con.execute("SELECT p.*, l.label FROM inv_pay p JOIN inv_links l ON l.id=p.link_id WHERE p.id=?", (pid,)).fetchone()
-    if not p:
+    if not p or p["status"] == "cancelled":
         return
     who = f"ID {p['owner']}" if p["owner"] else f"ручная ссылка «{html.escape(p['label'] or '')}»"
     if p["owner"]:
@@ -731,7 +820,9 @@ def admin_card(con, pid, chat_id=None, mid=None):
         return
     for a in B.ADMIN_IDS:
         try:
-            B.send(a, t, buttons)
+            card = B.send(a, t, buttons)
+            if isinstance(card, dict) and card.get("message_id"):
+                _st_set(con, f"iv:paycard:{pid}:{a}", card["message_id"])
         except B.TgError as e:
             log.warning("invite admin card %s: %s", a, e)
 
@@ -782,6 +873,8 @@ def admin_pay_cb(con, chat_id, mid, data):
     _, act, pid = data.split(":")
     pid = int(pid)
     p = con.execute("SELECT * FROM inv_pay WHERE id=?", (pid,)).fetchone()
+    if p and p["status"] == "cancelled":
+        return B.edit(chat_id, mid, f"⛔ Заявка №{pid} отменена. Не переводить деньги.")
     if act == "verify":
         if p and p["status"] == "wait":
             admin_card(con, pid, chat_id, mid)
@@ -812,7 +905,7 @@ def admin_pay_cb(con, chat_id, mid, data):
                   "\nПроверь у бота в канале право удалять подписчиков.")
         B.edit(chat_id, mid, t)
         return
-    if not p or p["status"] in ("paid", "rejected"):
+    if not p or p["status"] in ("paid", "rejected", "cancelled"):
         B.edit(chat_id, mid, f"Выплата №{pid} уже закрыта.")
         return
     if act == "paid" and p["status"] != "wait":
@@ -822,7 +915,11 @@ def admin_pay_cb(con, chat_id, mid, data):
                B.kb([[("Проверить ещё раз", f"iv:verify:{pid}")]]))
         return
     if act == "paid":
-        con.execute("UPDATE inv_pay SET status='paid', done_at=?, phone=NULL, bank=NULL WHERE id=?", (_now(), pid))
+        updated = con.execute("UPDATE inv_pay SET status='paid', done_at=?, phone=NULL, bank=NULL "
+                              "WHERE id=? AND status='wait'", (_now(), pid)).rowcount
+        if not updated:
+            con.commit()
+            return B.edit(chat_id, mid, f"Заявка №{pid} уже закрыта.")
         con.commit()
         _notify(p["owner"], f"💸 Выплата {_rub(p['amount'])} отправлена! Спасибо за помощь. Твоя ссылка продолжает работать.", progress_kb())
         B.edit(chat_id, mid, f"✅ Выплата №{pid} · {_rub(p['amount'])} — отмечена, номер удалён.")

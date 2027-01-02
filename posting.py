@@ -14,6 +14,7 @@ import logging
 import os
 import hashlib
 import re
+import secrets
 import time
 from urllib.parse import urlencode, urlsplit
 
@@ -55,6 +56,8 @@ def _get(con, uid):
 
 def _set(con, uid, d):
     if d:
+        if d.get("wait") not in ("edit", "details"):
+            d.pop("detail_edit", None)
         con.execute("INSERT INTO state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (f"post:{uid}", json.dumps(d, ensure_ascii=False)))
     else:
@@ -3163,6 +3166,106 @@ PLAIN_ENTS = ("url", "mention", "hashtag", "cashtag", "bot_command", "phone_numb
 BLOCK_RE = re.compile(r"<blockquote[^>]*>.*?</blockquote>", re.S)
 
 
+DETAIL_RE = re.compile(r"<blockquote\s+expandable\s*>(.*?)</blockquote>", re.S)
+
+
+def _edit_prompt(con, uid, chat, d):
+    _qedit_set(con, uid, None)
+    d["wait"] = "edit"
+    d.pop("detail_edit", None)
+    blocks = list(DETAIL_RE.finditer(d["text"]))
+    prompt = ("Пришли исправленный пост целиком (зажми превью → «Копировать», поправь, отправь) "
+              "или одну строку с правкой — <code>фишка …</code>, <code>адрес …</code>, "
+              "<code>ставка …</code>, <code>график …</code>, <code>отклик …</code>.")
+    rows = []
+    if blocks:
+        token = secrets.token_hex(6)
+        d["detail_edit"] = {"token": token, "key": _crit_key(d)}
+        prompt += ("\n\nЧтобы изменить только свёрнутый блок, нажми кнопку ниже. "
+                   "Бот пришлёт подробности отдельным сообщением. Скопируй их, поправь "
+                   "и отправь весь блок одним сообщением без оформления цитаты.")
+        for i in range(len(blocks)):
+            label = "✏️ Изменить подробности" + (f" · {i+1}" if len(blocks) > 1 else "")
+            rows.append([(label, f"po:details:{token}:{i}")])
+        rows.append([("↩️ К превью", f"po:details:{token}:back")])
+    _set(con, uid, d)
+    B.send(chat, prompt, B.kb(rows) if rows else None)
+
+
+def _details_action(con, uid, chat, mid, parts, d):
+    ctx = d.get("detail_edit") or {}
+    if (len(parts) != 4 or parts[2] != ctx.get("token") or not d.get("text")
+            or ctx.get("key") != _crit_key(d) or d.get("wait") not in ("edit", "details")):
+        B.send(chat, "Эта кнопка устарела. Нажми «Исправить» под последним превью.")
+        return
+    if parts[3] == "back":
+        d.pop("wait", None)
+        _set(con, uid, d)
+        _markup(chat, mid, None)
+        preview(con, uid, chat)
+        return
+    blocks = list(DETAIL_RE.finditer(d["text"]))
+    if d["wait"] != "edit" or parts[3] not in {str(i) for i in range(len(blocks))}:
+        return
+    idx = int(parts[3])
+    # Keep the message itself free of instructions, quotes and other post fields.
+    markup = B.kb([[("↩️ Отменить правку", f"po:details:{ctx['token']}:back")]])
+    body = blocks[idx][1].strip()
+    sent = B.send(chat, body or "Пришли текст подробностей.", markup)
+    ctx.update(index=idx, mid=sent.get("message_id") if isinstance(sent, dict) else None)
+    d["wait"] = "details"
+    _set(con, uid, d)
+    _markup(chat, mid, None)
+    if d.get("preview_mid"):
+        _markup(chat, d["preview_mid"], None)
+
+
+def _save_details(con, msg, d):
+    uid, chat = msg["from"]["id"], msg["chat"]["id"]
+    ctx = d.get("detail_edit") or {}
+    blocks = list(DETAIL_RE.finditer(d.get("text", "")))
+    idx = ctx.get("index", -1)
+    if not 0 <= idx < len(blocks) or ctx.get("key") != _crit_key(d):
+        d.pop("wait", None)
+        _set(con, uid, d)
+        B.send(chat, "Черновик изменился. Подробности не сохранены. Нажми «Исправить» заново.")
+        return
+    reply = msg.get("reply_to_message") or {}
+    if reply and ctx.get("mid") and reply.get("message_id") != ctx["mid"]:
+        B.send(chat, "Ответь на сообщение с подробностями или отправь блок отдельным сообщением.")
+        return
+    raw = msg.get("text") or ""
+    if not raw.strip() or any(k.startswith("forward_") for k in msg):
+        B.send(chat, "Пришли только текст подробностей одним сообщением, без пересылки.")
+        return
+    if re.search(r"(?m)^\s*📩\s*Отклик|^\s*📝\s*Оставить анкету", raw):
+        B.send(chat, "Похоже, ты прислал весь пост. Нужен только блок подробностей, без строки отклика.")
+        return
+    # Telegram quotes cannot be nested. Keep inline styling, never interpret pasted HTML.
+    ents = [e for e in msg.get("entities", ()) if e.get("type") not in
+            (*PLAIN_ENTS, "blockquote", "expandable_blockquote")]
+    body = entities_html(raw, ents).strip()
+    block = blocks[idx]
+    new = d["text"][:block.start(1)] + body + d["text"][block.end(1):]
+    limit = _limit(con, d)
+    if plain_len(new) > limit:
+        B.send(chat, f"С подробностями получается {plain_len(new)} знаков при лимите {limit}. "
+                     "Сократи блок и пришли его ещё раз. Черновик не изменён.")
+        return
+    updated = dict(d, text=new)
+    updated.pop("wait", None)
+    updated.pop("crit_ok", None)
+    _set(con, uid, updated)
+    try:
+        preview(con, uid, chat)
+    except B.TgError:
+        _set(con, uid, d)
+        B.send(chat, "Не удалось показать новое превью. Вернул прежний блок. Пришли правку ещё раз.")
+        return
+    if ctx.get("mid"):
+        _markup(chat, ctx["mid"], None)
+
+
 def keep_details(old, new):
     """iPhone копирует пост без свёрнутого блока подробностей — возвращаем его из прежней версии.
     → (html, вернули ли блок). Пустые блоки и лишние пустые строки убираем."""
@@ -3326,6 +3429,16 @@ def callback(con, uid, chat, mid, data):
         return
     parts = data.split(":")
     act = parts[1] if len(parts) > 1 else ""
+    if act == "details":
+        if uid == chat:
+            _details_action(con, uid, chat, mid, parts, _get(con, uid))
+        return
+    pending = _get(con, uid) if uid == chat else {}
+    if pending.get("wait") == "details" and act != "edit":
+        token = pending["detail_edit"]["token"]
+        B.send(chat, "Сначала пришли исправленные подробности или отмени правку.",
+               B.kb([[("↩️ Отменить правку", f"po:details:{token}:back")]]))
+        return
     _cover_uploads.pop(uid, None)
     if act == "upload":
         if len(parts) == 2:
@@ -3529,11 +3642,7 @@ def callback(con, uid, chat, mid, data):
             B.send(chat, "🎨 Пришли фото заведения — соберу обложку в нашем оформлении. "
                          "Надписи берутся из поста (должность, ставка, адрес, фишка).")
     elif act == "edit":
-        d["wait"] = "edit"
-        _set(con, uid, d)
-        B.send(chat, "Пришли исправленный пост целиком (зажми превью → «Копировать», поправь, отправь) "
-                     "или одну строку: <code>фишка …</code>, <code>адрес …</code>, <code>ставка …</code>, <code>график …</code>, "
-                     "<code>отклик …</code>.")
+        _edit_prompt(con, uid, chat, d)
     elif act == "cover":
         _markup(chat, mid, cover_kb(con, d))
     elif act == "original_cover" and d.get("kind") == "button":
@@ -4125,6 +4234,8 @@ def on_message(con, msg):
         samples_export(con, chat, (text.split() + [""])[1])
     elif cmd:
         return False
+    elif uid == chat and _get(con, uid).get("wait") == "details":
+        _save_details(con, msg, _get(con, uid))
     elif _get(con, uid).get("wait") == "button":
         d = _get(con, uid)
         if not (msg.get("forward_origin") or msg.get("forward_from_chat") or msg.get("forward_from")):

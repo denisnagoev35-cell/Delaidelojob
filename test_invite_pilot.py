@@ -110,7 +110,7 @@ class InvitePilotTest(unittest.TestCase):
         for uid in (1, 2, 3, 4):
             self.db.execute("INSERT INTO users(id,first_seen,last_seen,member) VALUES(?,?,?,1)",
                             (uid, now - 4 * 86400, now))
-            bot.MB.observe(self.db, uid, True, now-3600, previous=False)
+            bot.MB.observe(self.db, uid, True, now-86400, previous=False)
         invite._st_set(self.db, "iv:v2", now-5*86400)
         invite._st_set(self.db, "iv:post:456", 1)
         bot.event(self.db, 1, "invite_post_seen", "456")

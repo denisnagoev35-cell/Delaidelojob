@@ -322,9 +322,9 @@ class MembershipTest(unittest.TestCase):
             self.assertIn("iv:open",str(menu))
             self.assertIn("emp",str(menu))
 
-    def test_invite_menu_now_announcement_after_45_minutes(self):
+    def test_invite_menu_now_announcement_after_24_hours(self):
         now = 1_800_000_000
-        first = now - 45*60
+        first = now - 24*60*60
         self.db.execute("UPDATE users SET first_seen=?,last_seen=? WHERE id=1",(first,first))
         self.db.execute("INSERT INTO state(key,value) VALUES('iv:v2',?)",(str(first-1),))
         self.db.commit()

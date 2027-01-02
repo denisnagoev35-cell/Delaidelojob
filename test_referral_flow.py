@@ -120,13 +120,14 @@ class Flow(unittest.TestCase):
         self.assertIn(iv.CTA,str(bot.home_kb(self.db,1)))
         self.assertNotIn("iv:open:salary",str(bot.final_kb(1)))
         self.assertIn("iv:open:jobs",str(bot.pb_result_kb(uid=1)))
-        self.assertFalse(iv.ann_due(self.db,self.t+2729))
-        self.assertEqual([r["id"] for r in iv.ann_due(self.db,self.t+2730)], [1])
+        self.assertFalse(iv.ann_due(self.db,self.t+30+45*60))
+        self.assertFalse(iv.ann_due(self.db,self.t+30+86400-1))
+        self.assertEqual([r["id"] for r in iv.ann_due(self.db,self.t+30+86400)], [1])
         iv.start_immediate(self.db)
         self.assertEqual(iv._st_get(self.db,"iv:v2"),str(self.t))
 
     def test_night_and_timeout_do_not_duplicate(self):
-        with patch.object(iv,"_now",return_value=self.t+3000):
+        with patch.object(iv,"_now",return_value=self.t+30+86400):
             self.clock.return_value.tm_hour = 22
             iv.ann_tick(self.db)
             self.send.assert_not_called()
@@ -141,7 +142,7 @@ class Flow(unittest.TestCase):
             if uid>1:
                 self.add(uid)
             self.press("iv:"+action,uid)
-        self.assertFalse(iv.ann_due(self.db,self.t+4000))
+        self.assertFalse(iv.ann_due(self.db,self.t+2*86400))
         self.assertNotIn(iv.CTA,str(bot.home_kb(self.db,4)))
 
     def test_personal_link_requires_membership_and_is_reused(self):
@@ -283,8 +284,8 @@ class Flow(unittest.TestCase):
         self.db.execute("INSERT INTO users(id,first_seen) VALUES(2,?)",(self.t,))
         mb.observe(self.db,2,False,self.t,initial=True)
         mb.observe(self.db,2,True,self.t+100,initial=False)
-        self.assertEqual([x["id"] for x in iv.ann_due(self.db,self.t+2799)],[1])
-        self.assertEqual([x["id"] for x in iv.ann_due(self.db,self.t+2800)],[1,2])
+        self.assertEqual([x["id"] for x in iv.ann_due(self.db,self.t+86400+99)],[1])
+        self.assertEqual([x["id"] for x in iv.ann_due(self.db,self.t+86400+100)],[1,2])
 
     def test_demo_cannot_trigger_automatic_payout(self):
         ln=self.link()

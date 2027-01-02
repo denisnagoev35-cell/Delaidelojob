@@ -214,12 +214,11 @@ def admin(b,c,msg):
             b.send(uid,"Нужны MAX_WEBHOOK_URL вида https://домен/maxhook и MAX_WEBHOOK_SECRET. Проверь HTTPS и прокси.")
             return True
         try:
-            hooks=call("/subscriptions").get("subscriptions",[])
-            if any(row.get("url")!=url for row in hooks):
-                b.send(uid,"У бота есть другой webhook. Подписки не менялись.")
-                return True
-            response=call("/subscriptions",{"url":url,"secret":os.environ["MAX_WEBHOOK_SECRET"],
-                          "update_types":["bot_started","message_created","message_callback"]})
+            with hook_lock:
+                if any(row.get("url") != url for row in subscriptions()):
+                    b.send(uid,"У бота есть другой webhook. Подписки не менялись.")
+                    return True
+                response=register_hook(url)
             b.send(uid,"Webhook зарегистрирован. Проверь /maxpilot." if response.get("success") else "MAX не подтвердил регистрацию.")
         except Exception as exc:
             b.send(uid,f"Не удалось зарегистрировать webhook. Код {getattr(exc,'code','—')}")
@@ -1034,6 +1033,118 @@ def hook_id():
     return hashlib.sha256(os.environ["MAX_WEBHOOK_SECRET"].encode()).hexdigest()
 
 
+HOOK_TYPES = ("bot_started", "message_created", "message_callback")
+hook_lock = threading.Lock()
+
+
+def subscriptions():
+    data = call("/subscriptions")
+    rows = data.get("subscriptions") if isinstance(data, dict) else None
+    if (not isinstance(rows, list) or data.get("success") is False or data.get("error")
+            or any(not isinstance(row, dict) or not row.get("url") for row in rows)):
+        raise ValueError("Invalid MAX subscriptions response")
+    return rows
+
+
+def register_hook(url):
+    return call("/subscriptions", {"url": url, "secret": os.environ["MAX_WEBHOOK_SECRET"],
+                                   "update_types": list(HOOK_TYPES)})
+
+
+def hook_problem(rows, url):
+    if not rows:
+        return "Подписка на события отсутствует."
+    if len(rows) != 1 or rows[0]["url"] != url:
+        return "В MAX другой адрес или несколько подписок. Проверь настройки вручную."
+    kinds = rows[0].get("update_types")
+    if kinds is not None and (not isinstance(kinds, list) or not set(HOOK_TYPES).issubset(kinds)):
+        return "Для диалогов подключены не все события. Проверь /maxhook."
+    return ""
+
+
+def check_hook(c):
+    """Only restore a missing registration for an already verified live bot."""
+    url = os.getenv("MAX_WEBHOOK_URL", "")
+    if not hook_ready.is_set():
+        return "Локальный обработчик событий не запущен."
+    if not os.getenv("MAX_WEBHOOK_SECRET") or get(c, "verified") != hook_id():
+        return "Настройки приёма событий не подтверждены. Проверь /maxpilot."
+    if not re.fullmatch(r"https://[a-zA-Z0-9.-]+/maxhook", url):
+        return "Проверь адрес MAX_WEBHOOK_URL."
+    with hook_lock:
+        rows = subscriptions()
+        if rows or get(c, "mode") != "live" or get(c, "verified") != hook_id():
+            return hook_problem(rows, url)
+        # Record the incident before POST. A timeout can mean MAX accepted it.
+        put(c, "hook_missing", "1")
+        register_hook(url)
+        return hook_problem(subscriptions(), url)
+
+
+def hook_tick(b, c):
+    if get(c, "mode") != "live":
+        return
+    try:
+        problem = check_hook(c)
+    except Exception as exc:
+        log.warning("MAX subscription check: %s", type(exc).__name__)
+        problem = "Не удалось проверить подписку через API. Повторю через 5 минут."
+    if get(c, "mode") != "live":
+        return
+    missing = get(c, "hook_missing") == "1"
+    log.info("MAX webhook subscription: %s", "attention" if problem else "restored" if missing else "ok")
+    if missing and problem:
+        problem = "Подписка была потеряна. " + problem
+    # Per-admin state survives restarts. One notice for an immediate repair.
+    retry = False
+    for aid in b.ADMIN_IDS:
+        key = "hook_notice:" + str(aid)
+        previous = get(c, key)
+        if problem:
+            if previous == "alert":
+                continue
+            text = "⚠️ MAX · " + problem
+            state = "alert"
+        elif missing and previous != "restored":
+            text = "✅ MAX · Подписка на события пропала и теперь восстановлена. MAX подтвердил регистрацию."
+            state = "restored"
+        elif previous == "alert":
+            text = "✅ MAX · Проверка снова проходит. Подписка на события зарегистрирована."
+            state = ""
+        else:
+            continue
+        try:
+            b.send(aid, text)
+        except Exception as exc:
+            log.warning("MAX subscription notice: %s", type(exc).__name__)
+            if not isinstance(exc, getattr(b, "TgUncertain", ())):
+                retry = True
+                continue
+        put(c, key, state)
+    if missing and not problem and not retry:
+        with c:
+            c.execute("DELETE FROM state WHERE key='mx:hook_missing' OR key GLOB 'mx:hook_notice:*' AND value='restored'")
+    return 300 if problem or retry else 1800
+
+
+def monitor_hook(b):
+    c = connect(b)
+    hook_ready.wait(10)
+    due = 0
+    while True:
+        try:
+            if get(c, "mode") != "live":
+                due = 0
+            elif time.monotonic() >= due:
+                interval = hook_tick(b, c) or 10
+                due = time.monotonic() + interval
+        except Exception as exc:
+            c.rollback()
+            log.warning("MAX subscription monitor: %s", type(exc).__name__)
+            due = time.monotonic() + 300
+        time.sleep(10)
+
+
 def webhook(b):
     secret=os.environ["MAX_WEBHOOK_SECRET"]
     if not re.fullmatch(r"[A-Za-z0-9-]{32,128}",secret):
@@ -1060,7 +1171,11 @@ def webhook(b):
             self.end_headers()
     server=HTTPServer(("127.0.0.1",int(os.getenv("MAX_WEBHOOK_PORT","8793"))),Handler)
     hook_ready.set()
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        hook_ready.clear()
+        server.server_close()
 
 
 def track_membership(b):
@@ -1151,4 +1266,5 @@ def start(b,c):
     if os.getenv("MAX_BOT_TOKEN"):
         c.executescript(SCHEMA)
         threading.Thread(target=worker,args=(b,),daemon=True,name="max-dialogs").start()
+        threading.Thread(target=monitor_hook,args=(b,),daemon=True,name="max-hook-monitor").start()
         threading.Thread(target=track_membership,args=(b,),daemon=True,name="max-membership").start()

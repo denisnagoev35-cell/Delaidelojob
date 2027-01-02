@@ -496,6 +496,150 @@ class Flow(unittest.TestCase):
         self.assertEqual(iv.register_join(self.db, ln, 4, True), "wait")
         self.assertEqual(iv.register_join(self.db, ln, 5, True), "month")
 
+    def report(self, days=10, since=0):
+        return iv.referral_report(self.db, since, "тест", self.t+days*86400)
+
+    def test_private_stats_command_and_no_contact_data(self):
+        self.link()
+        self.send.reset_mock()
+        iv.on_admin(self.db,1,1,"/priglas_stats",[])
+        iv.on_admin(self.db,-23,99,"/priglas_stats",[])
+        self.send.assert_not_called()
+        with patch.object(bot.PO, "B", bot):
+            bot.handle(self.db, {"message":{"chat":{"type":"private","id":99},"from":{"id":99},
+                                         "text":"/priglas_stats неделя","message_id":501}})
+        self.send.assert_called_once()
+        uid,text=self.send.call_args.args[:2]
+        self.assertEqual(uid,99)
+        self.assertIn("за 7 дней",text)
+        self.assertIn("Привели хотя бы одного — 0/1",text)
+        self.assertIn("Из них привели второго — нет наблюдений",text)
+        self.assertNotIn("https://",text)
+        self.assertLess(len(text),3900)
+
+    def test_channel_only_prior_departure_vs_genuine_first_join(self):
+        ln=self.link()
+        def change(uid, old, new, offset, with_link=False):
+            cm={"chat":{"id":-100111,"username":"delaidelojob"},"date":self.t+offset,
+                "old_chat_member":{"status":old,"user":{"id":uid}},
+                "new_chat_member":{"status":new,"user":{"id":uid}}}
+            if with_link:
+                cm["invite_link"]={"invite_link":ln["link"]}
+            bot.handle(self.db,{"chat_member":cm})
+        change(55,"left","member",-300)
+        change(55,"member","left",-200)
+        change(55,"left","member",0,True)
+        self.send.assert_not_called()
+        change(56,"left","member",1,True)
+        change(56,"left","member",1,True)
+        self.send.assert_called_once()
+        self.assertIsNone(bot.get_user(self.db,55))
+        self.assertIsNone(bot.get_user(self.db,56))
+        self.assertEqual(iv.counts(self.db,ln["id"])["repeat"],1)
+        self.assertEqual(iv.counts(self.db,ln["id"])["waiting"],100)
+        self.assertIn("Не засчитано повторных вступлений — 1",self.report())
+        with patch.object(iv,"_in_channel",return_value=True):
+            iv.check_due(self.db,self.t+604802)
+            self.assertEqual(iv.start_payouts(self.db),1)
+        self.assertEqual(self.db.execute("SELECT amount FROM inv_pay").fetchone()[0],100)
+
+    def test_later_channel_event_does_not_disqualify_earlier_join(self):
+        ln=self.link()
+        self.db.execute("INSERT INTO channel_only_events VALUES(?,?,0)",(self.t+100,55))
+        self.assertEqual(iv.register_join(self.db,ln,55,True,ts=self.t),"wait")
+
+    def test_conversion_from_announcement_excludes_old_owners(self):
+        self.add(2)
+        self.link()
+        with patch.object(bot.time,"time",return_value=self.t+20):
+            iv.send_ann(self.db,1)
+            iv.send_ann(self.db,2)
+        self.tg.return_value={"invite_link":"https://t.me/+two"}
+        with patch.object(iv,"_now",return_value=self.t+60):
+            self.press("iv:get:ann",2)
+        self.assertIn("После анонса получили первую ссылку — 1/2",self.report())
+
+    def test_report_first_links_only_and_mature_window(self):
+        ln=self.link()
+        iv.register_join(self.db,ln,30,True,ts=self.t+10)
+        iv.register_join(self.db,ln,31,True,ts=self.t+20)
+        self.add(2)
+        self.tg.return_value={"invite_link":"https://t.me/+two"}
+        with patch.object(iv,"_now",return_value=self.t+86400):
+            self.press("iv:get:menu",2)
+        iv.register_join(self.db,ln,32,True,demo=1)
+        self.assertIn("Привели первого за 48 ч — 1/1",self.report(2))
+        self.assertIn("Ещё не прошло 48 ч — 1",self.report(2))
+        self.assertIn("Привели хотя бы одного — 1/2",self.report(2))
+        self.assertIn("Из них привели второго — 1/1",self.report(2))
+        self.assertIn("Всего — 2",self.report(2))
+        self.assertIn("Привели хотя бы одного — 0/1",self.report(3,self.t+1))
+        self.assertIn("Привели первого за 48 ч — 1/2",self.report(3))
+
+    def test_progress_message_click_attribution_and_dedupe(self):
+        ln=self.link()
+        self.send.return_value={"message_id":88}
+        with patch.object(bot.time,"time",return_value=self.t):
+            iv.register_join(self.db,ln,30,True)
+            self.press("iv:link:walletlink")
+            self.assertIn("После отметки — 0/1",self.report())
+            self.press("iv:link")
+            self.press("iv:link")
+            self.assertIn("После отметки — 1/1",self.report())
+            self.assertIn("Всего — 1",self.report())
+            self.send.return_value={"message_id":89}
+            with patch.object(iv,"_in_channel",return_value=True):
+                iv.check_due(self.db,self.t+604800)
+            self.assertIn("После проверки — 0/1",self.report())
+            iv.callback(self.db,1,1,89,"iv:link")
+            self.assertIn("После проверки — 1/1",self.report())
+
+    def test_report_followup_window_and_link_identity(self):
+        ln=self.link()
+        with patch.object(bot.time,"time",return_value=self.t+2*86400):
+            self.followup()
+        iv.register_join(self.db,ln,31,True,ts=self.t+3*86400)
+        self.assertIn("после напоминания — нет наблюдений",self.report(3))
+        self.assertIn("после напоминания — 1/1",self.report(4))
+        self.db.execute("UPDATE inv_joins SET joined_at=?",(self.t+4*86400+1,))
+        self.assertIn("после напоминания — 0/1",self.report(5))
+
+    def test_stats_paid_old_link_not_reattributed_after_reissue(self):
+        ln=self.pending_payment()
+        with patch.object(iv,"_in_channel",return_value=True):
+            self.press("iv:paid:1",99)
+        self.press(self.removal(ln))
+        self.tg.return_value={"invite_link":"https://t.me/+other"}
+        self.press("iv:get:menu")
+        stats=iv.stats_line(self.db)
+        self.assertIn("Из анонса привели — 1",stats)
+        self.assertIn("Меню — 0 / 1 / 0",stats)
+        self.db.execute("DELETE FROM state WHERE key LIKE 'iv:source:%'")
+        self.assertIn("Из анонса привели — 1",iv.stats_line(self.db))
+        self.assertIn("Получили первую ссылку за период — 1",self.report())
+        self.assertIn("Выплаты за период — 100 ₽ · получателей — 1",self.report())
+        self.assertNotIn("Банк",self.report())
+
+    def test_report_uncertain_delivery_not_a_click(self):
+        ln=self.link()
+        with patch.object(bot.time,"time",return_value=self.t):
+            self.send.side_effect=bot.TgUncertain("timeout")
+            iv.register_join(self.db,ln,30,True)
+        self.assertIn("Telegram не подтвердил отправку сообщений — 1",self.report())
+        self.assertIn("После отметки — нет наблюдений",self.report())
+
+    def test_report_excludes_admin_demo_manual_and_repeat(self):
+        ln=self.link()
+        iv.register_join(self.db,ln,1,True)
+        iv.register_join(self.db,ln,-100,True,demo=1)
+        self.add(3,baseline=True)
+        iv.register_join(self.db,ln,3,True)
+        for i,owner in enumerate((99,None)):
+            self.tg.return_value={"invite_link":"https://t.me/+a"+str(i)}
+            iv.register_join(self.db,iv.create_link(self.db,owner,"other"),90+i,True)
+        self.assertIn("Всего — 0",self.report())
+        self.assertIn("Получили первую ссылку за период — 1",self.report())
+
     def test_progress_exact_levels_no_extra_messages(self):
         ln = self.link()
         for n in range(1,31):

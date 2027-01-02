@@ -633,6 +633,7 @@ def callback(con, uid, chat_id, mid, data):
                 log.warning("createChatInviteLink %s: %s", uid, exc)
                 B.send(chat_id, "Не получилось создать ссылку, попробуй чуть позже.")
                 return
+            _st_set(con, f"iv:source:{ln['id']}", src)
             B.event(con, uid, "invite_link", src)
             if MODE == "on" and uid not in B.ADMIN_IDS and not quiet_entry(con, uid):
                 con.execute("""INSERT OR IGNORE INTO inv_followup
@@ -642,6 +643,8 @@ def callback(con, uid, chat_id, mid, data):
                 con.commit()
         open_screen(con, uid, chat_id, mid)
     elif action in ("open", "more", "index_more", "wallet", "link", "history", "back", "anons"):
+        if action == "link" and src == "ann" and ln and mid:
+            B.event(con, uid, "invite_progress_click", str(mid))
         if action == "wallet":
             B.event(con, uid, "invite_wallet")
         if action in ("open", "more", "index_more"):
@@ -655,7 +658,7 @@ def _notify(uid, text, markup=None):
     if not uid or uid < 0:
         return
     try:
-        B.send(uid, text, markup)
+        return B.send(uid, text, markup)
     except B.TgError as e:
         log.warning("invite notify %s: %s", uid, e)
 
@@ -701,8 +704,17 @@ def register_join(con, ln, uid, has_un, demo=0, ts=None):
     u = B.get_user(con, uid) if uid > 0 else None
     if ln["owner"] == uid:
         status = "self"
-    elif u and (u["sub_at"] or con.execute("SELECT 1 FROM membership WHERE user_id=? AND (baseline=1 OR joined_at IS NOT NULL OR EXISTS(SELECT 1 FROM membership_events me WHERE me.user_id=membership.user_id AND me.member=0))", (uid,)).fetchone()):
-        status = "repeat"                 # уже подписывался раньше через бота
+    elif con.execute("""SELECT 1 FROM channel_only_events
+                         WHERE user_id=? AND member=0 AND ts<=? LIMIT 1""", (uid, ts or _now())).fetchone():
+        # Prior confirmed departure, even if this friend has never started the bot.
+        # Never create a bot account or send a reminder based on a channel event.
+        status = "repeat"
+    elif u and (u["sub_at"] or con.execute(
+            """SELECT 1 FROM membership WHERE user_id=? AND
+               (baseline=1 OR joined_at IS NOT NULL OR EXISTS(
+                   SELECT 1 FROM membership_events me WHERE me.user_id=membership.user_id AND me.member=0))""",
+            (uid,)).fetchone()):
+        status = "repeat"
     elif counts(con, ln["id"])["counted"] >= ln["cap"]:
         status = "over"
     elif not demo and month_closed(con, ts, ln["price"]):
@@ -749,7 +761,13 @@ def send_progress(con, ln, title, c, note="", show_goal=False, paid=False):
                          f"и останется на {HOLD_DAYS} дней, начислим {_rub(ln['price'])}.")
         rows.append([("📤 Продолжить приглашать" if paid else "📤 Пригласить ещё", "iv:link")])
     rows.append([("💰 Мой заработок", "iv:wallet")])
-    _notify(ln["owner"], "\n\n".join(parts), B.kb(rows))
+    message = _notify(ln["owner"], "\n\n".join(parts), B.kb(rows))
+    if not limit:
+        kind = "level" if show_goal else "paid" if paid else "verified"
+        if isinstance(message, dict) and message.get("message_id"):
+            B.event(con, ln["owner"], "invite_progress_sent", f"{kind}:{message['message_id']}")
+        else:
+            B.event(con, ln["owner"], "invite_progress_uncertain", kind)
 
 
 def milestone(con, ln):
@@ -1248,7 +1266,7 @@ def followup_tick(con):
         except B.TgError:
             B.event(con, uid, "invite_followup_error")
         else:
-            B.event(con, uid, "invite_followup_sent")
+            B.event(con, uid, "invite_followup_sent", str(ln["id"]))
 
 
 def ann_tick(con):
@@ -1307,6 +1325,7 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "/priglas_index ID — прислать себе индексацию с кнопкой участия\n"
               "/priglas_digest ID — прислать себе дайджест с кнопкой участия\n"
               "/priglas_digest ID обновить — заменить только кнопку текущего закреплённого дайджеста\n"
+              "/priglas_stats [день | неделя] — приглашения, возвраты и выплаты\n"
               "/priglas — экран человека: условия, ссылка, счётчики\n"
               "/priglas_anons — прислать себе анонс кнопки\n"
               "/priglas_starye — проверка аудитории и разовая рассылка всем подходящим\n"
@@ -1321,11 +1340,17 @@ ADMIN_HELP = ("🤝 <b>Позови друзей</b> (режим: {mode})\n"
               "В карточке выплаты: ✅ выплачено · ❌ отклонить · 🚫 спамер — отозвать ссылку, удалить из канала "
               "приведённых и самого человека, закрыть ему кнопку. Воронка — в /stats.")
 
-CMDS = ("/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_index", "/priglas_digest", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
+CMDS = ("/priglas_stats", "/priglas_obnulit", "/priglas_zanovo", "/priglas", "/priglas_index", "/priglas_digest", "/priglas_anons", "/priglas_starye", "/priglas_demo", "/priglas_vyplata", "/priglas_sbros",
         "/ref", "/ref_limit", "/ref_list", "/priglas_help")
 
 
 def on_admin(con, chat, uid, cmd, args):
+    if cmd == "/priglas_stats":
+        if chat == uid and uid in B.ADMIN_IDS:
+            now = _now()
+            since, title, _ = B.stats_period(" ".join([cmd] + list(args)), now)
+            B.send(chat, referral_report(con, since, title, now))
+        return
     if cmd == "/priglas_help":
         B.send(chat, ADMIN_HELP.format(mode=MODE))
     elif cmd in ("/priglas_index", "/priglas_digest"):
@@ -1445,12 +1470,128 @@ def on_admin(con, chat, uid, cmd, args):
         B.send(chat, "\n".join(out))
 
 
+def link_sources(con):
+    """Use exact link IDs. Restore older sources only when the histories match."""
+    from collections import defaultdict
+    result = {int(k[10:]): v for k,v in con.execute(
+        "SELECT key,value FROM state WHERE key GLOB 'iv:source:*'") if k[10:].isdigit()}
+    links, events = defaultdict(list), defaultdict(list)
+    for lid, uid in con.execute("SELECT id,owner FROM inv_links WHERE owner IS NOT NULL ORDER BY id"):
+        links[uid].append(lid)
+    for uid, src in con.execute("SELECT user_id,data FROM events WHERE type='invite_link' ORDER BY rowid"):
+        events[uid].append(src or "")
+    for uid, ids in links.items():
+        if len(ids) == len(events[uid]):
+            for lid, src in zip(ids, events[uid]):
+                result.setdefault(lid, src)
+    return result
+
+
+def referral_report(con, since, title, now):
+    """Private aggregate report. No contacts, invite URLs, or claims about actual shares."""
+    from collections import defaultdict
+    day = 86400
+    admins = set(B.ADMIN_IDS)
+    def ratio(x, y):
+        return f"{x}/{y} ({100*x/y:.1f}%)".replace(".", ",") if y else "нет наблюдений"
+    links, first, owner_links = {}, {}, defaultdict(list)
+    for lid, owner, created in con.execute(
+            "SELECT id,owner,created FROM inv_links WHERE owner>0 AND created<=? ORDER BY created,id", (now,)):
+        if owner not in admins:
+            links[lid] = owner
+            first.setdefault(owner, created)
+            owner_links[owner].append(lid)
+    cohort = {uid:ts for uid,ts in first.items() if ts>=since}
+    joined, by_link = defaultdict(list), defaultdict(list)
+    ok = left = waiting = repeats = 0
+    for lid, ts, status in con.execute("""SELECT link_id,joined_at,status FROM inv_joins
+            WHERE demo=0 AND joined_at<=? AND status IN ('wait','ok','left','repeat') ORDER BY joined_at""", (now,)):
+        uid = links.get(lid)
+        if not uid:
+            continue
+        if status == "repeat":
+            repeats += ts >= since
+            continue
+        joined[uid].append(ts)
+        by_link[lid].append(ts)
+        if ts >= since:
+            ok += status == "ok"
+            left += status == "left"
+            waiting += status == "wait"
+    one = sum(bool(joined[u]) for u in cohort)
+    two = sum(len(joined[u]) >= 2 for u in cohort)
+    mature = [u for u,t in cohort.items() if now-t >= 48*3600]
+    fast = sum(bool(joined[u]) and joined[u][0] <= first[u]+48*3600 for u in mature)
+    announcements, reminders, sends, clicks = {}, {}, {}, {}
+    uncertain = 0
+    for uid, ts, kind, data in con.execute("""SELECT user_id,ts,type,data FROM events
+            WHERE type IN ('invite_ann','invite_followup_sent','invite_progress_sent',
+                           'invite_progress_click','invite_progress_uncertain')
+            AND ts BETWEEN ? AND ? ORDER BY ts,rowid""", (since,now)):
+        if uid in admins:
+            continue
+        data = str(data or "")
+        if kind == "invite_ann":
+            announcements.setdefault(uid, ts)
+        elif kind == "invite_followup_sent":
+            reminders.setdefault(uid, (ts, data))
+        elif kind == "invite_progress_sent":
+            tag, _, mid = data.partition(":")
+            if mid:
+                sends[uid,mid] = (tag,ts)
+        elif kind == "invite_progress_click":
+            clicks[uid,data] = ts
+        else:
+            uncertain += 1
+    after_ann = sum(u in first and first[u] >= t for u,t in announcements.items())
+    observed = after = 0
+    for u,(t,raw) in reminders.items():
+        if now-t < 48*3600:
+            continue
+        # Earlier versions did not record the ID. Avoid guessing after a link change.
+        ids = [int(raw)] if raw.isdigit() else owner_links[u]
+        if len(ids)!=1 or links.get(ids[0])!=u:
+            continue
+        observed += 1
+        after += any(t < j <= t+48*3600 for j in by_link[ids[0]])
+    results = []
+    for tag, label in (("level","После отметки"),("verified","После проверки"),("paid","После выплаты")):
+        group = {k:t for k,(kind,t) in sends.items() if kind==tag}
+        hits = sum(clicks.get(k,-1)>=t for k,t in group.items())
+        results.append(f"{label} — {ratio(hits,len(group))}")
+    paid = [(links[lid], amount) for lid, amount in con.execute("""
+        SELECT p.link_id,p.amount FROM inv_pay p WHERE p.status='paid' AND p.done_at BETWEEN ? AND ?
+        AND EXISTS(SELECT 1 FROM inv_joins j WHERE j.pay_id=p.id AND j.demo=0)
+        AND NOT EXISTS(SELECT 1 FROM inv_joins j WHERE j.pay_id=p.id AND j.demo=1)""", (since,now))
+        if lid in links]
+    lines = [f"🤝 <b>Реферальная программа · {title}</b>",
+             f"После анонса получили первую ссылку — {ratio(after_ann,len(announcements))}",
+             "", f"<b>Получили первую ссылку за период — {len(cohort)}</b>",
+             f"Привели хотя бы одного — {ratio(one,len(cohort))}",
+             f"Из них привели второго — {ratio(two,one)}",
+             f"Привели первого за 48 ч — {ratio(fast,len(mature))}",
+             f"Ещё не прошло 48 ч — {len(cohort)-len(mature)}",
+             "", "<b>Возвраты к приглашению</b>",
+             "Нажали «Пригласить ещё» или «Продолжить приглашать»",
+             "Считаем одно нажатие на сообщение с кнопкой.",
+             *results,
+             f"Telegram не подтвердил отправку сообщений — {uncertain}",
+             f"Вступление за 48 ч после напоминания — {ratio(after,observed)}",
+             "Для долей за 48 ч берём только полные окна наблюдения.",
+             "", "<b>Вступления за период по всем личным ссылкам</b>",
+             f"Всего — {ok+left+waiting} · на проверке — {waiting}",
+             f"Остались на 7 дней — {ratio(ok,ok+left)} · вышли раньше — {left}",
+             f"Не засчитано повторных вступлений — {repeats}",
+             f"Выплаты за период — {_rub(sum(a for _,a in paid))} · получателей — {len(set(u for u,_ in paid))}",
+             "", "Нажатие не подтверждает отправку другу."]
+    return "\n".join(lines)
+
+
 def stats_line(con, since=0):
     from collections import Counter, defaultdict
     admins = set(B.ADMIN_IDS)
     users = defaultdict(set)
-    sources = {uid:src or "" for uid,src in con.execute(
-        "SELECT user_id,data FROM events WHERE type='invite_link' ORDER BY rowid")}
+    sources = link_sources(con)
     posts = Counter()
     types = {r["key"][8:]:r["value"] for r in con.execute("SELECT * FROM state WHERE key LIKE 'iv:post:%'")}
     def origin(src):
@@ -1467,7 +1608,6 @@ def stats_line(con, since=0):
         if kind == "invite_open":
             users["view:"+(src or "menu")].add(uid)
         if kind == "invite_link":
-            sources[uid] = src
             users["source:"+origin(src)].add(uid)
             if src.startswith("post"):
                 posts[src[4:]] += 1
@@ -1491,7 +1631,7 @@ def stats_line(con, since=0):
         status[key] += 1
         if key in ("wait","left","ok"):
             active[ln["owner"]] += 1
-            src = sources.get(ln["owner"], "")
+            src = sources.get(ln["id"], "")
             by_source[origin(src)] += 1
             if src.startswith("post"):
                 referrals[src[4:]] += 1

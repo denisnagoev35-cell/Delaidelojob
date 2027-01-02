@@ -6,7 +6,7 @@
 - через 7 дней проверяем, остался ли вступивший в канале; остался — +100 ₽ к выплате;
 - по понедельникам (с первого подтверждённого приглашения) бот спрашивает у человека телефон и банк для СБП и шлёт админу карточку
   с «✅ Выплачено» / «❌ Отклонить»; переводит админ сам, телефон после выплаты стирается;
-- анонс кнопки — один раз, днём, не раньше чем через 24 часа после новой подписки; «Не интересно» убирает кнопку.
+- анонс кнопки — один раз, днём, не раньше чем через 24 часа после новой подписки; после отказа остаётся только нейтральный вход из главного меню.
 
 Режим в /etc/ddbot.env: INVITE_MODE=test (по умолчанию) — всё видят только ADMIN_IDS, анонсов нет;
 on — для всех; off — выключено. Боту в канале нужно право «Приглашение пользователей».
@@ -141,12 +141,19 @@ def launch_ts(con):
     return int(v)
 
 
-def eligible(con, uid):
+def quiet_entry(con, uid):
+    # Include links deleted before opt-outs were recorded in inv_ann.
+    return bool(con is not None and uid and (
+        con.execute("SELECT 1 FROM inv_ann WHERE user_id=? AND status='no'", (uid,)).fetchone()
+        or _st_get(con, f"iv:remaining:{uid}") is not None))
+
+
+def eligible(con, uid, *, home=False):
     if con is None:
         return False
     if get_link(con, uid):
         return True
-    if con.execute("SELECT 1 FROM inv_ann WHERE user_id=? AND status='no'", (uid,)).fetchone():
+    if not home and quiet_entry(con, uid):
         return False
     return bool(B.get_user(con, uid) and B.member(con, uid))
 
@@ -169,7 +176,7 @@ def banned(con, uid):
     return bool(con and con.execute("SELECT 1 FROM inv_ban WHERE user_id=?", (uid,)).fetchone())
 
 
-def allowed(uid, con=None):
+def allowed(uid, con=None, *, home=False):
     if B is None:          # модуль не подключён (тесты отдельных частей бота)
         return False
     if banned(con or _con, uid):
@@ -180,9 +187,10 @@ def allowed(uid, con=None):
         return False
     if uid in B.ADMIN_IDS:
         return True                        # админ видит и проверяет всё сам
-    return eligible(con or _con, uid)
+    return eligible(con or _con, uid, home=home)
 
 
+NEUTRAL = "🤝 Реферальная программа"
 MAX_REWARD = _rub(PRICE * CAP)
 CTA = f"💸 Пригласи друзей · до {MAX_REWARD}"
 DIGEST = INDEX = f"💸 Позови друзей · до {MAX_REWARD}"
@@ -197,7 +205,8 @@ def menu_btn(uid=None, con=None, source="menu"):
     if ln:
         due = counts(con, ln["id"])["due"]
         return ("💰 Мой заработок · " + _rub(due), "iv:wallet")
-    return (CTA, "iv:open" if source == "menu" else "iv:open:" + source)
+    label = NEUTRAL if quiet_entry(con, uid) else CTA
+    return (label, "iv:open" if source == "menu" else "iv:open:" + source)
 
 
 def terms_text(price=PRICE, cap=CAP):
@@ -265,6 +274,8 @@ def get_link(con, owner):
 
 def create_link(con, owner, label, price=PRICE, cap=CAP):
     """Новая ссылка-приглашение. owner=None — ручная ссылка админа (мастера «Кости»)."""
+    if owner is not None and banned(con, owner):
+        raise PermissionError("Referral access blocked")
     name = (f"inv{owner}" if owner else f"ref {label}")[:32]
     if owner and _st_get(con, f"iv:remaining:{owner}") is not None:
         name = f"inv{owner}_{secrets.token_hex(5)}"[:32]
@@ -380,6 +391,8 @@ def start_from_post(con, uid, chat_id, payload):
 # ---------- экраны для человека ----------
 
 def open_screen(con, uid, chat_id, mid=None, post_id=None, source="menu", view="link"):
+    if banned(con, uid):
+        return
     ln = get_link(con, uid)
     back = B.parent_screen(con, uid, mid, "invite")
     if post_id:
@@ -470,6 +483,7 @@ def remove_link(con, uid, mid, action, link_id, token):
                     WHERE link_id=? AND status IN ('ask','wait')""", (_now(), link_id))
         con.execute("DELETE FROM state WHERE key=?", (f"iv:wait:{uid}",))
         con.execute("UPDATE inv_followup SET status='quiet' WHERE user_id=?", (uid,))
+        con.execute("INSERT OR REPLACE INTO inv_ann(user_id,status,ts) VALUES(?,'no',?)", (uid, _now()))
         con.execute("INSERT OR REPLACE INTO state(key,value) VALUES(?,?)",
                     (f"iv:remaining:{uid}", str(max(0, ln["cap"]-c["counted"]))))
     for pay in pending:
@@ -531,7 +545,7 @@ def callback(con, uid, chat_id, mid, data):
     if action == "no":
         _ann_mark(con, uid, "no")
         B.event(con, uid, "invite_ann_no")
-        B.edit(chat_id, mid, "Понял, больше не напомню 👍", B.kb([[("🏠 В меню", "iv:home")]]))
+        B.edit(chat_id, mid, "Понял, больше не напомню 👍\nЕсли передумаешь, открой «🤝 Реферальная программа» в главном меню.", B.kb([[("🏠 В меню", "iv:home")]]))
     elif action == "home":
         B.edit(chat_id, mid, B.welcome(con, uid), B.home_kb(con, uid))
     elif action == "terms":
@@ -563,7 +577,7 @@ def callback(con, uid, chat_id, mid, data):
                 B.send(chat_id, "Не получилось создать ссылку, попробуй чуть позже.")
                 return
             B.event(con, uid, "invite_link", src)
-            if MODE == "on" and uid not in B.ADMIN_IDS:
+            if MODE == "on" and uid not in B.ADMIN_IDS and not quiet_entry(con, uid):
                 con.execute("""INSERT OR IGNORE INTO inv_followup
                     SELECT ?, ?, ?, 'pending' WHERE NOT EXISTS
                     (SELECT 1 FROM inv_ann WHERE user_id=? AND status='no')""",
@@ -935,7 +949,7 @@ def admin_pay_cb(con, chat_id, mid, data):
 
 
 def reset_all(con):
-    """Обнуление статистики приглашений (кроме момента запуска iv:launch)."""
+    """Обнуление статистики без снятия банов и сброса отказов."""
     n = 0
     for ln in con.execute("SELECT link FROM inv_links WHERE active=1").fetchall():
         try:
@@ -943,7 +957,9 @@ def reset_all(con):
             n += 1
         except B.TgError as e:
             log.warning("revoke %s: %s", ln["link"], e)
-    for t in ("inv_followup", "inv_links", "inv_joins", "inv_pay", "inv_ann", "inv_ban"):
+    # A statistics reset is neither consent to reminders nor an administrative unban.
+    con.execute("DELETE FROM inv_ann WHERE status IS NOT 'no'")
+    for t in ("inv_followup", "inv_links", "inv_joins", "inv_pay"):
         con.execute(f"DELETE FROM {t}")
     con.execute("DELETE FROM events WHERE type LIKE 'invite_%'")
     # Cancel any remaining deliveries, but never reopen a one-time campaign.
@@ -951,7 +967,7 @@ def reset_all(con):
     con.execute("DELETE FROM state WHERE key LIKE 'iv:%' AND key NOT IN ('iv:launch','iv:v2',?) AND key NOT LIKE 'iv:post:%'", (LEGACY_KEY,))
     con.commit()
     _st_set(con, "iv:v2", _now())
-    return f"🧹 Статистика приглашений обнулена, отозвано ссылок: {n}. Момент запуска сохранён."
+    return f"🧹 Статистика приглашений обнулена, отозвано ссылок: {n}. Баны, отказы и момент запуска сохранены."
 
 
 # ---------- анонс ----------
@@ -1228,10 +1244,10 @@ def on_admin(con, chat, uid, cmd, args):
         open_screen(con, uid, chat)
     elif cmd == "/priglas_obnulit":
         c = {t: con.execute(f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
-             for t in ("inv_links", "inv_joins", "inv_pay", "inv_ann", "inv_ban")}
+             for t in ("inv_links", "inv_joins", "inv_pay", "inv_ann")}
         B.send(chat, f"🧹 <b>Обнулить статистику приглашений?</b>\n\nСсылок {c['inv_links']} (все будут отозваны), "
-                     f"вступлений {c['inv_joins']}, выплат {c['inv_pay']}, анонсов {c['inv_ann']}, банов {c['inv_ban']}, "
-                     "плюс воронка в /stats. Лимит месяца начнётся с нуля. Момент запуска сохранится — "
+                     f"вступлений {c['inv_joins']}, выплат {c['inv_pay']}, анонсов и отказов {c['inv_ann']}, "
+                     "плюс воронка в /stats. Баны и отказы сохранятся. Лимит месяца начнётся с нуля. Момент запуска сохранится — "
                      "повторной рассылки старым подписчикам не будет. Вернуть нельзя.",
                B.kb([[("🧹 Да, обнулить", "iv:reset"), ("Отмена", "iv:reset_no")]]))
     elif cmd == "/priglas_zanovo":

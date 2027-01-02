@@ -344,7 +344,8 @@ class MembershipTest(unittest.TestCase):
                     self.assertEqual(send.call_count,1)
                 self.assertIn("iv:open",str(bot.home_kb(self.db,1)))
                 self.db.execute("UPDATE inv_ann SET status='no' WHERE user_id=1")
-                self.assertNotIn("iv:open",str(bot.home_kb(self.db,1)))
+                self.assertIn(bot.IV.NEUTRAL,str(bot.home_kb(self.db,1)))
+                self.assertNotIn("iv:open",str(bot.professions_kb(1,self.db,back=True)))
 
     def test_reminders_only_known_nonmembers_once(self):
         now=1_800_000_000

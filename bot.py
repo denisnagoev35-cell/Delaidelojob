@@ -602,7 +602,7 @@ def home_kb(con, uid):
     anketa = anketa_menu_btn(con, uid)
     if anketa:
         rows.append([anketa])
-    if IV.enabled() and IV.allowed(uid, con):
+    if IV.enabled() and IV.allowed(uid, con, home=True):
         rows.append([IV.menu_btn(uid, con)])
     rows.append([("🏪 Я работодатель", "emp")])
     if uid in ADMIN_IDS and PO.enabled():

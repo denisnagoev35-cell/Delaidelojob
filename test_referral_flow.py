@@ -370,6 +370,70 @@ class Flow(unittest.TestCase):
         self.assertEqual(iv.counts(self.db,ln["id"])["due"],100)
         self.assertEqual(self.db.execute("SELECT status FROM inv_pay").fetchone()[0],"wait")
 
+    def test_decline_allows_voluntary_return_only(self):
+        self.press("iv:no")
+        home = str(bot.home_kb(self.db,1))
+        self.assertIn(iv.NEUTRAL,home)
+        self.assertNotIn(iv.CTA,home)
+        self.assertNotIn("iv:open:jobs",str(bot.pb_result_kb(uid=1)))
+        self.assertNotIn("iv:open",str(bot.professions_kb(1,self.db,back=True)))
+        self.assertFalse(iv.ann_due(self.db,self.t+2*86400))
+        self.press("iv:open")
+        self.assertEqual(self.link_buttons()["💸 Получить свою ссылку"],"iv:get:menu")
+        self.press("iv:get:menu")
+        self.assertIn("Мой заработок",str(bot.home_kb(self.db,1)))
+        self.assertNotIn("iv:quiet",str(self.edit.call_args))
+        self.followup()
+        self.send.assert_not_called()
+
+    def test_deleted_link_returns_quietly_including_legacy_deletions(self):
+        ln=self.link()
+        self.press(self.removal(ln))
+        self.assertIn(iv.NEUTRAL,str(bot.home_kb(self.db,1)))
+        self.db.execute("DELETE FROM inv_ann WHERE user_id=1")
+        self.db.execute("DELETE FROM inv_followup WHERE user_id=1")
+        self.assertIn(iv.NEUTRAL,str(bot.home_kb(self.db,1)))
+        self.assertNotIn("iv:open:jobs",str(bot.pb_result_kb(uid=1)))
+        self.tg.return_value={"invite_link":"https://t.me/+new"}
+        self.press("iv:get:menu")
+        self.assertNotEqual(iv.get_link(self.db,1)["id"],ln["id"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM inv_followup").fetchone())
+
+    def test_admin_ban_blocks_reentry_even_after_statistics_reset(self):
+        self.pending_payment()
+        iv._st_set(self.db,"iv:post:45","digest")
+        self.press("iv:ban:1",99)
+        self.assertFalse(iv.banned(self.db,1))
+        self.press("iv:banok:1",99)
+        self.add(2)
+        self.press("iv:no",2)
+        for reset in (False,True):
+            if reset:
+                iv.reset_all(self.db)
+            self.assertTrue(iv.banned(self.db,1))
+            self.assertIn(iv.NEUTRAL,str(bot.home_kb(self.db,2)))
+            home=str(bot.home_kb(self.db,1))
+            for label in (iv.NEUTRAL,iv.CTA,"iv:wallet","iv:open"):
+                self.assertNotIn(label,home)
+            self.tg.reset_mock()
+            self.edit.reset_mock()
+            for action in ("iv:open","iv:wallet","iv:get:post45","iv:get:menu","iv:get:ann","iv:link"):
+                self.press(action)
+            self.edit.assert_not_called()
+            self.assertTrue(iv.start_from_post(self.db,1,1,"ivpost_45"))
+            self.assertIn("недоступна",self.send.call_args.args[1])
+            with self.assertRaises(PermissionError):
+                iv.create_link(self.db,1,"blocked")
+            self.tg.assert_not_called()
+            self.assertIsNone(iv.get_link(self.db,1))
+            self.assertFalse(iv.ann_due(self.db,self.t+86400*2))
+
+    def test_rejection_without_ban_keeps_access(self):
+        self.pending_payment()
+        self.press("iv:rej:1",99)
+        self.assertFalse(iv.banned(self.db,1))
+        self.assertIn("Мой заработок",str(bot.home_kb(self.db,1)))
+
     def test_terms_back_and_support(self):
         self.press("iv:terms:salary")
         self.assertIn("https://t.me/de1aide1o",str(self.edit.call_args))
